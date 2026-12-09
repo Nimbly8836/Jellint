@@ -34,23 +34,47 @@ pub fn is_sample_or_extra(path: &Path) -> bool {
     lower.contains("sample") || lower.contains("trailer") || lower.contains("ncop") || lower.contains("nced")
 }
 
-/// Sanitizes media titles for filesystem paths while preserving Unicode (Chinese/Japanese),
-/// stripping redundant trailing `(YYYY)` / `（YYYY）` and normalizing fullwidth year parentheses to ASCII.
+fn re_multi_dots() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\.{2,}").unwrap())
+}
+
+/// Terminal-friendly filename sanitizer:
+/// - Strips redundant trailing `(YYYY)` / `（YYYY）`
+/// - Converts fullwidth/Chinese punctuation and whitespace to ASCII `.` or `()`
+/// - Strips decorative CJK quotes/exclamation/question marks
+/// - Produces zero spaces and zero fullwidth punctuation
 pub fn sanitize_filename(input: &str) -> String {
     let without_trailing_year = re_trailing_year_parens().replace(input.trim(), "");
     let normalized_year_parens =
         re_fullwidth_year_parens().replace_all(&without_trailing_year, "($1)");
 
-    normalized_year_parens
+    let mapped: String = normalized_year_parens
         .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
-            _ => c,
+        .filter_map(|c| match c {
+            // Strip decorative punctuation and illegal path symbols
+            '!' | '?' | '！' | '？' | '"' | '\'' | '“' | '”' | '‘' | '’' | '《' | '》'
+            | '「' | '」' | '『' | '』' | '*' | '<' | '>' => None,
+            // Normalize fullwidth parentheses/brackets to ASCII
+            '（' => Some('('),
+            '）' => Some(')'),
+            '【' | '［' => Some('['),
+            '】' | '］' => Some(']'),
+            // Replace whitespace, path separators, and Chinese separators with '.'
+            ' ' | '\t' | '\n' | '\r' | '\u{3000}' | '/' | '\\' | ':' | '：' | ';' | '；'
+            | ',' | '，' | '、' | '。' | '·' | '•' | '—' | '–' | '|' => Some('.'),
+            _ => Some(c),
         })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+
+    let collapsed = re_multi_dots().replace_all(&mapped, ".");
+    collapsed
+        .replace(".(", "(")
+        .replace(").", ")")
+        .replace(".[", "[")
+        .replace("].", "]")
+        .trim_matches('.')
+        .to_string()
 }
 
 /// Maps a Jellyfin container path (e.g. `/media/Movie/foo.mkv`) to the local host path
@@ -111,18 +135,25 @@ pub fn render_naming_template(template: &str, ctx: &NamingContext<'_>) -> String
         .replace("{episode:02}", &format!("{e:02}"))
         .replace("{episode}", &e.to_string());
 
-    // Remove empty `()` when year is missing and clean unsafe path characters
+    // Remove empty `()` when year is missing and ensure zero spaces / Chinese punctuation
     let cleaned = re_empty_parens().replace_all(&rendered, "");
-    cleaned
+    let normalized: String = cleaned
         .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
-            _ => c,
+        .filter_map(|c| match c {
+            '（' => Some('('),
+            '）' => Some(')'),
+            '【' | '［' => Some('['),
+            '】' | '］' => Some(']'),
+            ' ' | '\t' | '\n' | '\r' | '\u{3000}' | '/' | '\\' | ':' | '：' | '*' | '?' | '？'
+            | '!' | '！' | '"' | '<' | '>' | '|' => Some('.'),
+            _ => Some(c),
         })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+
+    re_multi_dots()
+        .replace_all(&normalized, ".")
+        .trim_matches('.')
+        .to_string()
 }
 
 /// Evaluates whether an existing Jellyfin library path already matches the configured template,
@@ -301,7 +332,7 @@ mod tests {
         assert_eq!(
             dest,
             PathBuf::from(
-                "/media/Anime/葬送的芙莉莲(2023) [tmdbid-209867]/Season 02/葬送的芙莉莲 - S02E02.mkv"
+                "/media/Anime/葬送的芙莉莲(2023)[tmdbid-209867]/Season02/葬送的芙莉莲.S02E02.mkv"
             )
         );
 
@@ -309,7 +340,7 @@ mod tests {
         let movie_dest = build_destination_path(&settings, &movie, None, None, "mkv");
         assert_eq!(
             movie_dest,
-            PathBuf::from("/media/Movies/葬送的芙莉莲(2023) [tmdbid-209867]/葬送的芙莉莲(2023).mkv")
+            PathBuf::from("/media/Movies/葬送的芙莉莲(2023)[tmdbid-209867]/葬送的芙莉莲(2023).mkv")
         );
     }
 
@@ -328,7 +359,22 @@ mod tests {
         );
         assert_eq!(
             suggested.as_deref(),
-            Some("/media/TV/我.的.王.室.死.对 头(2026) [tmdbid-316350]")
+            Some("/media/TV/我.的.王.室.死.对.头(2026)[tmdbid-316350]")
+        );
+
+        let (_, matrix) = audit_existing_naming(
+            &settings,
+            624860,
+            "movie",
+            "黑客帝国4：矩阵重启",
+            None,
+            Some(2021),
+            false,
+            Some("/mnt/NAS/media/Movie/matrix.mkv"),
+        );
+        assert_eq!(
+            matrix.as_deref(),
+            Some("/media/Movies/黑客帝国4.矩阵重启(2021)[tmdbid-624860]/黑客帝国4.矩阵重启(2021).mkv")
         );
     }
 
@@ -350,7 +396,7 @@ mod tests {
         let no_year_dest = build_destination_path(&default_settings, &movie, None, None, "mkv");
         assert_eq!(
             no_year_dest,
-            PathBuf::from("/media/Movies/葬送的芙莉莲 [tmdbid-209867]/葬送的芙莉莲.mkv")
+            PathBuf::from("/media/Movies/葬送的芙莉莲[tmdbid-209867]/葬送的芙莉莲.mkv")
         );
     }
 

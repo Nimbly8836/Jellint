@@ -41,11 +41,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, type AppSettings } from "@/lib/api"
 
 const DEFAULT_TEMPLATES = {
-  movie_folder_template: "{title}({year}) [tmdbid-{tmdb_id}]",
+  movie_folder_template: "{title}({year})[tmdbid-{tmdb_id}]",
   movie_file_template: "{title}({year})",
-  series_folder_template: "{title}({year}) [tmdbid-{tmdb_id}]",
-  season_folder_template: "Season {season:02}",
-  episode_file_template: "{title} - S{season:02}E{episode:02}",
+  series_folder_template: "{title}({year})[tmdbid-{tmdb_id}]",
+  season_folder_template: "Season{season:02}",
+  episode_file_template: "{title}.S{season:02}E{episode:02}",
 }
 
 function previewTemplate(

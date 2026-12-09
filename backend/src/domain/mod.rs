@@ -83,7 +83,7 @@ fn default_min_video_mb() -> u64 {
 }
 
 pub fn default_movie_folder_template() -> String {
-    "{title}({year}) [tmdbid-{tmdb_id}]".to_string()
+    "{title}({year})[tmdbid-{tmdb_id}]".to_string()
 }
 
 pub fn default_movie_file_template() -> String {
@@ -91,15 +91,15 @@ pub fn default_movie_file_template() -> String {
 }
 
 pub fn default_series_folder_template() -> String {
-    "{title}({year}) [tmdbid-{tmdb_id}]".to_string()
+    "{title}({year})[tmdbid-{tmdb_id}]".to_string()
 }
 
 pub fn default_season_folder_template() -> String {
-    "Season {season:02}".to_string()
+    "Season{season:02}".to_string()
 }
 
 pub fn default_episode_file_template() -> String {
-    "{title} - S{season:02}E{episode:02}".to_string()
+    "{title}.S{season:02}E{episode:02}".to_string()
 }
 
 impl Default for OrganizerSettings {
