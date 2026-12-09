@@ -165,6 +165,23 @@ export interface RenameMediaResponse {
   message: string
 }
 
+export interface BatchRenameItemResult {
+  media_id: number
+  title: string
+  ok: boolean
+  source_exists: boolean
+  moves: RenameMoveItem[]
+  message: string
+}
+
+export interface BatchRenameMediaResponse {
+  dry_run: boolean
+  total: number
+  succeeded: number
+  failed: number
+  items: BatchRenameItemResult[]
+}
+
 export interface MediaRequest {
   id: number
   media_id: number
@@ -290,6 +307,11 @@ export const api = {
     request<RenameMediaResponse>(`/api/media/${id}/rename`, {
       method: "POST",
       body: JSON.stringify({ dry_run, target_path }),
+    }),
+  batchRenameMedia: (ids: number[], dry_run: boolean) =>
+    request<BatchRenameMediaResponse>("/api/media/batch-rename", {
+      method: "POST",
+      body: JSON.stringify({ ids, dry_run }),
     }),
   listRequests: () => request<MediaRequest[]>("/api/requests"),
   createRequest: (payload: {

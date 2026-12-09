@@ -1,12 +1,16 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FolderSync,
+  Layers,
   RefreshCw,
   Search,
   Subtitles,
   Wand2,
+  X,
 } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -19,6 +23,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -34,6 +39,15 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import {
   Table,
   TableBody,
@@ -46,11 +60,18 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   api,
   formatBytes,
+  type BatchRenameMediaResponse,
   type MediaItem,
   type RenameMediaResponse,
 } from "@/lib/api"
 
-type LibraryFilter = "all" | "missing_sub" | "needs_rename" | "anime"
+type LibraryFilter =
+  | "all"
+  | "missing_sub"
+  | "needs_rename"
+  | "movie"
+  | "tv"
+  | "anime"
 
 function subtitleBadge(status: string) {
   switch (status) {
@@ -70,11 +91,17 @@ function subtitleBadge(status: string) {
 export function LibraryPage() {
   const [activeTab, setActiveTab] = useState("media")
   const [filter, setFilter] = useState<LibraryFilter>("all")
+  const [keyword, setKeyword] = useState("")
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+
   const [subInput, setSubInput] = useState("")
   const [subQuery, setSubQuery] = useState("")
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
   const [renameTarget, setRenameTarget] = useState<MediaItem | null>(null)
   const [renamePreview, setRenamePreview] = useState<RenameMediaResponse | null>(null)
+  const [batchPreview, setBatchPreview] = useState<BatchRenameMediaResponse | null>(null)
   const queryClient = useQueryClient()
 
   const mediaQuery = useQuery({
@@ -115,13 +142,34 @@ export function LibraryPage() {
 
   const applyRenameMutation = useMutation({
     mutationFn: (item: MediaItem) => api.renameMedia(item.id, false),
-    onSuccess: (res) => {
+    onSuccess: (res, item) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      setSelectedIds((prev) => prev.filter((id) => id !== item.id))
       setRenameTarget(null)
       setRenamePreview(null)
       setBanner({ ok: true, text: res.message })
     },
     onError: (err) => setBanner({ ok: false, text: `重命名失败：${err.message}` }),
+  })
+
+  const batchPreviewMutation = useMutation({
+    mutationFn: (ids: number[]) => api.batchRenameMedia(ids, true),
+    onSuccess: (res) => setBatchPreview(res),
+    onError: (err) => setBanner({ ok: false, text: `批量预览失败：${err.message}` }),
+  })
+
+  const batchApplyMutation = useMutation({
+    mutationFn: (ids: number[]) => api.batchRenameMedia(ids, false),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      setBatchPreview(null)
+      setSelectedIds([])
+      setBanner({
+        ok: res.failed === 0,
+        text: `批量重命名完成：成功 ${res.succeeded} 条，失败/跳过 ${res.failed} 条，已统一通知 Jellyfin 刷新媒体库。`,
+      })
+    },
+    onError: (err) => setBanner({ ok: false, text: `批量重命名失败：${err.message}` }),
   })
 
   const allMedia = mediaQuery.data ?? []
@@ -130,12 +178,64 @@ export function LibraryPage() {
     (m) => m.library_path && !m.naming_compliant
   ).length
 
-  const filteredMedia = allMedia.filter((m) => {
-    if (filter === "missing_sub") return m.subtitle_status === "missing"
-    if (filter === "needs_rename") return Boolean(m.library_path) && !m.naming_compliant
-    if (filter === "anime") return m.is_anime
-    return true
-  })
+  const filteredMedia = useMemo(() => {
+    const q = keyword.trim().toLowerCase()
+    return allMedia.filter((m) => {
+      if (filter === "missing_sub" && m.subtitle_status !== "missing") return false
+      if (filter === "needs_rename" && (!m.library_path || m.naming_compliant)) return false
+      if (filter === "movie" && m.media_type !== "movie") return false
+      if (filter === "tv" && m.media_type !== "tv") return false
+      if (filter === "anime" && !m.is_anime) return false
+      if (q) {
+        const hay = `${m.title} ${m.original_title ?? ""} ${m.library_path ?? ""}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [allMedia, filter, keyword])
+
+  const totalPages = Math.max(1, Math.ceil(filteredMedia.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+  const pageItems = useMemo(() => {
+    const start = (safePage - 1) * pageSize
+    return filteredMedia.slice(start, start + pageSize)
+  }, [filteredMedia, safePage, pageSize])
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const allPageSelected =
+    pageItems.length > 0 && pageItems.every((item) => selectedSet.has(item.id))
+
+  const renameableFilteredIds = useMemo(
+    () =>
+      filteredMedia
+        .filter((m) => Boolean(m.library_path) && !m.naming_compliant)
+        .map((m) => m.id),
+    [filteredMedia]
+  )
+
+  function toggleOne(id: number, checked: boolean) {
+    setSelectedIds((prev) =>
+      checked ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((x) => x !== id)
+    )
+  }
+
+  function toggleCurrentPage(checked: boolean) {
+    const pageIdList = pageItems.map((m) => m.id)
+    setSelectedIds((prev) => {
+      if (checked) {
+        const next = new Set(prev)
+        for (const id of pageIdList) next.add(id)
+        return Array.from(next)
+      }
+      const remove = new Set(pageIdList)
+      return prev.filter((id) => !remove.has(id))
+    })
+  }
+
+  function handleFilterChange(next: LibraryFilter) {
+    setFilter(next)
+    setPage(1)
+  }
 
   function handleSubSearch(e: React.FormEvent) {
     e.preventDefault()
@@ -156,7 +256,7 @@ export function LibraryPage() {
             已有媒体库整理与增强
           </h1>
           <p className="text-sm text-muted-foreground">
-            同步现有 Jellyfin 媒体库，自动体检中文字幕覆盖与 [tmdbid] 命名规范，支持预览后安全重命名与字幕补全。
+            同步现有 Jellyfin 媒体库，支持分页检索、多选批量安全重命名（自动附带外挂字幕）与中文字幕体检。
           </p>
         </div>
 
@@ -172,7 +272,7 @@ export function LibraryPage() {
       {banner && (
         <Alert variant={banner.ok ? "default" : "destructive"}>
           <CheckCircle2 className="size-4" />
-          <AlertTitle>{banner.ok ? "同步 / 整理状态" : "操作失败"}</AlertTitle>
+          <AlertTitle>{banner.ok ? "同步 / 整理状态" : "操作提示"}</AlertTitle>
           <AlertDescription>{banner.text}</AlertDescription>
         </Alert>
       )}
@@ -216,120 +316,256 @@ export function LibraryPage() {
         </TabsList>
 
         <TabsContent value="media" className="flex flex-col gap-4 pt-2">
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                ["all", `全部 (${allMedia.length})`],
-                ["missing_sub", `缺中文字幕 (${missingSubCount})`],
-                ["needs_rename", `待规范命名 (${needsRenameCount})`],
-                ["anime", "仅看日漫"],
-              ] as const
-            ).map(([key, label]) => (
-              <Button
-                key={key}
-                size="sm"
-                variant={filter === key ? "default" : "outline"}
-                onClick={() => setFilter(key)}
-              >
-                {label}
-              </Button>
-            ))}
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ["all", `全部 (${allMedia.length})`],
+                  ["missing_sub", `缺中字 (${missingSubCount})`],
+                  ["needs_rename", `待整理 (${needsRenameCount})`],
+                  ["movie", "电影"],
+                  ["tv", "剧集"],
+                  ["anime", "日漫"],
+                ] as const
+              ).map(([key, label]) => (
+                <Button
+                  key={key}
+                  size="sm"
+                  variant={filter === key ? "default" : "outline"}
+                  onClick={() => handleFilterChange(key)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+
+            <div className="flex w-full items-center gap-2 lg:w-80">
+              <Input
+                placeholder="筛选片名、原名或路径..."
+                value={keyword}
+                onChange={(e) => {
+                  setKeyword(e.target.value)
+                  setPage(1)
+                }}
+              />
+            </div>
           </div>
 
+          <Card className="bg-muted/30">
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <Layers className="size-4 text-muted-foreground" />
+                <span>
+                  已选 <strong>{selectedIds.length}</strong> 项
+                </span>
+                {renameableFilteredIds.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setSelectedIds(renameableFilteredIds)}
+                  >
+                    全选当前筛选待整理 ({renameableFilteredIds.length})
+                  </Button>
+                )}
+                {selectedIds.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSelectedIds([])}
+                  >
+                    <X data-icon="inline-start" />
+                    清空
+                  </Button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  disabled={selectedIds.length === 0 || batchPreviewMutation.isPending}
+                  onClick={() => batchPreviewMutation.mutate(selectedIds)}
+                >
+                  <Wand2 data-icon="inline-start" />
+                  {batchPreviewMutation.isPending
+                    ? "正在生成批量预览..."
+                    : `批量预览并整理 (${selectedIds.length})`}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
           <Card>
-            <CardHeader>
-              <CardTitle>Jellyfin 媒体体检清单</CardTitle>
-              <CardDescription>
-                直接读取 Jellyfin 媒体流判断内封/外挂中字；点击「预览整理」先查看新旧路径，绝不盲改磁盘文件。
-              </CardDescription>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <CardTitle>Jellyfin 媒体体检清单</CardTitle>
+                <CardDescription>
+                  共匹配 {filteredMedia.length} 部，当前显示第 {safePage} / {totalPages} 页
+                </CardDescription>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">每页</span>
+                <Select
+                  value={String(pageSize)}
+                  onValueChange={(v) => {
+                    if (v) {
+                      setPageSize(Number(v))
+                      setPage(1)
+                    }
+                  }}
+                >
+                  <SelectTrigger size="sm" className="w-20">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="20">20</SelectItem>
+                      <SelectItem value="50">50</SelectItem>
+                      <SelectItem value="100">100</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </div>
             </CardHeader>
-            <CardContent>
-              {filteredMedia.length > 0 ? (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>片名与当前路径</TableHead>
-                      <TableHead>分类</TableHead>
-                      <TableHead>字幕体检</TableHead>
-                      <TableHead>命名规范</TableHead>
-                      <TableHead className="text-right">增强操作</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredMedia.map((m) => (
-                      <TableRow key={m.id}>
-                        <TableCell className="max-w-sm">
-                          <div className="flex flex-col gap-0.5">
-                            <span className="truncate font-medium">
-                              {m.title} {m.year ? `(${m.year})` : ""}
-                            </span>
-                            {m.library_path && (
-                              <span className="truncate font-mono text-xs text-muted-foreground">
-                                {m.library_path}
+
+            <CardContent className="flex flex-col gap-4">
+              {pageItems.length > 0 ? (
+                <>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="w-10">
+                          <Checkbox
+                            checked={allPageSelected}
+                            onCheckedChange={(checked) =>
+                              toggleCurrentPage(Boolean(checked))
+                            }
+                            aria-label="全选当前页"
+                          />
+                        </TableHead>
+                        <TableHead>片名与当前路径</TableHead>
+                        <TableHead>分类</TableHead>
+                        <TableHead>字幕体检</TableHead>
+                        <TableHead>命名规范</TableHead>
+                        <TableHead className="text-right">操作</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {pageItems.map((m) => (
+                        <TableRow key={m.id}>
+                          <TableCell>
+                            <Checkbox
+                              checked={selectedSet.has(m.id)}
+                              onCheckedChange={(checked) =>
+                                toggleOne(m.id, Boolean(checked))
+                              }
+                              aria-label={`选择 ${m.title}`}
+                            />
+                          </TableCell>
+                          <TableCell className="max-w-sm">
+                            <div className="flex flex-col gap-0.5">
+                              <span className="truncate font-medium">
+                                {m.title} {m.year ? `(${m.year})` : ""}
                               </span>
+                              {m.library_path && (
+                                <span className="truncate font-mono text-xs text-muted-foreground">
+                                  {m.library_path}
+                                </span>
+                              )}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex gap-1">
+                              <Badge variant="secondary">
+                                {m.media_type === "movie" ? "电影" : "剧集"}
+                              </Badge>
+                              {m.is_anime && <Badge>日漫</Badge>}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex flex-col gap-1">
+                              <div>{subtitleBadge(m.subtitle_status)}</div>
+                              {m.subtitle_summary && (
+                                <span className="text-xs text-muted-foreground">
+                                  {m.subtitle_summary}
+                                </span>
+                              )}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            {m.naming_compliant ? (
+                              <Badge variant="secondary">已规范</Badge>
+                            ) : m.library_path ? (
+                              <Badge variant="outline">建议补充 tmdbid</Badge>
+                            ) : (
+                              <Badge variant="outline">未入库</Badge>
                             )}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex gap-1">
-                            <Badge variant="secondary">
-                              {m.media_type === "movie" ? "电影" : "剧集"}
-                            </Badge>
-                            {m.is_anime && <Badge>日漫</Badge>}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex flex-col gap-1">
-                            <div>{subtitleBadge(m.subtitle_status)}</div>
-                            {m.subtitle_summary && (
-                              <span className="text-xs text-muted-foreground">
-                                {m.subtitle_summary}
-                              </span>
-                            )}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          {m.naming_compliant ? (
-                            <Badge variant="secondary">已规范</Badge>
-                          ) : m.library_path ? (
-                            <Badge variant="outline">建议补充 tmdbid</Badge>
-                          ) : (
-                            <Badge variant="outline">未入库</Badge>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <div className="flex justify-end gap-1.5">
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() => jumpToSubtitleSearch(m.title)}
-                            >
-                              <Subtitles data-icon="inline-start" />
-                              搜字幕
-                            </Button>
-                            {m.library_path && !m.naming_compliant && (
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="flex justify-end gap-1.5">
                               <Button
                                 size="sm"
-                                variant="secondary"
-                                disabled={previewRenameMutation.isPending}
-                                onClick={() => previewRenameMutation.mutate(m)}
+                                variant="outline"
+                                onClick={() => jumpToSubtitleSearch(m.title)}
                               >
-                                <Wand2 data-icon="inline-start" />
-                                预览整理
+                                <Subtitles data-icon="inline-start" />
+                                搜字幕
                               </Button>
-                            )}
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                              {m.library_path && !m.naming_compliant && (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={previewRenameMutation.isPending}
+                                  onClick={() => previewRenameMutation.mutate(m)}
+                                >
+                                  <Wand2 data-icon="inline-start" />
+                                  预览整理
+                                </Button>
+                              )}
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+
+                  <div className="flex items-center justify-between border-t pt-3">
+                    <span className="text-xs text-muted-foreground">
+                      第 {(safePage - 1) * pageSize + 1} -{" "}
+                      {Math.min(safePage * pageSize, filteredMedia.length)} 条，共{" "}
+                      {filteredMedia.length} 条
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={safePage <= 1}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      >
+                        <ChevronLeft data-icon="inline-start" />
+                        上一页
+                      </Button>
+                      <span className="text-xs text-muted-foreground">
+                        {safePage} / {totalPages}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      >
+                        下一页
+                        <ChevronRight data-icon="inline-end" />
+                      </Button>
+                    </div>
+                  </div>
+                </>
               ) : (
                 <Empty>
                   <EmptyHeader>
                     <EmptyTitle>当前筛选下暂无媒体</EmptyTitle>
                     <EmptyDescription>
-                      点击右上角「从 Jellyfin 同步已有库」一键导入你现有的电影、剧集与字幕状态。
+                      调整筛选条件，或点击右上角「从 Jellyfin 同步已有库」导入数据。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
@@ -446,6 +682,7 @@ export function LibraryPage() {
         </TabsContent>
       </Tabs>
 
+      {/* Single Rename Preview Dialog */}
       <Dialog
         open={renameTarget !== null && renamePreview !== null}
         onOpenChange={(open) => {
@@ -468,14 +705,14 @@ export function LibraryPage() {
                   <Alert variant="destructive">
                     <AlertTitle>路径未在当前主机找到</AlertTitle>
                     <AlertDescription>
-                      Jellyfin 报告的路径在当前机器上不可访问（可能是容器内路径与宿主机挂载路径不同）。挂载一致后即可直接一键执行重命名。
+                      请检查「设置 → TMDB & Jellyfin」中的路径前缀映射是否正确。
                     </AlertDescription>
                   </Alert>
                 )}
 
                 <div className="flex flex-col gap-2 rounded-lg border p-3">
                   {renamePreview.moves.map((mv, idx) => (
-                    <div key={idx} className="flex flex-col gap-1 text-xs font-mono">
+                    <div key={idx} className="flex flex-col gap-1 font-mono text-xs">
                       <span className="break-all text-muted-foreground">- {mv.from}</span>
                       <span className="break-all text-foreground">+ {mv.to}</span>
                     </div>
@@ -498,7 +735,80 @@ export function LibraryPage() {
                   onClick={() => applyRenameMutation.mutate(renameTarget)}
                 >
                   <FolderSync data-icon="inline-start" />
-                  {applyRenameMutation.isPending ? "执行中..." : "确认执行重命名并刷新 Jellyfin"}
+                  {applyRenameMutation.isPending
+                    ? "执行中..."
+                    : "确认执行重命名并刷新 Jellyfin"}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Batch Rename Preview Dialog */}
+      <Dialog
+        open={batchPreview !== null}
+        onOpenChange={(open) => {
+          if (!open) setBatchPreview(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-3xl">
+          {batchPreview && (
+            <>
+              <DialogHeader>
+                <DialogTitle>
+                  批量安全整理预览（共 {batchPreview.total} 部）
+                </DialogTitle>
+                <DialogDescription>
+                  就绪可执行 {batchPreview.succeeded} 部，缺失/不可达 {batchPreview.failed}{" "}
+                  部（执行完后统一刷新一次 Jellyfin）。
+                </DialogDescription>
+              </DialogHeader>
+
+              <ScrollArea className="max-h-96 rounded-lg border p-3">
+                <div className="flex flex-col gap-3">
+                  {batchPreview.items.map((item) => (
+                    <div
+                      key={item.media_id}
+                      className="flex flex-col gap-1.5 rounded-md border p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-medium">{item.title}</span>
+                        <Badge variant={item.ok ? "secondary" : "destructive"}>
+                          {item.message}
+                        </Badge>
+                      </div>
+                      {item.moves.map((mv, idx) => (
+                        <div key={idx} className="flex flex-col gap-0.5 font-mono text-xs">
+                          <span className="break-all text-muted-foreground">
+                            - {mv.from}
+                          </span>
+                          <span className="break-all text-foreground">+ {mv.to}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </ScrollArea>
+
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setBatchPreview(null)}>
+                  取消
+                </Button>
+                <Button
+                  disabled={
+                    batchPreview.succeeded === 0 || batchApplyMutation.isPending
+                  }
+                  onClick={() =>
+                    batchApplyMutation.mutate(
+                      batchPreview.items.filter((i) => i.ok).map((i) => i.media_id)
+                    )
+                  }
+                >
+                  <FolderSync data-icon="inline-start" />
+                  {batchApplyMutation.isPending
+                    ? "正在批量执行..."
+                    : `确认批量整理 ${batchPreview.succeeded} 部并刷新 Jellyfin`}
                 </Button>
               </DialogFooter>
             </>

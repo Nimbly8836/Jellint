@@ -175,6 +175,32 @@ pub struct RenameMediaResponse {
     pub message: String,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BatchRenameMediaInput {
+    pub ids: Vec<i64>,
+    #[serde(default = "default_true_bool")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BatchRenameItemResult {
+    pub media_id: i64,
+    pub title: String,
+    pub ok: bool,
+    pub source_exists: bool,
+    pub moves: Vec<RenameMoveItem>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BatchRenameMediaResponse {
+    pub dry_run: bool,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub items: Vec<BatchRenameItemResult>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DownloadsOverview {
     pub tasks: Vec<DownloadTask>,
@@ -200,6 +226,7 @@ pub struct DownloadsOverview {
         list_seasons,
         upsert_season,
         rename_media,
+        batch_rename_media,
         sync_jellyfin_library,
         list_requests,
         create_request,
@@ -222,6 +249,9 @@ pub struct DownloadsOverview {
         RenameMediaInput,
         RenameMoveItem,
         RenameMediaResponse,
+        BatchRenameMediaInput,
+        BatchRenameItemResult,
+        BatchRenameMediaResponse,
         MediaRequest,
         CreateMediaRequestInput,
         UpdateSeasonConfigInput,
@@ -261,6 +291,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media", get(list_media))
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
         .route("/media/{id}/rename", post(rename_media))
+        .route("/media/batch-rename", post(batch_rename_media))
         .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
         .route("/downloads", get(list_downloads))
@@ -672,19 +703,11 @@ async fn sync_jellyfin_library(
     }))
 }
 
-#[utoipa::path(post, path = "/api/media/{id}/rename", request_body = RenameMediaInput, responses((status = 200, body = RenameMediaResponse)))]
-async fn rename_media(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Json(input): Json<RenameMediaInput>,
-) -> AppResult<Json<RenameMediaResponse>> {
-    let media = state
-        .db
-        .get_media(id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
-
-    let settings = state.db.get_app_settings(&state.config).await?;
+fn plan_media_rename_moves(
+    media: &MediaItem,
+    settings: &AppSettings,
+    override_target: Option<String>,
+) -> AppResult<(String, bool, Vec<RenameMoveItem>)> {
     let raw_source = media
         .library_path
         .as_deref()
@@ -696,9 +719,8 @@ async fn rename_media(
         &settings.jellyfin.local_path_prefix,
     );
 
-    let target_str = input
-        .target_path
-        .or(media.suggested_path.clone())
+    let target_str = override_target
+        .or_else(|| media.suggested_path.clone())
         .ok_or_else(|| AppError::BadRequest("no target_path available".into()))?;
 
     let src = PathBuf::from(&source_str);
@@ -710,7 +732,6 @@ async fn rename_media(
         to: dst.to_string_lossy().into_owned(),
     }];
 
-    // For movies, also plan moving sibling subtitle files sharing the same filename stem
     if media.media_type == "movie" && source_exists {
         if let (Some(src_parent), Some(src_stem), Some(dst_parent), Some(dst_stem)) = (
             src.parent(),
@@ -742,30 +763,11 @@ async fn rename_media(
         }
     }
 
-    if input.dry_run {
-        let message = if source_exists {
-            format!("预览完成：将移动 {} 个文件/目录（尚未修改磁盘）", moves.len())
-        } else {
-            format!(
-                "当前主机找不到源路径 `{source_str}`（Jellyfin 可能运行在容器内路径，请在执行前确认路径映射）"
-            )
-        };
-        return Ok(Json(RenameMediaResponse {
-            dry_run: true,
-            executed: false,
-            source_exists,
-            moves,
-            message,
-        }));
-    }
+    Ok((target_str, source_exists, moves))
+}
 
-    if !source_exists {
-        return Err(AppError::BadRequest(format!(
-            "源路径不存在，无法重命名：{source_str}"
-        )));
-    }
-
-    for mv in &moves {
+fn execute_rename_moves(moves: &[RenameMoveItem]) -> AppResult<()> {
+    for mv in moves {
         let from_p = PathBuf::from(&mv.from);
         let to_p = PathBuf::from(&mv.to);
         if from_p == to_p {
@@ -786,12 +788,51 @@ async fn rename_media(
             }
         }
     }
+    Ok(())
+}
 
+#[utoipa::path(post, path = "/api/media/{id}/rename", request_body = RenameMediaInput, responses((status = 200, body = RenameMediaResponse)))]
+async fn rename_media(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<RenameMediaInput>,
+) -> AppResult<Json<RenameMediaResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let (target_str, source_exists, moves) =
+        plan_media_rename_moves(&media, &settings, input.target_path)?;
+
+    if input.dry_run {
+        let message = if source_exists {
+            format!("预览完成：将移动 {} 个文件/目录（尚未修改磁盘）", moves.len())
+        } else {
+            format!(
+                "当前主机找不到源路径 `{}`（请检查 Jellyfin 路径前缀映射）",
+                moves.first().map(|m| m.from.as_str()).unwrap_or("")
+            )
+        };
+        return Ok(Json(RenameMediaResponse {
+            dry_run: true,
+            executed: false,
+            source_exists,
+            moves,
+            message,
+        }));
+    }
+
+    if !source_exists {
+        return Err(AppError::BadRequest("源路径不存在，无法重命名".into()));
+    }
+
+    execute_rename_moves(&moves)?;
     state.db.mark_media_renamed(id, &target_str).await?;
 
-    let settings = state.db.get_app_settings(&state.config).await?;
     if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
-        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
         let _ = jf.refresh_library().await;
     }
 
@@ -801,6 +842,131 @@ async fn rename_media(
         source_exists: true,
         moves,
         message: "重命名整理完成，并已通知 Jellyfin 刷新媒体库".to_string(),
+    }))
+}
+
+#[utoipa::path(post, path = "/api/media/batch-rename", request_body = BatchRenameMediaInput, responses((status = 200, body = BatchRenameMediaResponse)))]
+async fn batch_rename_media(
+    State(state): State<AppState>,
+    Json(input): Json<BatchRenameMediaInput>,
+) -> AppResult<Json<BatchRenameMediaResponse>> {
+    if input.ids.is_empty() {
+        return Err(AppError::BadRequest("请至少选择一条媒体记录".into()));
+    }
+
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let mut items = Vec::with_capacity(input.ids.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for id in input.ids {
+        let Some(media) = state.db.get_media(id).await? else {
+            failed += 1;
+            items.push(BatchRenameItemResult {
+                media_id: id,
+                title: format!("#{id}"),
+                ok: false,
+                source_exists: false,
+                moves: vec![],
+                message: "未找到对应媒体记录".into(),
+            });
+            continue;
+        };
+
+        let planned = match plan_media_rename_moves(&media, &settings, None) {
+            Ok(p) => p,
+            Err(err) => {
+                failed += 1;
+                items.push(BatchRenameItemResult {
+                    media_id: id,
+                    title: media.title,
+                    ok: false,
+                    source_exists: false,
+                    moves: vec![],
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let (target_str, source_exists, moves) = planned;
+        if input.dry_run {
+            if source_exists {
+                succeeded += 1;
+            } else {
+                failed += 1;
+            }
+            items.push(BatchRenameItemResult {
+                media_id: id,
+                title: media.title,
+                ok: source_exists,
+                source_exists,
+                message: if source_exists {
+                    format!("就绪：{} 个文件/目录", moves.len())
+                } else {
+                    "本机未找到源路径".into()
+                },
+                moves,
+            });
+            continue;
+        }
+
+        if !source_exists {
+            failed += 1;
+            items.push(BatchRenameItemResult {
+                media_id: id,
+                title: media.title,
+                ok: false,
+                source_exists: false,
+                moves,
+                message: "本机未找到源路径，已跳过".into(),
+            });
+            continue;
+        }
+
+        match execute_rename_moves(&moves) {
+            Ok(()) => {
+                state.db.mark_media_renamed(id, &target_str).await?;
+                succeeded += 1;
+                items.push(BatchRenameItemResult {
+                    media_id: id,
+                    title: media.title,
+                    ok: true,
+                    source_exists: true,
+                    moves,
+                    message: "已完成".into(),
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                items.push(BatchRenameItemResult {
+                    media_id: id,
+                    title: media.title,
+                    ok: false,
+                    source_exists: true,
+                    moves,
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    // Trigger a single serialized Jellyfin refresh at the end of the batch
+    if !input.dry_run
+        && succeeded > 0
+        && settings.jellyfin.auto_refresh
+        && !settings.jellyfin.url.trim().is_empty()
+    {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(BatchRenameMediaResponse {
+        dry_run: input.dry_run,
+        total: items.len(),
+        succeeded,
+        failed,
+        items,
     }))
 }
 

@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Film, Plus, Search, Sparkles, Star } from "lucide-react"
+import { ChevronLeft, ChevronRight, Film, Plus, Search, Sparkles, Star } from "lucide-react"
 import { Link, useNavigate } from "react-router-dom"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -36,16 +36,17 @@ export function DiscoverPage() {
   const [searchInput, setSearchInput] = useState("")
   const [submittedQuery, setSubmittedQuery] = useState("")
   const [mediaType, setMediaType] = useState("all")
+  const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<TmdbSummary | null>(null)
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
   const discoverQuery = useQuery({
-    queryKey: ["discover", submittedQuery, mediaType],
+    queryKey: ["discover", submittedQuery, mediaType, page],
     queryFn: () =>
       submittedQuery.trim()
-        ? api.discoverSearch(submittedQuery.trim())
-        : api.discoverTrending(mediaType),
+        ? api.discoverSearch(submittedQuery.trim(), page)
+        : api.discoverTrending(mediaType, page),
     retry: false,
   })
 
@@ -71,7 +72,13 @@ export function DiscoverPage() {
 
   function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault()
+    setPage(1)
     setSubmittedQuery(searchInput)
+  }
+
+  function handleMediaTypeChange(next: string) {
+    setMediaType(next)
+    setPage(1)
   }
 
   return (
@@ -98,7 +105,7 @@ export function DiscoverPage() {
       </div>
 
       {!submittedQuery.trim() && (
-        <Tabs value={mediaType} onValueChange={setMediaType}>
+        <Tabs value={mediaType} onValueChange={handleMediaTypeChange}>
           <TabsList>
             <TabsTrigger value="all">全部热门</TabsTrigger>
             <TabsTrigger value="movie">电影</TabsTrigger>
@@ -131,58 +138,82 @@ export function DiscoverPage() {
           ))}
         </div>
       ) : discoverQuery.data && discoverQuery.data.length > 0 ? (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {discoverQuery.data.map((item) => {
-            const poster = tmdbPosterUrl(item.poster_path)
-            return (
-              <Card
-                key={`${item.media_type}-${item.tmdb_id}`}
-                className="cursor-pointer overflow-hidden p-0 transition-transform hover:-translate-y-0.5"
-                onClick={() => setSelected(item)}
-              >
-                <div className="relative aspect-[2/3] w-full bg-muted">
-                  {poster ? (
-                    <img
-                      src={poster}
-                      alt={item.title}
-                      loading="lazy"
-                      className="size-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex size-full items-center justify-center text-muted-foreground">
-                      <Film className="size-8" />
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {discoverQuery.data.map((item) => {
+              const poster = tmdbPosterUrl(item.poster_path)
+              return (
+                <Card
+                  key={`${item.media_type}-${item.tmdb_id}`}
+                  className="cursor-pointer overflow-hidden p-0 transition-transform hover:-translate-y-0.5"
+                  onClick={() => setSelected(item)}
+                >
+                  <div className="relative aspect-[2/3] w-full bg-muted">
+                    {poster ? (
+                      <img
+                        src={poster}
+                        alt={item.title}
+                        loading="lazy"
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex size-full items-center justify-center text-muted-foreground">
+                        <Film className="size-8" />
+                      </div>
+                    )}
+                    <div className="absolute top-2 left-2 flex flex-wrap gap-1">
+                      <Badge variant="secondary">
+                        {item.media_type === "movie" ? "电影" : "剧集"}
+                      </Badge>
+                      {item.is_anime && (
+                        <Badge variant="default">
+                          <Sparkles data-icon="inline-start" />
+                          日漫
+                        </Badge>
+                      )}
+                      {item.in_library && (
+                        <Badge variant="outline" className="bg-background/85">
+                          已在库中
+                        </Badge>
+                      )}
                     </div>
-                  )}
-                  <div className="absolute top-2 left-2 flex flex-wrap gap-1">
-                    <Badge variant="secondary">
-                      {item.media_type === "movie" ? "电影" : "剧集"}
-                    </Badge>
-                    {item.is_anime && (
-                      <Badge variant="default">
-                        <Sparkles data-icon="inline-start" />
-                        日漫
-                      </Badge>
-                    )}
-                    {item.in_library && (
-                      <Badge variant="outline" className="bg-background/85">
-                        已在库中
-                      </Badge>
-                    )}
                   </div>
-                </div>
-                <CardHeader className="p-3">
-                  <CardTitle className="truncate text-sm">{item.title}</CardTitle>
-                  <CardDescription className="flex items-center justify-between text-xs">
-                    <span>{item.release_date?.slice(0, 4) ?? "未知"}</span>
-                    <span className="flex items-center gap-1">
-                      <Star className="size-3" />
-                      {item.vote_average.toFixed(1)}
-                    </span>
-                  </CardDescription>
-                </CardHeader>
-              </Card>
-            )
-          })}
+                  <CardHeader className="p-3">
+                    <CardTitle className="truncate text-sm">{item.title}</CardTitle>
+                    <CardDescription className="flex items-center justify-between text-xs">
+                      <span>{item.release_date?.slice(0, 4) ?? "未知"}</span>
+                      <span className="flex items-center gap-1">
+                        <Star className="size-3" />
+                        {item.vote_average.toFixed(1)}
+                      </span>
+                    </CardDescription>
+                  </CardHeader>
+                </Card>
+              )
+            })}
+          </div>
+
+          <div className="flex items-center justify-center gap-3 pt-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page <= 1 || discoverQuery.isFetching}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              <ChevronLeft data-icon="inline-start" />
+              上一页
+            </Button>
+            <span className="text-sm text-muted-foreground">第 {page} 页</span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={discoverQuery.isFetching}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              下一页
+              <ChevronRight data-icon="inline-end" />
+            </Button>
+          </div>
         </div>
       ) : (
         !discoverQuery.isError && (
