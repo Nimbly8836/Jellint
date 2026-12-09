@@ -39,6 +39,17 @@ impl Database {
             crate::error::AppError::Internal(format!("database migration failed: {e}"))
         })?;
 
+        // Clean up any zombie 'running' jobs left over from a previous server restart/crash
+        let _ = sqlx::query(
+            "UPDATE activity_jobs
+             SET status = 'failed',
+                 error_message = COALESCE(error_message, '任务因超时或服务重启已中断'),
+                 updated_at = datetime('now')
+             WHERE status = 'running'",
+        )
+        .execute(&pool)
+        .await;
+
         Ok(Self { pool })
     }
 
@@ -397,7 +408,7 @@ impl Database {
     ) -> AppResult<MediaRequest> {
         let id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO requests (media_id, requested_by, scope, status, note)
-             VALUES (?, ?, ?, 'approved', ?) RETURNING id",
+             VALUES (?, ?, ?, 'searching', ?) RETURNING id",
         )
         .bind(media_id)
         .bind(requested_by)
@@ -411,6 +422,31 @@ impl Database {
             .fetch_one(&self.pool)
             .await?;
         Ok(row)
+    }
+
+    pub async fn get_request(&self, id: i64) -> AppResult<Option<MediaRequest>> {
+        let row = sqlx::query_as::<_, MediaRequest>("SELECT * FROM requests WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn update_request_status(
+        &self,
+        id: i64,
+        status: &str,
+        note: Option<&str>,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE requests SET status = ?, note = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(status)
+        .bind(note)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

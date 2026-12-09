@@ -146,12 +146,9 @@ export function TasksPage() {
     mutationFn: () => api.autoGrabSubtitles({ limit: 15, background: true }),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
-      if (res.job_id) {
-        setExpandedIds((prev) => ({ ...prev, [res.job_id!]: true }))
-      }
       setNotice({
         ok: true,
-        text: `已启动后台自动抓字幕任务（阈值 ≥${res.min_score} 分），下方将实时滚动每一步进度与日志。`,
+        text: `已启动后台自动抓字幕任务（阈值 ≥${res.min_score} 分），点击任务卡片可展开查看详细日志。`,
       })
     },
     onError: (err) => setNotice({ ok: false, text: `启动自动抓字幕失败：${err.message}` }),
@@ -173,8 +170,7 @@ export function TasksPage() {
     kindFilter === "all" ? jobs : jobs.filter((j) => j.kind === kindFilter)
 
   function isJobExpanded(job: ActivityJob) {
-    if (job.id in expandedIds) return expandedIds[job.id]
-    return job.status === "running"
+    return Boolean(expandedIds[job.id])
   }
 
   function toggleJob(id: number, current: boolean) {
@@ -300,7 +296,7 @@ export function TasksPage() {
             <CardHeader>
               <CardTitle>实时任务进度与执行日志</CardTitle>
               <CardDescription>
-                运行中的任务会自动展开实时日志（每 2 秒刷新），点击任意历史任务可展开完整步骤详情。
+                默认收起详情以保持页面整洁，点击任意任务卡片可展开查看完整逐行日志（运行中每 2 秒自动刷新进度）。
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-3">

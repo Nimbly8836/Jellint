@@ -181,6 +181,48 @@ pub fn normalize_lang_tag(lang: &str) -> &'static str {
     }
 }
 
+pub fn score_title_relevance(candidate_name: &str, query_title: &str) -> i32 {
+    let normalize = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c) || ('\u{3040}'..='\u{30FF}').contains(c))
+            .collect()
+    };
+
+    let cand_norm = normalize(candidate_name);
+    let query_norm = normalize(query_title);
+    if query_norm.is_empty() || cand_norm.is_empty() {
+        return 0;
+    }
+
+    // Exact normalized substring match (e.g. "龙猫" in "【龙猫】My Neighbor Totoro")
+    if cand_norm.contains(&query_norm) {
+        return 90;
+    }
+
+    // Word-level token overlap for multi-word English/Latin titles
+    let tokens: Vec<String> = query_title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(ToString::to_string)
+        .collect();
+
+    if tokens.len() >= 2 {
+        let matched = tokens.iter().filter(|t| cand_norm.contains(t.as_str())).count();
+        let ratio = (matched * 100) / tokens.len();
+        if ratio >= 75 {
+            return 85;
+        }
+        if ratio >= 50 {
+            return 55;
+        }
+    }
+
+    // No meaningful title match -> prevents Assrt fuzzy garbage (e.g. Naruto/Code Geass) from passing!
+    15
+}
+
 // ---------------------------------------------------------------------------
 // 1. AnimeTosho.net Provider — 100% Free, Zero API Key Required!
 // ---------------------------------------------------------------------------
@@ -444,11 +486,13 @@ impl SubtitleProvider for AssrtProvider {
                     .and_then(Value::as_str)
                     .unwrap_or("zh-Hans")
                     .to_string();
-                let score = item
-                    .get("vote_score")
-                    .and_then(Value::as_i64)
-                    .map(|v| v as i32)
-                    .unwrap_or(65);
+                let mut score = score_title_relevance(name, &query.title);
+                if score >= 50 && (lang.contains("简") || lang.contains("中") || lang.to_lowercase().contains("zh")) {
+                    score += 10;
+                }
+                if score >= 50 && ext == "ass" {
+                    score += 5;
+                }
                 Some(SubtitleCandidate {
                     id: id.to_string(),
                     provider: "assrt".to_string(),
@@ -557,11 +601,12 @@ impl SubtitleProvider for AssrtProvider {
         }
 
         let mut last_err = String::new();
-        for url in urls {
+        // Cap fallback attempts to top 3 URLs with 8s timeout each so a slow/493 host never stalls a job
+        for url in urls.into_iter().take(3) {
             match self
                 .http
                 .get(&url)
-                .timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(8))
                 .send()
                 .await
             {

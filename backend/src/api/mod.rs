@@ -309,6 +309,7 @@ pub struct TasksOverview {
         sync_jellyfin_library,
         list_requests,
         create_request,
+        retry_request_search,
         list_downloads,
         grab_release,
         list_tasks,
@@ -389,6 +390,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jellyfin/libraries", get(list_jellyfin_libraries))
         .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
+        .route("/requests/{id}/search", post(retry_request_search))
         .route("/downloads", get(list_downloads))
         .route("/downloads/grab", post(grab_release))
         .route("/tasks", get(list_tasks))
@@ -703,9 +705,270 @@ async fn create_request(
 
     let req = state
         .db
-        .create_request(media.id, &input.requested_by, &input.scope, input.note.as_deref())
+        .create_request(
+            media.id,
+            &input.requested_by,
+            &input.scope,
+            Some("正在向已配置的索引源自动搜种..."),
+        )
         .await?;
+
+    let state_bg = state.clone();
+    let req_id = req.id;
+    tokio::spawn(async move {
+        fulfill_request_in_background(state_bg, req_id, media).await;
+    });
+
     Ok(Json(req))
+}
+
+#[utoipa::path(post, path = "/api/requests/{id}/search", responses((status = 200, body = MediaRequest)))]
+async fn retry_request_search(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<MediaRequest>> {
+    let req = state
+        .db
+        .get_request(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("request #{id} not found")))?;
+    let media = state
+        .db
+        .get_media(req.media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{} not found", req.media_id)))?;
+
+    state
+        .db
+        .update_request_status(id, "searching", Some("正在重新向索引源搜种..."))
+        .await?;
+
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        fulfill_request_in_background(state_bg, id, media).await;
+    });
+
+    let updated = state
+        .db
+        .get_request(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("request #{id} not found")))?;
+    Ok(Json(updated))
+}
+
+async fn fulfill_request_in_background(state: AppState, request_id: i64, media: MediaItem) {
+    let job_id = state
+        .db
+        .start_job("download", &format!("请求自动搜种：{}", media.title))
+        .await
+        .ok();
+
+    let indexers: Vec<_> = state
+        .db
+        .list_indexers()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i.enabled)
+        .collect();
+
+    if indexers.is_empty() {
+        let msg = "尚未配置任何已启用的索引源（请先在「设置 → 索引源」添加 Prowlarr / Jackett / RSS）";
+        let _ = state
+            .db
+            .update_request_status(request_id, "no_results", Some(msg))
+            .await;
+        if let Some(jid) = job_id {
+            let _ = state.db.finish_job(jid, "failed", None, Some(msg)).await;
+        }
+        return;
+    }
+
+    let profiles = state.db.list_profiles().await.unwrap_or_default();
+    let profile = if media.is_anime {
+        profiles.iter().find(|p| p.is_anime_default)
+    } else {
+        profiles.iter().find(|p| !p.is_anime_default)
+    }
+    .or_else(|| profiles.first());
+    let rules = profile
+        .and_then(|p| serde_json::from_str::<ProfileRules>(&p.rules_json).ok())
+        .unwrap_or_default();
+
+    // Try title first; if no candidates, also try original_title (and title + year)
+    let mut queries = vec![media.title.clone()];
+    if let Some(orig) = media.original_title.as_deref().map(str::trim) {
+        if !orig.is_empty() && !queries.iter().any(|q| q.eq_ignore_ascii_case(orig)) {
+            queries.push(orig.to_string());
+        }
+    }
+
+    let mut all_candidates = Vec::new();
+    let mut tried_queries = Vec::new();
+    let mut indexer_errors = Vec::new();
+
+    for q in &queries {
+        tried_queries.push(q.clone());
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    0.35,
+                    &format!("正在 {} 个索引源中搜索「{q}」...", indexers.len()),
+                    &format!("搜索关键词「{q}」（共 {} 个索引源）", indexers.len()),
+                )
+                .await;
+        }
+
+        for indexer in &indexers {
+            let fetched = match indexer.kind.as_str() {
+                "torznab" => search_torznab(&state.http, indexer, q).await,
+                "rss" => fetch_rss(&state.http, indexer, Some(q)).await,
+                _ => continue,
+            };
+            match fetched {
+                Ok(mut items) => {
+                    for item in &mut items {
+                        item.score = score_candidate(item, &rules);
+                    }
+                    all_candidates.extend(items);
+                }
+                Err(err) => {
+                    indexer_errors.push(format!("{}: {err}", indexer.name));
+                }
+            }
+        }
+
+        if all_candidates.iter().any(|c| c.score >= 0) {
+            break;
+        }
+    }
+
+    all_candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
+    let total_found = all_candidates.len();
+    let best = all_candidates.into_iter().find(|c| c.score >= 0);
+
+    let Some(candidate) = best else {
+        let note = if total_found == 0 && !indexer_errors.is_empty() {
+            format!("索引源查询失败：{}", indexer_errors.join("；"))
+        } else if total_found == 0 {
+            format!(
+                "未搜到任何种子（已查 {}，关键词：{}）。可点「手动挑种」换关键词试试。",
+                indexers.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("/"),
+                tried_queries.join(" / ")
+            )
+        } else {
+            format!(
+                "共搜到 {total_found} 个结果，但均不满足画质/做种规则（如 0 做种或排除词）。可点「手动挑种」自行选择。"
+            )
+        };
+        let status = if total_found == 0 && !indexer_errors.is_empty() {
+            "failed"
+        } else {
+            "no_results"
+        };
+        let _ = state
+            .db
+            .update_request_status(request_id, status, Some(&note))
+            .await;
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .finish_job(
+                    jid,
+                    if status == "failed" { "failed" } else { "completed" },
+                    Some(&note),
+                    if status == "failed" { Some(&note) } else { None },
+                )
+                .await;
+        }
+        return;
+    };
+
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                0.75,
+                &format!("命中种子（{}分），正在推送 Transmission...", candidate.score),
+                &format!(
+                    "从 {} 个候选中选中最高分（{}分，做种 {}）：{}",
+                    total_found,
+                    candidate.score,
+                    candidate.seeders.unwrap_or(0),
+                    candidate.title
+                ),
+            )
+            .await;
+    }
+
+    let settings = match state.db.get_app_settings(&state.config).await {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("读取 Transmission 配置失败：{err}");
+            let _ = state
+                .db
+                .update_request_status(request_id, "failed", Some(&msg))
+                .await;
+            if let Some(jid) = job_id {
+                let _ = state.db.finish_job(jid, "failed", None, Some(&msg)).await;
+            }
+            return;
+        }
+    };
+
+    let client = TransmissionClient::new(state.http.clone(), settings.transmission);
+    match client
+        .add_torrent(AddTorrentRequest {
+            filename_or_magnet: candidate.download_url.clone(),
+            download_dir: None,
+            labels: vec!["jellint".to_string()],
+        })
+        .await
+    {
+        Ok(added) => {
+            let _ = state
+                .db
+                .record_download(
+                    &added.hash,
+                    client.kind(),
+                    Some(media.id),
+                    candidate.parsed.season.map(i64::from),
+                    candidate.parsed.episode.map(i64::from),
+                    &candidate.title,
+                    Some(&candidate.download_url),
+                )
+                .await;
+            let note = format!(
+                "已推送至 Transmission：{}（{}分 · 做种 {}）",
+                candidate.title,
+                candidate.score,
+                candidate.seeders.unwrap_or(0)
+            );
+            let _ = state
+                .db
+                .update_request_status(request_id, "downloading", Some(&note))
+                .await;
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "completed", Some(&note), None)
+                    .await;
+            }
+        }
+        Err(err) => {
+            let note = format!("已搜到 {total_found} 个种子，但推送 Transmission 失败：{err}");
+            let _ = state
+                .db
+                .update_request_status(request_id, "failed", Some(&note))
+                .await;
+            if let Some(jid) = job_id {
+                let _ = state.db.finish_job(jid, "failed", None, Some(&note)).await;
+            }
+        }
+    }
 }
 
 #[utoipa::path(get, path = "/api/downloads", responses((status = 200, body = DownloadsOverview)))]

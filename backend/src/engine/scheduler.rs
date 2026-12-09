@@ -39,13 +39,25 @@ pub fn spawn_background_jobs(db: Database, config: AppConfig, http: Client) {
             interval.tick().await;
             if let Ok(settings) = db.get_app_settings(&config).await {
                 if settings.subtitles.auto_download {
+                    // Never overlap if a subtitle job is already running
+                    let has_running = db
+                        .list_jobs(20)
+                        .await
+                        .map(|jobs| jobs.iter().any(|j| j.kind == "subtitle" && j.status == "running"))
+                        .unwrap_or(false);
+                    if has_running {
+                        continue;
+                    }
                     tracing::info!(
                         min_score = settings.subtitles.min_auto_score,
                         "running scheduled missing-subtitle check"
                     );
                     let _ = http
-                        .post(format!("http://127.0.0.1:{}/api/subtitles/auto-grab", config.bind.port()))
-                        .json(&serde_json::json!({ "limit": 10 }))
+                        .post(format!(
+                            "http://127.0.0.1:{}/api/subtitles/auto-grab",
+                            config.bind.port()
+                        ))
+                        .json(&serde_json::json!({ "limit": 10, "background": true }))
                         .send()
                         .await;
                 }

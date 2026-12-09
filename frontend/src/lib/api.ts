@@ -399,6 +399,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  retryRequestSearch: (id: number) =>
+    request<MediaRequest>(`/api/requests/${id}/search`, {
+      method: "POST",
+    }),
   listDownloads: () => request<DownloadsOverview>("/api/downloads"),
   getTasks: () => request<TasksOverview>("/api/tasks"),
   clearFinishedJobs: () =>
