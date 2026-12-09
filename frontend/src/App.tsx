@@ -1,0 +1,39 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom"
+
+import { AppShell } from "@/components/app-shell"
+import { DiscoverPage } from "@/pages/discover-page"
+import { DownloadsPage } from "@/pages/downloads-page"
+import { LibraryPage } from "@/pages/library-page"
+import { RequestsPage } from "@/pages/requests-page"
+import { SettingsPage } from "@/pages/settings-page"
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 30_000,
+      refetchOnWindowFocus: false,
+    },
+  },
+})
+
+export function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<DiscoverPage />} />
+            <Route path="requests" element={<RequestsPage />} />
+            <Route path="downloads" element={<DownloadsPage />} />
+            <Route path="library" element={<LibraryPage />} />
+            <Route path="settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Route>
+        </Routes>
+      </BrowserRouter>
+    </QueryClientProvider>
+  )
+}
+
+export default App

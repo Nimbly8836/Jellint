@@ -1,0 +1,303 @@
+export interface HealthResponse {
+  status: string
+  version: string
+}
+
+export interface ConnectionTestResponse {
+  ok: boolean
+  message: string
+}
+
+export interface TmdbSettings {
+  api_key: string
+  language: string
+}
+
+export interface JellyfinSettings {
+  url: string
+  api_key: string
+  auto_refresh: boolean
+}
+
+export interface TransmissionSettings {
+  url: string
+  username: string
+  password: string
+  download_dir: string
+}
+
+export interface OrganizerSettings {
+  movies_dir: string
+  series_dir: string
+  anime_dir: string
+  prefer_hardlink: boolean
+  min_video_size_mb: number
+  skip_subtitles_for_anime: boolean
+}
+
+export interface SubtitleSettings {
+  languages: string[]
+  auto_download: boolean
+  skip_if_embedded_chinese: boolean
+  assrt_token: string
+  subdl_api_key: string
+  opensubtitles_api_key: string
+  llm_enabled: boolean
+  llm_base_url: string
+  llm_api_key: string
+  llm_model: string
+  llm_bilingual_ass: boolean
+  llm_cultural_notes: boolean
+}
+
+export interface AppSettings {
+  tmdb: TmdbSettings
+  jellyfin: JellyfinSettings
+  transmission: TransmissionSettings
+  organizer: OrganizerSettings
+  subtitles: SubtitleSettings
+}
+
+export interface TmdbSummary {
+  tmdb_id: number
+  media_type: "movie" | "tv" | string
+  title: string
+  original_title: string | null
+  overview: string
+  poster_path: string | null
+  backdrop_path: string | null
+  release_date: string | null
+  vote_average: number
+  is_anime: boolean
+}
+
+export interface Indexer {
+  id: number
+  name: string
+  kind: "torznab" | "rss" | string
+  url: string
+  api_key: string | null
+  categories: string | null
+  enabled: boolean
+  priority: number
+}
+
+export interface CreateIndexerInput {
+  name: string
+  kind: "torznab" | "rss"
+  url: string
+  api_key?: string | null
+  categories?: string | null
+  enabled?: boolean
+  priority?: number
+}
+
+export interface ParsedRelease {
+  title: string
+  year: number | null
+  season: number | null
+  episode: number | null
+  episode_end: number | null
+  is_season_pack: boolean
+  resolution: string | null
+  video_codec: string | null
+  hdr: boolean
+  release_group: string | null
+  languages: string[]
+}
+
+export interface ReleaseCandidate {
+  indexer_id: number
+  indexer_name: string
+  title: string
+  download_url: string
+  info_hash: string | null
+  size_bytes: number | null
+  seeders: number | null
+  peers: number | null
+  published_at: string | null
+  parsed: ParsedRelease
+  score: number
+}
+
+export interface MediaItem {
+  id: number
+  tmdb_id: number
+  media_type: string
+  title: string
+  original_title: string | null
+  year: number | null
+  overview: string | null
+  poster_path: string | null
+  is_anime: boolean
+  monitored: boolean
+  status: string
+  jellyfin_item_id: string | null
+  library_path: string | null
+}
+
+export interface MediaRequest {
+  id: number
+  media_id: number
+  requested_by: string
+  scope: string
+  status: string
+  note: string | null
+  created_at: string
+}
+
+export interface DownloadTask {
+  id: number
+  torrent_hash: string
+  downloader: string
+  media_id: number | null
+  season_number: number | null
+  episode_number: number | null
+  raw_title: string
+  state: string
+  progress: number
+  error_message: string | null
+  created_at: string
+}
+
+export interface TorrentInfo {
+  hash: string
+  name: string
+  download_dir: string
+  percent_done: number
+  is_finished: boolean
+  status: string
+  total_size: number
+  rate_download: number
+  rate_upload: number
+}
+
+export interface DownloadsOverview {
+  tasks: DownloadTask[]
+  live_torrents: TorrentInfo[]
+}
+
+export interface UnmatchedFile {
+  id: number
+  source_path: string
+  file_size: number
+  suggested_media_id: number | null
+  suggested_season: number | null
+  suggested_episode: number | null
+  reason: string
+  created_at: string
+}
+
+export interface SubtitleCandidate {
+  id: string
+  provider: string
+  language: string
+  filename: string
+  download_url: string
+  score: number
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  })
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`
+    try {
+      const data = (await res.json()) as { error?: string }
+      if (data.error) message = data.error
+    } catch {
+      // ignore non-json error bodies
+    }
+    throw new Error(message)
+  }
+  return (await res.json()) as T
+}
+
+export const api = {
+  health: () => request<HealthResponse>("/api/health"),
+  getSettings: () => request<AppSettings>("/api/settings"),
+  saveSettings: (settings: AppSettings) =>
+    request<AppSettings>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+  testConnection: (service: "tmdb" | "jellyfin" | "transmission" | "llm") =>
+    request<ConnectionTestResponse>(`/api/settings/test/${service}`, {
+      method: "POST",
+    }),
+  discoverTrending: (mediaType = "all", page = 1) =>
+    request<TmdbSummary[]>(
+      `/api/discover/trending?media_type=${encodeURIComponent(mediaType)}&page=${page}`
+    ),
+  discoverSearch: (q: string, page = 1) =>
+    request<TmdbSummary[]>(
+      `/api/discover/search?q=${encodeURIComponent(q)}&page=${page}`
+    ),
+  listIndexers: () => request<Indexer[]>("/api/indexers"),
+  createIndexer: (input: CreateIndexerInput) =>
+    request<Indexer>("/api/indexers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  deleteIndexer: (id: number) =>
+    request<boolean>(`/api/indexers/${id}`, { method: "DELETE" }),
+  searchReleases: (q: string) =>
+    request<ReleaseCandidate[]>(`/api/search/releases?q=${encodeURIComponent(q)}`),
+  listMedia: () => request<MediaItem[]>("/api/media"),
+  listRequests: () => request<MediaRequest[]>("/api/requests"),
+  createRequest: (payload: {
+    tmdb_id: number
+    media_type: string
+    title: string
+    original_title?: string | null
+    year?: number | null
+    overview?: string | null
+    poster_path?: string | null
+    backdrop_path?: string | null
+    is_anime?: boolean
+    scope?: string
+  }) =>
+    request<MediaRequest>("/api/requests", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listDownloads: () => request<DownloadsOverview>("/api/downloads"),
+  grabRelease: (payload: {
+    download_url: string
+    raw_title: string
+    media_id?: number
+    season_number?: number
+    episode_number?: number
+  }) =>
+    request("/api/downloads/grab", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listUnmatched: () => request<UnmatchedFile[]>("/api/unmatched"),
+  searchSubtitles: (title: string) =>
+    request<SubtitleCandidate[]>(
+      `/api/subtitles/search?title=${encodeURIComponent(title)}`
+    ),
+}
+
+export function tmdbPosterUrl(path: string | null | undefined): string | null {
+  if (!path) return null
+  return `https://image.tmdb.org/t/p/w342${path}`
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return "-"
+  const units = ["B", "KB", "MB", "GB", "TB"]
+  let value = bytes
+  let idx = 0
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024
+    idx += 1
+  }
+  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[idx]}`
+}

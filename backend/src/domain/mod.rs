@@ -1,0 +1,324 @@
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use utoipa::ToSchema;
+
+// ---------------------------------------------------------------------------
+// Settings Models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct TmdbSettings {
+    pub api_key: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+fn default_language() -> String {
+    "zh-CN".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct JellyfinSettings {
+    pub url: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub auto_refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TransmissionSettings {
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub download_dir: String,
+}
+
+impl Default for TransmissionSettings {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:9091/transmission/rpc".to_string(),
+            username: String::new(),
+            password: String::new(),
+            download_dir: "/downloads".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OrganizerSettings {
+    pub movies_dir: String,
+    pub series_dir: String,
+    pub anime_dir: String,
+    #[serde(default = "default_true")]
+    pub prefer_hardlink: bool,
+    #[serde(default = "default_min_video_mb")]
+    pub min_video_size_mb: u64,
+    #[serde(default = "default_true")]
+    pub skip_subtitles_for_anime: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_min_video_mb() -> u64 {
+    50
+}
+
+impl Default for OrganizerSettings {
+    fn default() -> Self {
+        Self {
+            movies_dir: "/media/Movies".to_string(),
+            series_dir: "/media/TV".to_string(),
+            anime_dir: "/media/Anime".to_string(),
+            prefer_hardlink: true,
+            min_video_size_mb: 50,
+            skip_subtitles_for_anime: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SubtitleSettings {
+    #[serde(default = "default_sub_languages")]
+    pub languages: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_download: bool,
+    #[serde(default = "default_true")]
+    pub skip_if_embedded_chinese: bool,
+    #[serde(default)]
+    pub assrt_token: String,
+    #[serde(default)]
+    pub subdl_api_key: String,
+    #[serde(default)]
+    pub opensubtitles_api_key: String,
+    #[serde(default)]
+    pub llm_enabled: bool,
+    #[serde(default = "default_llm_base_url")]
+    pub llm_base_url: String,
+    #[serde(default)]
+    pub llm_api_key: String,
+    #[serde(default = "default_llm_model")]
+    pub llm_model: String,
+    #[serde(default = "default_true")]
+    pub llm_bilingual_ass: bool,
+    #[serde(default = "default_true")]
+    pub llm_cultural_notes: bool,
+}
+
+fn default_sub_languages() -> Vec<String> {
+    vec!["zh-Hans".to_string(), "zh-Hant".to_string()]
+}
+
+fn default_llm_base_url() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+
+fn default_llm_model() -> String {
+    "gpt-4o-mini".to_string()
+}
+
+impl Default for SubtitleSettings {
+    fn default() -> Self {
+        Self {
+            languages: default_sub_languages(),
+            auto_download: true,
+            skip_if_embedded_chinese: true,
+            assrt_token: String::new(),
+            subdl_api_key: String::new(),
+            opensubtitles_api_key: String::new(),
+            llm_enabled: false,
+            llm_base_url: default_llm_base_url(),
+            llm_api_key: String::new(),
+            llm_model: default_llm_model(),
+            llm_bilingual_ass: true,
+            llm_cultural_notes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct AppSettings {
+    pub tmdb: TmdbSettings,
+    pub jellyfin: JellyfinSettings,
+    pub transmission: TransmissionSettings,
+    pub organizer: OrganizerSettings,
+    #[serde(default)]
+    pub subtitles: SubtitleSettings,
+}
+
+// ---------------------------------------------------------------------------
+// Core Entities
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct ProfileRules {
+    #[serde(default)]
+    pub preferred_resolutions: Vec<String>,
+    #[serde(default)]
+    pub preferred_groups: Vec<String>,
+    #[serde(default)]
+    pub preferred_languages: Vec<String>,
+    #[serde(default)]
+    pub excluded_terms: Vec<String>,
+    #[serde(default)]
+    pub min_seeders: u32,
+    #[serde(default)]
+    pub prefer_hdr: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct Profile {
+    pub id: i64,
+    pub name: String,
+    pub is_anime_default: bool,
+    pub rules_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct Indexer {
+    pub id: i64,
+    pub name: String,
+    pub kind: String, // "torznab" | "rss"
+    pub url: String,
+    pub api_key: Option<String>,
+    pub categories: Option<String>,
+    pub enabled: bool,
+    pub priority: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateIndexerInput {
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub api_key: Option<String>,
+    pub categories: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+}
+
+fn default_priority() -> i64 {
+    50
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct MediaItem {
+    pub id: i64,
+    pub tmdb_id: i64,
+    pub media_type: String, // "movie" | "tv"
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<i64>,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub is_anime: bool,
+    pub monitored: bool,
+    pub status: String, // "wanted" | "downloading" | "partial" | "available"
+    pub jellyfin_item_id: Option<String>,
+    pub search_aliases_json: String,
+    pub profile_id: Option<i64>,
+    pub library_path: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct Season {
+    pub id: i64,
+    pub media_id: i64,
+    pub season_number: i64,
+    pub monitored: bool,
+    pub episode_offset: i64,
+    pub rss_url: Option<String>,
+    pub fansub_filter: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct MediaRequest {
+    pub id: i64,
+    pub media_id: i64,
+    pub requested_by: String,
+    pub scope: String,
+    pub status: String,
+    pub note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct DownloadTask {
+    pub id: i64,
+    pub torrent_hash: String,
+    pub downloader: String,
+    pub media_id: Option<i64>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub raw_title: String,
+    pub download_url: Option<String>,
+    pub state: String,
+    pub progress: f64,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct UnmatchedFile {
+    pub id: i64,
+    pub download_task_id: Option<i64>,
+    pub source_path: String,
+    pub file_size: i64,
+    pub suggested_media_id: Option<i64>,
+    pub suggested_season: Option<i64>,
+    pub suggested_episode: Option<i64>,
+    pub reason: String,
+    pub resolved: bool,
+    pub created_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// Search & Release Models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReleaseCandidate {
+    pub indexer_id: i64,
+    pub indexer_name: String,
+    pub title: String,
+    pub download_url: String,
+    pub info_hash: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub seeders: Option<u32>,
+    pub peers: Option<u32>,
+    pub published_at: Option<String>,
+    pub parsed: ParsedRelease,
+    pub score: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct ParsedRelease {
+    pub title: String,
+    pub year: Option<i32>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub episode_end: Option<i32>,
+    pub is_season_pack: bool,
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub hdr: bool,
+    pub release_group: Option<String>,
+    pub languages: Vec<String>,
+}

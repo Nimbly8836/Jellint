@@ -1,0 +1,20 @@
+services:
+  jellint:
+    build: .
+    container_name: jellint
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      JELLINT_BIND: 0.0.0.0:8080
+      JELLINT_DB_PATH: /data/jellint.db
+      JELLINT_DOWNLOAD_DIR: /downloads
+      JELLINT_MOVIES_DIR: /media/Movies
+      JELLINT_SERIES_DIR: /media/TV
+      JELLINT_ANIME_DIR: /media/Anime
+      RUST_LOG: jellint_server=info
+    volumes:
+      - ./data:/data
+      # Mount downloads and media on the same filesystem volume to enable hardlinks!
+      - ./media:/media
+      - ./downloads:/downloads

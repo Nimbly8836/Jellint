@@ -1,0 +1,415 @@
+use std::path::Path;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::SqlitePool;
+
+use crate::config::AppConfig;
+use crate::domain::{
+    AppSettings, CreateIndexerInput, DownloadTask, Indexer, JellyfinSettings, MediaItem,
+    MediaRequest, OrganizerSettings, Profile, Season, SubtitleSettings, TmdbSettings,
+    TransmissionSettings, UnmatchedFile,
+};
+use crate::error::AppResult;
+
+#[derive(Clone)]
+pub struct Database {
+    pool: SqlitePool,
+}
+
+impl Database {
+    pub async fn connect(db_path: &Path) -> AppResult<Self> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let options = SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await?;
+
+        sqlx::migrate!("./migrations").run(&pool).await.map_err(|e| {
+            crate::error::AppError::Internal(format!("database migration failed: {e}"))
+        })?;
+
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings
+    // -----------------------------------------------------------------------
+
+    async fn get_setting_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> AppResult<Option<T>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        match row {
+            Some((raw,)) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn set_setting_json<T: serde::Serialize>(&self, key: &str, value: &T) -> AppResult<()> {
+        let raw = serde_json::to_string(value)?;
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+        )
+        .bind(key)
+        .bind(raw)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_app_settings(&self, defaults: &AppConfig) -> AppResult<AppSettings> {
+        let tmdb = self
+            .get_setting_json::<TmdbSettings>("tmdb")
+            .await?
+            .unwrap_or_default();
+        let jellyfin = self
+            .get_setting_json::<JellyfinSettings>("jellyfin")
+            .await?
+            .unwrap_or_default();
+        let transmission = self
+            .get_setting_json::<TransmissionSettings>("transmission")
+            .await?
+            .unwrap_or_else(|| TransmissionSettings {
+                download_dir: defaults.default_download_dir.to_string_lossy().into_owned(),
+                ..TransmissionSettings::default()
+            });
+        let organizer = self
+            .get_setting_json::<OrganizerSettings>("organizer")
+            .await?
+            .unwrap_or_else(|| OrganizerSettings {
+                movies_dir: defaults.default_movies_dir.to_string_lossy().into_owned(),
+                series_dir: defaults.default_series_dir.to_string_lossy().into_owned(),
+                anime_dir: defaults.default_anime_dir.to_string_lossy().into_owned(),
+                ..OrganizerSettings::default()
+            });
+        let subtitles = self
+            .get_setting_json::<SubtitleSettings>("subtitles")
+            .await?
+            .unwrap_or_default();
+
+        Ok(AppSettings {
+            tmdb,
+            jellyfin,
+            transmission,
+            organizer,
+            subtitles,
+        })
+    }
+
+    pub async fn save_app_settings(&self, settings: &AppSettings) -> AppResult<()> {
+        self.set_setting_json("tmdb", &settings.tmdb).await?;
+        self.set_setting_json("jellyfin", &settings.jellyfin).await?;
+        self.set_setting_json("transmission", &settings.transmission)
+            .await?;
+        self.set_setting_json("organizer", &settings.organizer)
+            .await?;
+        self.set_setting_json("subtitles", &settings.subtitles)
+            .await?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Profiles
+    // -----------------------------------------------------------------------
+
+    pub async fn list_profiles(&self) -> AppResult<Vec<Profile>> {
+        let rows = sqlx::query_as::<_, Profile>("SELECT * FROM profiles ORDER BY id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Indexers
+    // -----------------------------------------------------------------------
+
+    pub async fn list_indexers(&self) -> AppResult<Vec<Indexer>> {
+        let rows = sqlx::query_as::<_, Indexer>(
+            "SELECT * FROM indexers ORDER BY priority ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn create_indexer(&self, input: &CreateIndexerInput) -> AppResult<Indexer> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO indexers (name, kind, url, api_key, categories, enabled, priority)
+             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(&input.name)
+        .bind(&input.kind)
+        .bind(&input.url)
+        .bind(&input.api_key)
+        .bind(&input.categories)
+        .bind(input.enabled)
+        .bind(input.priority)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let row = sqlx::query_as::<_, Indexer>("SELECT * FROM indexers WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn delete_indexer(&self, id: i64) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM indexers WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Media & Requests
+    // -----------------------------------------------------------------------
+
+    pub async fn list_media(&self) -> AppResult<Vec<MediaItem>> {
+        let rows = sqlx::query_as::<_, MediaItem>(
+            "SELECT * FROM media_items ORDER BY updated_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_media(&self, id: i64) -> AppResult<Option<MediaItem>> {
+        let row = sqlx::query_as::<_, MediaItem>("SELECT * FROM media_items WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_media(
+        &self,
+        tmdb_id: i64,
+        media_type: &str,
+        title: &str,
+        original_title: Option<&str>,
+        year: Option<i64>,
+        overview: Option<&str>,
+        poster_path: Option<&str>,
+        backdrop_path: Option<&str>,
+        is_anime: bool,
+    ) -> AppResult<MediaItem> {
+        sqlx::query(
+            "INSERT INTO media_items
+                (tmdb_id, media_type, title, original_title, year, overview, poster_path, backdrop_path, is_anime)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
+                title = excluded.title,
+                original_title = COALESCE(excluded.original_title, media_items.original_title),
+                year = COALESCE(excluded.year, media_items.year),
+                overview = COALESCE(excluded.overview, media_items.overview),
+                poster_path = COALESCE(excluded.poster_path, media_items.poster_path),
+                backdrop_path = COALESCE(excluded.backdrop_path, media_items.backdrop_path),
+                is_anime = excluded.is_anime,
+                updated_at = datetime('now')",
+        )
+        .bind(tmdb_id)
+        .bind(media_type)
+        .bind(title)
+        .bind(original_title)
+        .bind(year)
+        .bind(overview)
+        .bind(poster_path)
+        .bind(backdrop_path)
+        .bind(is_anime)
+        .execute(&self.pool)
+        .await?;
+
+        let item = sqlx::query_as::<_, MediaItem>(
+            "SELECT * FROM media_items WHERE tmdb_id = ? AND media_type = ?",
+        )
+        .bind(tmdb_id)
+        .bind(media_type)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(item)
+    }
+
+    pub async fn list_seasons(&self, media_id: i64) -> AppResult<Vec<Season>> {
+        let rows = sqlx::query_as::<_, Season>(
+            "SELECT * FROM seasons WHERE media_id = ? ORDER BY season_number ASC",
+        )
+        .bind(media_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn upsert_season(
+        &self,
+        media_id: i64,
+        season_number: i64,
+        episode_offset: i64,
+        rss_url: Option<&str>,
+        fansub_filter: Option<&str>,
+    ) -> AppResult<Season> {
+        sqlx::query(
+            "INSERT INTO seasons (media_id, season_number, episode_offset, rss_url, fansub_filter)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(media_id, season_number) DO UPDATE SET
+                episode_offset = excluded.episode_offset,
+                rss_url = excluded.rss_url,
+                fansub_filter = excluded.fansub_filter,
+                updated_at = datetime('now')",
+        )
+        .bind(media_id)
+        .bind(season_number)
+        .bind(episode_offset)
+        .bind(rss_url)
+        .bind(fansub_filter)
+        .execute(&self.pool)
+        .await?;
+
+        let row = sqlx::query_as::<_, Season>(
+            "SELECT * FROM seasons WHERE media_id = ? AND season_number = ?",
+        )
+        .bind(media_id)
+        .bind(season_number)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_requests(&self) -> AppResult<Vec<MediaRequest>> {
+        let rows = sqlx::query_as::<_, MediaRequest>(
+            "SELECT * FROM requests ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn create_request(
+        &self,
+        media_id: i64,
+        requested_by: &str,
+        scope: &str,
+        note: Option<&str>,
+    ) -> AppResult<MediaRequest> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO requests (media_id, requested_by, scope, status, note)
+             VALUES (?, ?, ?, 'approved', ?) RETURNING id",
+        )
+        .bind(media_id)
+        .bind(requested_by)
+        .bind(scope)
+        .bind(note)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let row = sqlx::query_as::<_, MediaRequest>("SELECT * FROM requests WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    // -----------------------------------------------------------------------
+    // Downloads & Unmatched Files
+    // -----------------------------------------------------------------------
+
+    pub async fn list_downloads(&self) -> AppResult<Vec<DownloadTask>> {
+        let rows = sqlx::query_as::<_, DownloadTask>(
+            "SELECT * FROM download_tasks ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn record_download(
+        &self,
+        torrent_hash: &str,
+        downloader: &str,
+        media_id: Option<i64>,
+        season_number: Option<i64>,
+        episode_number: Option<i64>,
+        raw_title: &str,
+        download_url: Option<&str>,
+    ) -> AppResult<DownloadTask> {
+        sqlx::query(
+            "INSERT INTO download_tasks
+                (torrent_hash, downloader, media_id, season_number, episode_number, raw_title, download_url, state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'downloading')
+             ON CONFLICT(torrent_hash) DO UPDATE SET
+                media_id = COALESCE(excluded.media_id, download_tasks.media_id),
+                season_number = COALESCE(excluded.season_number, download_tasks.season_number),
+                episode_number = COALESCE(excluded.episode_number, download_tasks.episode_number),
+                updated_at = datetime('now')",
+        )
+        .bind(torrent_hash)
+        .bind(downloader)
+        .bind(media_id)
+        .bind(season_number)
+        .bind(episode_number)
+        .bind(raw_title)
+        .bind(download_url)
+        .execute(&self.pool)
+        .await?;
+
+        let row = sqlx::query_as::<_, DownloadTask>(
+            "SELECT * FROM download_tasks WHERE torrent_hash = ?",
+        )
+        .bind(torrent_hash)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn update_download_progress(
+        &self,
+        torrent_hash: &str,
+        state: &str,
+        progress: f64,
+        error_message: Option<&str>,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE download_tasks
+             SET state = ?, progress = ?, error_message = ?, updated_at = datetime('now')
+             WHERE torrent_hash = ?",
+        )
+        .bind(state)
+        .bind(progress)
+        .bind(error_message)
+        .bind(torrent_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_unmatched(&self) -> AppResult<Vec<UnmatchedFile>> {
+        let rows = sqlx::query_as::<_, UnmatchedFile>(
+            "SELECT * FROM unmatched_files WHERE resolved = 0 ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+}

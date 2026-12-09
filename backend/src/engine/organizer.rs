@@ -1,0 +1,180 @@
+use std::path::{Path, PathBuf};
+
+use crate::domain::{MediaItem, OrganizerSettings};
+use crate::error::AppResult;
+
+const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "avi", "mov", "m4v", "ts", "webm", "wmv"];
+
+pub fn is_video_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| VIDEO_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn is_sample_or_extra(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    lower.contains("sample") || lower.contains("trailer") || lower.contains("ncop") || lower.contains("nced")
+}
+
+/// Sanitizes media titles for filesystem paths while preserving Unicode (Chinese/Japanese).
+pub fn sanitize_filename(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Computes the Jellyfin-compliant destination path for a movie or episode.
+/// Including `[tmdbid-xxx]` allows Jellyfin to match accurately without NFO files.
+pub fn build_destination_path(
+    settings: &OrganizerSettings,
+    media: &MediaItem,
+    season: Option<i64>,
+    episode: Option<i64>,
+    extension: &str,
+) -> PathBuf {
+    let safe_title = sanitize_filename(&media.title);
+    let year_part = media
+        .year
+        .map(|y| format!(" ({y})"))
+        .unwrap_or_default();
+    let folder_name = format!("{safe_title}{year_part} [tmdbid-{}]", media.tmdb_id);
+
+    if media.media_type == "movie" {
+        let filename = format!("{safe_title}{year_part} [tmdbid-{}].{extension}", media.tmdb_id);
+        PathBuf::from(&settings.movies_dir)
+            .join(folder_name)
+            .join(filename)
+    } else {
+        let root = if media.is_anime && !settings.anime_dir.trim().is_empty() {
+            &settings.anime_dir
+        } else {
+            &settings.series_dir
+        };
+        let s = season.unwrap_or(1).max(0);
+        let e = episode.unwrap_or(1).max(0);
+        let season_dir = format!("Season {s:02}");
+        let filename = format!("{safe_title} - S{s:02}E{e:02}.{extension}");
+        PathBuf::from(root)
+            .join(folder_name)
+            .join(season_dir)
+            .join(filename)
+    }
+}
+
+/// Applies a season's `episode_offset` (critical for anime where fansubs use absolute numbering).
+/// Example: fansub episode 14 with offset -12 maps to Season 2 Episode 2.
+pub fn apply_episode_offset(raw_episode: i64, episode_offset: i64) -> Option<i64> {
+    let mapped = raw_episode + episode_offset;
+    (mapped > 0).then_some(mapped)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkMode {
+    Hardlink,
+    Copy,
+}
+
+/// Places a video file into the library, trying hardlink first (zero extra space + keeps PT seeding)
+/// and falling back to copy when source and destination are on different filesystems.
+pub fn place_media_file(source: &Path, destination: &Path, prefer_hardlink: bool) -> AppResult<LinkMode> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if destination.exists() {
+        std::fs::remove_file(destination)?;
+    }
+
+    if prefer_hardlink {
+        match std::fs::hard_link(source, destination) {
+            Ok(()) => return Ok(LinkMode::Hardlink),
+            Err(err) => {
+                tracing::warn!(
+                    source = %source.display(),
+                    destination = %destination.display(),
+                    error = %err,
+                    "hardlink failed, falling back to copy"
+                );
+            }
+        }
+    }
+
+    std::fs::copy(source, destination)?;
+    Ok(LinkMode::Copy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_media(media_type: &str, is_anime: bool) -> MediaItem {
+        MediaItem {
+            id: 1,
+            tmdb_id: 209867,
+            media_type: media_type.to_string(),
+            title: "葬送的芙莉莲".to_string(),
+            original_title: Some("葬送のフリーレン".to_string()),
+            year: Some(2023),
+            overview: None,
+            poster_path: None,
+            backdrop_path: None,
+            is_anime,
+            monitored: true,
+            status: "wanted".to_string(),
+            jellyfin_item_id: None,
+            search_aliases_json: "[]".to_string(),
+            profile_id: None,
+            library_path: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn builds_anime_and_movie_paths() {
+        let settings = OrganizerSettings::default();
+        let anime = sample_media("tv", true);
+        let mapped_ep = apply_episode_offset(14, -12).unwrap();
+        let dest = build_destination_path(&settings, &anime, Some(2), Some(mapped_ep), "mkv");
+        assert_eq!(
+            dest,
+            PathBuf::from(
+                "/media/Anime/葬送的芙莉莲 (2023) [tmdbid-209867]/Season 02/葬送的芙莉莲 - S02E02.mkv"
+            )
+        );
+
+        let movie = sample_media("movie", false);
+        let movie_dest = build_destination_path(&settings, &movie, None, None, "mkv");
+        assert_eq!(
+            movie_dest,
+            PathBuf::from(
+                "/media/Movies/葬送的芙莉莲 (2023) [tmdbid-209867]/葬送的芙莉莲 (2023) [tmdbid-209867].mkv"
+            )
+        );
+    }
+
+    #[test]
+    fn hardlinks_file_within_same_fs() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("download.mkv");
+        let dst = dir.path().join("library/Season 01/Show - S01E01.mkv");
+        std::fs::write(&src, b"video-bytes").unwrap();
+
+        let mode = place_media_file(&src, &dst, true).unwrap();
+        assert_eq!(mode, LinkMode::Hardlink);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"video-bytes");
+    }
+}

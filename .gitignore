@@ -1,0 +1,27 @@
+# Rust
+/backend/target/
+**/*.rs.bk
+
+# Frontend
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+
+# Local runtime & media
+/data/
+/.jellint/
+/media/
+/media-demo/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Env
+.env
+.env.*
+!.env.example
+
+# OS / Editor
+.DS_Store
+Thumbs.db

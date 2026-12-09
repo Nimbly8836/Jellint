@@ -1,0 +1,695 @@
+import { useEffect, useState } from "react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { CheckCircle2, Plug, Plus, Save, Trash2 } from "lucide-react"
+
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import {
+  Field,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { api, type AppSettings } from "@/lib/api"
+
+export function SettingsPage() {
+  const queryClient = useQueryClient()
+  const settingsQuery = useQuery({
+    queryKey: ["settings"],
+    queryFn: api.getSettings,
+  })
+  const indexersQuery = useQuery({
+    queryKey: ["indexers"],
+    queryFn: api.listIndexers,
+  })
+
+  const [form, setForm] = useState<AppSettings | null>(null)
+  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null)
+
+  const [idxName, setIdxName] = useState("")
+  const [idxKind, setIdxKind] = useState<"torznab" | "rss">("torznab")
+  const [idxUrl, setIdxUrl] = useState("")
+  const [idxApiKey, setIdxApiKey] = useState("")
+
+  useEffect(() => {
+    if (settingsQuery.data && !form) {
+      setForm(settingsQuery.data)
+    }
+  }, [settingsQuery.data, form])
+
+  const saveMutation = useMutation({
+    mutationFn: (next: AppSettings) => api.saveSettings(next),
+    onSuccess: (saved) => {
+      setForm(saved)
+      queryClient.setQueryData(["settings"], saved)
+      setStatusMsg({ ok: true, text: "设置已保存到 SQLite" })
+    },
+    onError: (err) => setStatusMsg({ ok: false, text: err.message }),
+  })
+
+  const testMutation = useMutation({
+    mutationFn: (service: "tmdb" | "jellyfin" | "transmission" | "llm") =>
+      api.testConnection(service),
+    onSuccess: (res) => setStatusMsg({ ok: res.ok, text: res.message }),
+    onError: (err) => setStatusMsg({ ok: false, text: err.message }),
+  })
+
+  const createIndexerMutation = useMutation({
+    mutationFn: () =>
+      api.createIndexer({
+        name: idxName.trim(),
+        kind: idxKind,
+        url: idxUrl.trim(),
+        api_key: idxApiKey.trim() || null,
+      }),
+    onSuccess: () => {
+      setIdxName("")
+      setIdxUrl("")
+      setIdxApiKey("")
+      queryClient.invalidateQueries({ queryKey: ["indexers"] })
+      setStatusMsg({ ok: true, text: "索引源已添加" })
+    },
+    onError: (err) => setStatusMsg({ ok: false, text: err.message }),
+  })
+
+  const deleteIndexerMutation = useMutation({
+    mutationFn: (id: number) => api.deleteIndexer(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["indexers"] }),
+  })
+
+  if (!form) {
+    return <p className="text-sm text-muted-foreground">正在加载设置...</p>
+  }
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-2xl font-semibold tracking-tight">系统设置</h1>
+          <p className="text-sm text-muted-foreground">
+            统一配置 TMDB、Jellyfin、Transmission、Prowlarr/Jackett 索引源、硬链接整理及内置字幕引擎。
+          </p>
+        </div>
+        <Button
+          disabled={saveMutation.isPending}
+          onClick={() => saveMutation.mutate(form)}
+        >
+          <Save data-icon="inline-start" />
+          {saveMutation.isPending ? "保存中..." : "保存全部设置"}
+        </Button>
+      </div>
+
+      {statusMsg && (
+        <Alert variant={statusMsg.ok ? "default" : "destructive"}>
+          <CheckCircle2 className="size-4" />
+          <AlertTitle>{statusMsg.ok ? "操作成功" : "错误"}</AlertTitle>
+          <AlertDescription>{statusMsg.text}</AlertDescription>
+        </Alert>
+      )}
+
+      <Tabs defaultValue="services">
+        <TabsList>
+          <TabsTrigger value="services">TMDB & Jellyfin</TabsTrigger>
+          <TabsTrigger value="downloader">Transmission</TabsTrigger>
+          <TabsTrigger value="indexers">索引源 (Torznab / RSS)</TabsTrigger>
+          <TabsTrigger value="organizer">整理与硬链接</TabsTrigger>
+          <TabsTrigger value="subtitles">内置字幕 & LLM</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="services" className="grid gap-4 pt-2 md:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>TMDB 元数据</CardTitle>
+              <CardDescription>用于发现页、海报、中文简介及剧集/番剧季信息。</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="tmdb-key">API Key (v3)</FieldLabel>
+                  <Input
+                    id="tmdb-key"
+                    type="password"
+                    value={form.tmdb.api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        tmdb: { ...form.tmdb, api_key: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tmdb-lang">语言</FieldLabel>
+                  <Input
+                    id="tmdb-lang"
+                    value={form.tmdb.language}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        tmdb: { ...form.tmdb, language: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() => testMutation.mutate("tmdb")}
+              >
+                <Plug data-icon="inline-start" />
+                测试 TMDB 连接
+              </Button>
+            </CardFooter>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Jellyfin 播放器</CardTitle>
+              <CardDescription>同步已有媒体库状态，入库与字幕完成后自动刷新。</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="jf-url">服务器地址</FieldLabel>
+                  <Input
+                    id="jf-url"
+                    placeholder="http://127.0.0.1:8096"
+                    value={form.jellyfin.url}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, url: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="jf-key">API Key</FieldLabel>
+                  <Input
+                    id="jf-key"
+                    type="password"
+                    value={form.jellyfin.api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, api_key: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="jf-refresh">整理完成后自动刷新媒体库</FieldLabel>
+                  <Switch
+                    id="jf-refresh"
+                    checked={form.jellyfin.auto_refresh}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, auto_refresh: checked },
+                      })
+                    }
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() => testMutation.mutate("jellyfin")}
+              >
+                <Plug data-icon="inline-start" />
+                测试 Jellyfin 连接
+              </Button>
+            </CardFooter>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="downloader" className="pt-2">
+          <Card className="max-w-2xl">
+            <CardHeader>
+              <CardTitle>Transmission RPC</CardTitle>
+              <CardDescription>
+                默认下载器（后端已抽象 DownloadClient Trait，后续可扩展 qBittorrent / Aria2）。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="tr-url">RPC 地址</FieldLabel>
+                  <Input
+                    id="tr-url"
+                    value={form.transmission.url}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: { ...form.transmission, url: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-user">用户名（可选）</FieldLabel>
+                  <Input
+                    id="tr-user"
+                    value={form.transmission.username}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: { ...form.transmission, username: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-pass">密码（可选）</FieldLabel>
+                  <Input
+                    id="tr-pass"
+                    type="password"
+                    value={form.transmission.password}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: { ...form.transmission, password: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-dir">默认下载目录</FieldLabel>
+                  <Input
+                    id="tr-dir"
+                    value={form.transmission.download_dir}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          download_dir: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    请确保下载目录与媒体库目录位于同一文件系统，以便零空间开销硬链接保种。
+                  </FieldDescription>
+                </Field>
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() => testMutation.mutate("transmission")}
+              >
+                <Plug data-icon="inline-start" />
+                测试 Transmission 连接
+              </Button>
+            </CardFooter>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="indexers" className="flex flex-col gap-4 pt-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>添加索引源</CardTitle>
+              <CardDescription>
+                支持 Prowlarr / Jackett 的 Torznab 地址，或直接添加蜜柑计划 (Mikan) / Nyaa / 动漫花园的 RSS 订阅链接。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup className="grid gap-4 md:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="idx-name">名称</FieldLabel>
+                  <Input
+                    id="idx-name"
+                    placeholder="例如：Prowlarr All / Mikan 番剧"
+                    value={idxName}
+                    onChange={(e) => setIdxName(e.target.value)}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel>类型</FieldLabel>
+                  <Select
+                    value={idxKind}
+                    onValueChange={(v) => {
+                      if (v === "torznab" || v === "rss") setIdxKind(v)
+                    }}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="torznab">Torznab (Prowlarr / Jackett)</SelectItem>
+                        <SelectItem value="rss">RSS Feed (Mikan / Nyaa / DMHY)</SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="idx-url">URL</FieldLabel>
+                  <Input
+                    id="idx-url"
+                    placeholder="http://prowlarr:9696/1/api"
+                    value={idxUrl}
+                    onChange={(e) => setIdxUrl(e.target.value)}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="idx-key">API Key（仅 Torznab 需要）</FieldLabel>
+                  <Input
+                    id="idx-key"
+                    type="password"
+                    value={idxApiKey}
+                    onChange={(e) => setIdxApiKey(e.target.value)}
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                disabled={!idxName.trim() || !idxUrl.trim() || createIndexerMutation.isPending}
+                onClick={() => createIndexerMutation.mutate()}
+              >
+                <Plus data-icon="inline-start" />
+                添加索引源
+              </Button>
+            </CardFooter>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>已配置的索引源</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>名称</TableHead>
+                    <TableHead>类型</TableHead>
+                    <TableHead>地址</TableHead>
+                    <TableHead className="text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(indexersQuery.data ?? []).map((idx) => (
+                    <TableRow key={idx.id}>
+                      <TableCell className="font-medium">{idx.name}</TableCell>
+                      <TableCell>
+                        <Badge variant="secondary">{idx.kind}</Badge>
+                      </TableCell>
+                      <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
+                        {idx.url}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => deleteIndexerMutation.mutate(idx.id)}
+                          aria-label="删除索引源"
+                        >
+                          <Trash2 />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="organizer" className="pt-2">
+          <Card className="max-w-2xl">
+            <CardHeader>
+              <CardTitle>媒体库目录与硬链接整理</CardTitle>
+              <CardDescription>
+                默认按 Jellyfin 规范命名并附加 [tmdbid-xxx]，无需生成繁琐的 NFO 即可 100% 精准刮削。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="dir-movies">电影目录</FieldLabel>
+                  <Input
+                    id="dir-movies"
+                    value={form.organizer.movies_dir}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        organizer: { ...form.organizer, movies_dir: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="dir-series">剧集目录</FieldLabel>
+                  <Input
+                    id="dir-series"
+                    value={form.organizer.series_dir}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        organizer: { ...form.organizer, series_dir: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="dir-anime">日漫目录</FieldLabel>
+                  <Input
+                    id="dir-anime"
+                    value={form.organizer.anime_dir}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        organizer: { ...form.organizer, anime_dir: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="opt-hardlink">优先使用硬链接（不占双倍空间且不影响保种）</FieldLabel>
+                  <Switch
+                    id="opt-hardlink"
+                    checked={form.organizer.prefer_hardlink}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        organizer: { ...form.organizer, prefer_hardlink: checked },
+                      })
+                    }
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="subtitles" className="grid gap-4 pt-2 md:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>内置字幕源（替代 Bazarr）</CardTitle>
+              <CardDescription>
+                优先检测内封中字避免覆盖特效番剧字幕，缺失时再调用中文与动漫字幕源。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-auto">入库后自动搜索字幕</FieldLabel>
+                  <Switch
+                    id="sub-auto"
+                    checked={form.subtitles.auto_download}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, auto_download: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-skip-embedded">
+                    检测到内封中字时跳过外挂下载
+                  </FieldLabel>
+                  <Switch
+                    id="sub-skip-embedded"
+                    checked={form.subtitles.skip_if_embedded_chinese}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          skip_if_embedded_chinese: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-assrt">Assrt（射手网伪）Token</FieldLabel>
+                  <Input
+                    id="sub-assrt"
+                    type="password"
+                    value={form.subtitles.assrt_token}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, assrt_token: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-subdl">SubDL API Key</FieldLabel>
+                  <Input
+                    id="sub-subdl"
+                    type="password"
+                    value={form.subtitles.subdl_api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, subdl_api_key: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>LLM 上下文双语 ASS 翻译</CardTitle>
+              <CardDescription>
+                借鉴 finalpi/bazarr：自动清洗日漫 ASS 矢量/特效标牌，输出 1080p 双语 .llm.zh-Hans.ass 与顶部文化注释。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="llm-enabled">启用 LLM 兜底翻译</FieldLabel>
+                  <Switch
+                    id="llm-enabled"
+                    checked={form.subtitles.llm_enabled}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, llm_enabled: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="llm-url">OpenAI 兼容 / Ollama Base URL</FieldLabel>
+                  <Input
+                    id="llm-url"
+                    value={form.subtitles.llm_base_url}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, llm_base_url: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="llm-key">API Key</FieldLabel>
+                  <Input
+                    id="llm-key"
+                    type="password"
+                    value={form.subtitles.llm_api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, llm_api_key: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="llm-model">模型名称</FieldLabel>
+                  <Input
+                    id="llm-model"
+                    value={form.subtitles.llm_model}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, llm_model: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="llm-bilingual">输出 1080p 双语样式化 ASS</FieldLabel>
+                  <Switch
+                    id="llm-bilingual"
+                    checked={form.subtitles.llm_bilingual_ass}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, llm_bilingual_ass: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="llm-notes">启用顶部字幕组风格文化/双关注释</FieldLabel>
+                  <Switch
+                    id="llm-notes"
+                    checked={form.subtitles.llm_cultural_notes}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, llm_cultural_notes: checked },
+                      })
+                    }
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() => testMutation.mutate("llm")}
+              >
+                <Plug data-icon="inline-start" />
+                测试 LLM 接口
+              </Button>
+            </CardFooter>
+          </Card>
+        </TabsContent>
+      </Tabs>
+    </div>
+  )
+}

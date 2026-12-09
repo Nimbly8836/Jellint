@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+!.env.example
+data/
+.jellint/
+media/
+media-demo/
+backend/target/
+frontend/node_modules/
+frontend/dist/
