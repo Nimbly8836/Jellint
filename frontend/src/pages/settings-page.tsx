@@ -147,14 +147,15 @@ export function SettingsPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-col gap-1">
-          <h1 className="text-2xl font-semibold tracking-tight">系统设置</h1>
+          <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">系统设置</h1>
           <p className="text-sm text-muted-foreground">
             统一配置 TMDB、Jellyfin、Transmission、Prowlarr/Jackett 索引源、硬链接整理及内置字幕引擎。
           </p>
         </div>
         <Button
+          className="w-full sm:w-auto"
           disabled={saveMutation.isPending}
           onClick={() => saveMutation.mutate(form)}
         >
@@ -172,13 +173,15 @@ export function SettingsPage() {
       )}
 
       <Tabs defaultValue="services">
-        <TabsList>
-          <TabsTrigger value="services">TMDB & Jellyfin</TabsTrigger>
-          <TabsTrigger value="downloader">Transmission</TabsTrigger>
-          <TabsTrigger value="indexers">索引源 (Torznab / RSS)</TabsTrigger>
-          <TabsTrigger value="organizer">整理与硬链接</TabsTrigger>
-          <TabsTrigger value="subtitles">内置字幕 & LLM</TabsTrigger>
-        </TabsList>
+        <div className="w-full overflow-x-auto pb-1">
+          <TabsList className="w-max">
+            <TabsTrigger value="services">TMDB & Jellyfin</TabsTrigger>
+            <TabsTrigger value="downloader">Transmission</TabsTrigger>
+            <TabsTrigger value="indexers">索引源</TabsTrigger>
+            <TabsTrigger value="organizer">整理与模板</TabsTrigger>
+            <TabsTrigger value="subtitles">字幕 & LLM</TabsTrigger>
+          </TabsList>
+        </div>
 
         <TabsContent value="services" className="grid gap-4 pt-2 md:grid-cols-2">
           <Card>

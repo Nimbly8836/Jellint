@@ -365,13 +365,15 @@ export function LibraryPage() {
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList>
-          <TabsTrigger value="media">已有媒体库 ({allMedia.length})</TabsTrigger>
-          <TabsTrigger value="unmatched">
-            待人工确认 ({unmatchedQuery.data?.length ?? 0})
-          </TabsTrigger>
-          <TabsTrigger value="subtitles">内置字幕搜索</TabsTrigger>
-        </TabsList>
+        <div className="w-full overflow-x-auto pb-1">
+          <TabsList className="w-max">
+            <TabsTrigger value="media">已有媒体库 ({allMedia.length})</TabsTrigger>
+            <TabsTrigger value="unmatched">
+              待人工确认 ({unmatchedQuery.data?.length ?? 0})
+            </TabsTrigger>
+            <TabsTrigger value="subtitles">内置字幕搜索</TabsTrigger>
+          </TabsList>
+        </div>
 
         <TabsContent value="media" className="flex flex-col gap-4 pt-2">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -500,105 +502,183 @@ export function LibraryPage() {
             <CardContent className="flex flex-col gap-4">
               {pageItems.length > 0 ? (
                 <>
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead className="w-10">
+                  {/* Mobile Card List (< md): zero horizontal scrolling */}
+                  <div className="flex flex-col gap-3 md:hidden">
+                    <div className="flex items-center gap-2 border-b pb-2 text-xs text-muted-foreground">
+                      <Checkbox
+                        checked={allPageSelected}
+                        onCheckedChange={(checked) =>
+                          toggleCurrentPage(Boolean(checked))
+                        }
+                        aria-label="全选当前页"
+                      />
+                      <span>全选本页 ({pageItems.length} 项)</span>
+                    </div>
+                    {pageItems.map((m) => (
+                      <div
+                        key={m.id}
+                        className="flex flex-col gap-2.5 rounded-lg border p-3"
+                      >
+                        <div className="flex items-start gap-2.5">
                           <Checkbox
-                            checked={allPageSelected}
+                            className="mt-0.5"
+                            checked={selectedSet.has(m.id)}
                             onCheckedChange={(checked) =>
-                              toggleCurrentPage(Boolean(checked))
+                              toggleOne(m.id, Boolean(checked))
                             }
-                            aria-label="全选当前页"
+                            aria-label={`选择 ${m.title}`}
                           />
-                        </TableHead>
-                        <TableHead>片名与当前路径</TableHead>
-                        <TableHead>分类</TableHead>
-                        <TableHead>字幕体检</TableHead>
-                        <TableHead>命名规范</TableHead>
-                        <TableHead className="text-right">操作</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {pageItems.map((m) => (
-                        <TableRow key={m.id}>
-                          <TableCell>
-                            <Checkbox
-                              checked={selectedSet.has(m.id)}
-                              onCheckedChange={(checked) =>
-                                toggleOne(m.id, Boolean(checked))
-                              }
-                              aria-label={`选择 ${m.title}`}
-                            />
-                          </TableCell>
-                          <TableCell className="max-w-sm">
-                            <div className="flex flex-col gap-0.5">
-                              <span className="truncate font-medium">
-                                {m.title} {m.year ? `(${m.year})` : ""}
-                              </span>
-                              {m.library_path && (
-                                <span className="truncate font-mono text-xs text-muted-foreground">
-                                  {m.library_path}
-                                </span>
-                              )}
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex gap-1">
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
+                            <span className="text-sm font-medium leading-snug">
+                              {m.title} {m.year ? `(${m.year})` : ""}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1">
                               <Badge variant="secondary">
                                 {m.media_type === "movie" ? "电影" : "剧集"}
                               </Badge>
                               {m.is_anime && <Badge>日漫</Badge>}
+                              {subtitleBadge(m.subtitle_status)}
+                              {m.naming_compliant ? (
+                                <Badge variant="secondary">已规范</Badge>
+                              ) : m.library_path ? (
+                                <Badge variant="outline">待整理</Badge>
+                              ) : null}
                             </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex flex-col gap-1">
-                              <div>{subtitleBadge(m.subtitle_status)}</div>
-                              {m.subtitle_summary && (
-                                <span className="text-xs text-muted-foreground">
-                                  {m.subtitle_summary}
-                                </span>
-                              )}
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            {m.naming_compliant ? (
-                              <Badge variant="secondary">已规范</Badge>
-                            ) : m.library_path ? (
-                              <Badge variant="outline">建议补充 tmdbid</Badge>
-                            ) : (
-                              <Badge variant="outline">未入库</Badge>
+                            {m.subtitle_summary && (
+                              <span className="text-xs text-muted-foreground">
+                                {m.subtitle_summary}
+                              </span>
                             )}
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <div className="flex justify-end gap-1.5">
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => jumpToSubtitleSearch(m)}
-                              >
-                                <Subtitles data-icon="inline-start" />
-                                搜字幕
-                              </Button>
-                              {m.library_path && (!m.naming_compliant || m.media_type === "tv") && (
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2 pl-6">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => jumpToSubtitleSearch(m)}
+                          >
+                            <Subtitles data-icon="inline-start" />
+                            搜字幕
+                          </Button>
+                          {m.library_path && (!m.naming_compliant || m.media_type === "tv") && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={previewRenameMutation.isPending}
+                              onClick={() => previewRenameMutation.mutate(m)}
+                            >
+                              <Wand2 data-icon="inline-start" />
+                              {m.media_type === "tv" ? "整理剧集" : "预览整理"}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop Table (>= md) */}
+                  <div className="hidden md:block">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="w-10">
+                            <Checkbox
+                              checked={allPageSelected}
+                              onCheckedChange={(checked) =>
+                                toggleCurrentPage(Boolean(checked))
+                              }
+                              aria-label="全选当前页"
+                            />
+                          </TableHead>
+                          <TableHead>片名与当前路径</TableHead>
+                          <TableHead>分类</TableHead>
+                          <TableHead>字幕体检</TableHead>
+                          <TableHead>命名规范</TableHead>
+                          <TableHead className="text-right">操作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {pageItems.map((m) => (
+                          <TableRow key={m.id}>
+                            <TableCell>
+                              <Checkbox
+                                checked={selectedSet.has(m.id)}
+                                onCheckedChange={(checked) =>
+                                  toggleOne(m.id, Boolean(checked))
+                                }
+                                aria-label={`选择 ${m.title}`}
+                              />
+                            </TableCell>
+                            <TableCell className="max-w-sm">
+                              <div className="flex flex-col gap-0.5">
+                                <span className="truncate font-medium">
+                                  {m.title} {m.year ? `(${m.year})` : ""}
+                                </span>
+                                {m.library_path && (
+                                  <span className="truncate font-mono text-xs text-muted-foreground">
+                                    {m.library_path}
+                                  </span>
+                                )}
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex gap-1">
+                                <Badge variant="secondary">
+                                  {m.media_type === "movie" ? "电影" : "剧集"}
+                                </Badge>
+                                {m.is_anime && <Badge>日漫</Badge>}
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex flex-col gap-1">
+                                <div>{subtitleBadge(m.subtitle_status)}</div>
+                                {m.subtitle_summary && (
+                                  <span className="text-xs text-muted-foreground">
+                                    {m.subtitle_summary}
+                                  </span>
+                                )}
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              {m.naming_compliant ? (
+                                <Badge variant="secondary">已规范</Badge>
+                              ) : m.library_path ? (
+                                <Badge variant="outline">建议补充 tmdbid</Badge>
+                              ) : (
+                                <Badge variant="outline">未入库</Badge>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <div className="flex justify-end gap-1.5">
                                 <Button
                                   size="sm"
-                                  variant="secondary"
-                                  disabled={previewRenameMutation.isPending}
-                                  onClick={() => previewRenameMutation.mutate(m)}
+                                  variant="outline"
+                                  onClick={() => jumpToSubtitleSearch(m)}
                                 >
-                                  <Wand2 data-icon="inline-start" />
-                                  {m.media_type === "tv" ? "整理剧集文件" : "预览整理"}
+                                  <Subtitles data-icon="inline-start" />
+                                  搜字幕
                                 </Button>
-                              )}
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+                                {m.library_path && (!m.naming_compliant || m.media_type === "tv") && (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={previewRenameMutation.isPending}
+                                    onClick={() => previewRenameMutation.mutate(m)}
+                                  >
+                                    <Wand2 data-icon="inline-start" />
+                                    {m.media_type === "tv" ? "整理剧集文件" : "预览整理"}
+                                  </Button>
+                                )}
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
 
-                  <div className="flex items-center justify-between border-t pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
                     <span className="text-xs text-muted-foreground">
                       第 {(safePage - 1) * pageSize + 1} -{" "}
                       {Math.min(safePage * pageSize, filteredMedia.length)} 条，共{" "}
@@ -841,7 +921,7 @@ export function LibraryPage() {
           }
         }}
       >
-        <DialogContent className="sm:max-w-2xl">
+        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-2xl">
           {renameTarget && renamePreview && (
             <>
               <DialogHeader>
@@ -913,7 +993,7 @@ export function LibraryPage() {
           if (!open) setBatchPreview(null)
         }}
       >
-        <DialogContent className="sm:max-w-3xl">
+        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-3xl">
           {batchPreview && (
             <>
               <DialogHeader>
@@ -993,7 +1073,7 @@ export function LibraryPage() {
           if (!open) setAutoGrabResult(null)
         }}
       >
-        <DialogContent className="sm:max-w-2xl">
+        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-2xl">
           {autoGrabResult && (
             <>
               <DialogHeader>

@@ -20,12 +20,12 @@ import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
 const NAV_ITEMS = [
-  { to: "/", label: "发现", icon: Compass, end: true },
-  { to: "/requests", label: "请求", icon: Inbox, end: false },
-  { to: "/downloads", label: "下载与搜种", icon: Download, end: false },
-  { to: "/library", label: "媒体库与字幕", icon: Library, end: false },
-  { to: "/tasks", label: "任务中心", icon: Activity, end: false },
-  { to: "/settings", label: "设置", icon: Settings, end: false },
+  { to: "/", label: "发现", shortLabel: "发现", icon: Compass, end: true },
+  { to: "/requests", label: "请求", shortLabel: "请求", icon: Inbox, end: false },
+  { to: "/downloads", label: "下载与搜种", shortLabel: "下载", icon: Download, end: false },
+  { to: "/library", label: "媒体库与字幕", shortLabel: "媒体库", icon: Library, end: false },
+  { to: "/tasks", label: "任务中心", shortLabel: "任务", icon: Activity, end: false },
+  { to: "/settings", label: "设置", shortLabel: "设置", icon: Settings, end: false },
 ] as const
 
 export function AppShell() {
@@ -42,8 +42,9 @@ export function AppShell() {
   }, [dark])
 
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
-      <aside className="flex w-60 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground">
+    <div className="flex min-h-dvh flex-col overflow-x-hidden bg-background text-foreground md:flex-row">
+      {/* Desktop Sidebar */}
+      <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground md:flex">
         <div className="flex items-center gap-2.5 px-5 py-4">
           <div className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
             <Film className="size-4" />
@@ -96,11 +97,55 @@ export function AppShell() {
         </div>
       </aside>
 
+      {/* Mobile Top Bar */}
+      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-background/95 px-4 py-2.5 backdrop-blur md:hidden">
+        <div className="flex items-center gap-2">
+          <div className="flex size-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
+            <Film className="size-3.5" />
+          </div>
+          <span className="text-sm font-semibold tracking-tight">Jellint</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Badge variant={healthQuery.isSuccess ? "secondary" : "destructive"}>
+            {healthQuery.isSuccess ? `v${healthQuery.data.version}` : "离线"}
+          </Badge>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => setDark((prev) => !prev)}
+            aria-label="切换明暗主题"
+          >
+            {dark ? <Sun /> : <Moon />}
+          </Button>
+        </div>
+      </header>
+
+      {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col">
-        <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 p-6">
+        <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 p-4 pb-24 md:gap-6 md:p-6 md:pb-6">
           <Outlet />
         </div>
       </main>
+
+      {/* Mobile Bottom Navigation */}
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t border-border bg-background/95 px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur md:hidden">
+        {NAV_ITEMS.map(({ to, shortLabel, icon: Icon, end }) => (
+          <NavLink
+            key={to}
+            to={to}
+            end={end}
+            className={({ isActive }) =>
+              cn(
+                "flex flex-col items-center justify-center gap-0.5 rounded-md py-1 text-[11px] font-medium transition-colors",
+                isActive ? "text-primary" : "text-muted-foreground"
+              )
+            }
+          >
+            <Icon className="size-4" />
+            <span className="truncate">{shortLabel}</span>
+          </NavLink>
+        ))}
+      </nav>
     </div>
   )
 }

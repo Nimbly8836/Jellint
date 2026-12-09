@@ -227,7 +227,7 @@ export function DiscoverPage() {
       )}
 
       <Dialog open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-lg">
           {selected && (
             <>
               <DialogHeader>

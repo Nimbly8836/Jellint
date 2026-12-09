@@ -92,14 +92,18 @@ export function DownloadsPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-col gap-1">
-          <h1 className="text-2xl font-semibold tracking-tight">下载与聚合搜种</h1>
+          <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">下载与聚合搜种</h1>
           <p className="text-sm text-muted-foreground">
             通过 Prowlarr / Jackett (Torznab) 与番剧 RSS 搜种打分，直接推送至 Transmission 并追踪硬链接入库。
           </p>
         </div>
-        <Button variant="outline" onClick={() => downloadsQuery.refetch()}>
+        <Button
+          className="w-full sm:w-auto"
+          variant="outline"
+          onClick={() => downloadsQuery.refetch()}
+        >
           <RefreshCw data-icon="inline-start" />
           刷新队列
         </Button>
@@ -113,12 +117,14 @@ export function DownloadsPage() {
       )}
 
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList>
-          <TabsTrigger value="active">
-            我的下载任务 ({jellintTasks.length})
-          </TabsTrigger>
-          <TabsTrigger value="search">聚合搜种 (Torznab / RSS)</TabsTrigger>
-        </TabsList>
+        <div className="w-full overflow-x-auto pb-1">
+          <TabsList className="w-max">
+            <TabsTrigger value="active">
+              我的下载任务 ({jellintTasks.length})
+            </TabsTrigger>
+            <TabsTrigger value="search">聚合搜种 (Torznab / RSS)</TabsTrigger>
+          </TabsList>
+        </div>
 
         <TabsContent value="active" className="flex flex-col gap-4 pt-2">
           {downloadsQuery.data?.transmission_error && (

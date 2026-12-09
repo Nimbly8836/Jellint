@@ -99,16 +99,16 @@ function JobLogCard({
         <span className="text-xs text-muted-foreground">{job.updated_at}</span>
       </div>
 
-      <div className="flex items-center gap-3 pl-6">
-        <Progress value={pct} className="max-w-xs" />
+      <div className="flex flex-wrap items-center gap-2 sm:gap-3 sm:pl-6">
+        <Progress value={pct} className="w-28 sm:max-w-xs sm:flex-1" />
         <span className="text-xs font-medium">{pct}%</span>
-        <span className="truncate text-xs text-muted-foreground">
+        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
           {job.error_message || job.summary || "等待执行..."}
         </span>
       </div>
 
       {expanded && (
-        <ScrollArea className="mt-1 ml-6 max-h-56 rounded-md border bg-muted/40 p-2.5">
+        <ScrollArea className="mt-1 max-h-56 rounded-md border bg-muted/40 p-2.5 sm:ml-6">
           <pre className="whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-foreground">
             {job.logs || "(暂无详细日志)"}
           </pre>
@@ -260,17 +260,19 @@ export function TasksPage() {
       </div>
 
       <Tabs defaultValue="all">
-        <TabsList>
-          <TabsTrigger value="all">
-            全部任务流 ({jobs.length})
-          </TabsTrigger>
-          <TabsTrigger value="downloads">
-            下载任务 ({downloadTasks.length})
-          </TabsTrigger>
-          <TabsTrigger value="subtitles">
-            字幕任务 ({subtitleJobs.length})
-          </TabsTrigger>
-        </TabsList>
+        <div className="w-full overflow-x-auto pb-1">
+          <TabsList className="w-max">
+            <TabsTrigger value="all">
+              全部任务流 ({jobs.length})
+            </TabsTrigger>
+            <TabsTrigger value="downloads">
+              下载任务 ({downloadTasks.length})
+            </TabsTrigger>
+            <TabsTrigger value="subtitles">
+              字幕任务 ({subtitleJobs.length})
+            </TabsTrigger>
+          </TabsList>
+        </div>
 
         <TabsContent value="all" className="flex flex-col gap-4 pt-2">
           <div className="flex flex-wrap gap-1.5">
