@@ -1102,10 +1102,14 @@ async fn search_subtitles(
         tokio::join!(assrt.search(&query), subdl.search(&query), tosho.search(&query));
 
     let mut results = Vec::new();
-    for res in [assrt_res, subdl_res, tosho_res] {
+    for (provider, res) in [
+        ("assrt", assrt_res),
+        ("subdl", subdl_res),
+        ("animetosho", tosho_res),
+    ] {
         match res {
             Ok(items) => results.extend(items),
-            Err(err) => tracing::warn!(error = %err, "subtitle provider search failed"),
+            Err(err) => tracing::warn!(provider, error = %err, "subtitle provider search failed"),
         }
     }
 

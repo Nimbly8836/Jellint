@@ -1,11 +1,12 @@
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use utoipa::ToSchema;
 
 use crate::domain::SubtitleSettings;
@@ -236,6 +237,7 @@ impl SubtitleProvider for AnimeToshoProvider {
         let resp = self
             .http
             .get("https://feed.animetosho.net/json")
+            .timeout(Duration::from_secs(6))
             .query(&[("q", query.title.as_str())])
             .send()
             .await?;
@@ -248,23 +250,31 @@ impl SubtitleProvider for AnimeToshoProvider {
         }
 
         let entries: Vec<ToshoSearchItem> = resp.json().await.unwrap_or_default();
-        let mut results = Vec::new();
+        let top_items: Vec<_> = entries.into_iter().take(3).collect();
 
-        // Inspect top 5 matching releases for extracted subtitle attachments
-        for item in entries.into_iter().take(5) {
-            let Ok(detail_resp) = self
-                .http
-                .get("https://feed.animetosho.net/json")
-                .query(&[("show", "torrent"), ("id", &item.id.to_string())])
-                .send()
-                .await
-            else {
-                continue;
-            };
-            if !detail_resp.status().is_success() {
-                continue;
-            }
-            let Ok(detail) = detail_resp.json::<ToshoTorrentDetail>().await else {
+        // Fetch top 3 torrent attachment details concurrently with a short timeout
+        let mut handles = Vec::with_capacity(top_items.len());
+        for item in top_items {
+            let http = self.http.clone();
+            handles.push(tokio::spawn(async move {
+                let detail_resp = http
+                    .get("https://feed.animetosho.net/json")
+                    .timeout(Duration::from_secs(5))
+                    .query(&[("show", "torrent"), ("id", &item.id.to_string())])
+                    .send()
+                    .await
+                    .ok()?;
+                if !detail_resp.status().is_success() {
+                    return None;
+                }
+                let detail = detail_resp.json::<ToshoTorrentDetail>().await.ok()?;
+                Some((item, detail))
+            }));
+        }
+
+        let mut results = Vec::new();
+        for handle in handles {
+            let Ok(Some((item, detail))) = handle.await else {
                 continue;
             };
 
@@ -275,7 +285,6 @@ impl SubtitleProvider for AnimeToshoProvider {
                 let Some(url) = att.url else {
                     continue;
                 };
-                // Skip xz-compressed tracks unless plain ASS/SRT
                 if url.to_lowercase().contains(".xz") {
                     continue;
                 }
@@ -297,7 +306,8 @@ impl SubtitleProvider for AnimeToshoProvider {
                     .or(info.language.clone())
                     .unwrap_or_else(|| "und".into());
                 let track_name = info.name.unwrap_or_default();
-                let combined_lower = format!("{} {} {}", lang_code, track_name, item.title).to_lowercase();
+                let combined_lower =
+                    format!("{} {} {}", lang_code, track_name, item.title).to_lowercase();
 
                 let mut score = 40;
                 if combined_lower.contains("chi")
@@ -361,7 +371,6 @@ pub struct AssrtProvider {
 
 #[derive(Debug, Deserialize)]
 struct AssrtSearchResponse {
-    status: i32,
     sub: Option<AssrtSubWrapper>,
 }
 
@@ -373,12 +382,6 @@ struct AssrtSubWrapper {
 
 #[derive(Debug, Deserialize)]
 struct AssrtSubItem {
-    id: i64,
-    native_name: Option<String>,
-    videoname: Option<String>,
-    subtype: Option<String>,
-    vote_score: Option<i32>,
-    lang: Option<AssrtLang>,
     url: Option<String>,
     #[serde(default)]
     filelist: Vec<AssrtFileItem>,
@@ -388,11 +391,6 @@ struct AssrtSubItem {
 struct AssrtFileItem {
     url: String,
     f: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssrtLang {
-    desc: Option<String>,
 }
 
 impl AssrtProvider {
@@ -420,6 +418,7 @@ impl SubtitleProvider for AssrtProvider {
         let resp = self
             .http
             .get("https://api.assrt.net/v1/sub/search")
+            .timeout(Duration::from_secs(10))
             .query(&[
                 ("token", self.token.as_str()),
                 ("q", q.as_str()),
@@ -435,34 +434,56 @@ impl SubtitleProvider for AssrtProvider {
             )));
         }
 
-        let body: AssrtSearchResponse = resp.json().await?;
-        if body.status != 0 {
+        let body: Value = resp.json().await?;
+        if body.get("status").and_then(Value::as_i64).unwrap_or(-1) != 0 {
             return Ok(vec![]);
         }
 
-        let subs = body.sub.map(|w| w.subs).unwrap_or_default();
+        let Some(subs) = body
+            .get("sub")
+            .and_then(|s| s.get("subs"))
+            .and_then(Value::as_array)
+        else {
+            return Ok(vec![]);
+        };
+
         Ok(subs
-            .into_iter()
-            .map(|item| {
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id").and_then(Value::as_i64)?;
                 let name = item
-                    .native_name
-                    .or(item.videoname)
-                    .unwrap_or_else(|| format!("assrt-{}", item.id));
-                let ext = item.subtype.unwrap_or_else(|| "ass".into()).to_lowercase();
-                SubtitleCandidate {
-                    id: item.id.to_string(),
+                    .get("native_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| item.get("videoname").and_then(Value::as_str))
+                    .unwrap_or("assrt-subtitle");
+                let ext = item
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ass")
+                    .to_lowercase();
+                let lang = item
+                    .get("lang")
+                    .and_then(|l| l.get("desc"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("zh-Hans")
+                    .to_string();
+                let score = item
+                    .get("vote_score")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32)
+                    .unwrap_or(65);
+                Some(SubtitleCandidate {
+                    id: id.to_string(),
                     provider: "assrt".to_string(),
-                    language: item
-                        .lang
-                        .and_then(|l| l.desc)
-                        .unwrap_or_else(|| "zh-Hans".into()),
+                    language: lang,
                     filename: format!("{name}.{ext}"),
                     download_url: format!(
-                        "https://api.assrt.net/v1/sub/detail?token={}&id={}",
-                        self.token, item.id
+                        "https://api.assrt.net/v1/sub/detail?token={}&id={id}",
+                        self.token
                     ),
-                    score: item.vote_score.unwrap_or(65),
-                }
+                    score,
+                })
             })
             .collect())
     }
