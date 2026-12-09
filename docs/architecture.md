@@ -58,7 +58,7 @@ Jellint/
 
 Default Jellyfin-compatible templates (hardlink first, copy fallback across filesystems):
 
-- **Movie**: `{MoviesDir}/{Title} ({Year}) [tmdbid-{TmdbId}]/{Title} ({Year}) [tmdbid-{TmdbId}].{ext}`
+- **Movie**: `{MoviesDir}/{Title} ({Year}) [tmdbid-{TmdbId}]/{Title} ({Year}).{ext}`
 - **Series**: `{SeriesDir}/{Title} ({Year}) [tmdbid-{TmdbId}]/Season {Season:02}/{Title} - S{Season:02}E{Episode:02}.{ext}`
 - **Anime**: Uses `{AnimeDir}` when `is_anime = true` (falls back to `{SeriesDir}` if unset).
 

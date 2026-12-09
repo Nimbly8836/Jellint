@@ -81,7 +81,7 @@ pub fn audit_existing_naming(
             .and_then(|p| Path::new(p).extension())
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
-        let filename = format!("{safe_title}{year_part} {tag}.{ext}");
+        let filename = format!("{safe_title}{year_part}.{ext}");
         PathBuf::from(&settings.movies_dir)
             .join(folder_name)
             .join(filename)
@@ -119,7 +119,7 @@ pub fn build_destination_path(
     let folder_name = format!("{safe_title}{year_part} [tmdbid-{}]", media.tmdb_id);
 
     if media.media_type == "movie" {
-        let filename = format!("{safe_title}{year_part} [tmdbid-{}].{extension}", media.tmdb_id);
+        let filename = format!("{safe_title}{year_part}.{extension}");
         PathBuf::from(&settings.movies_dir)
             .join(folder_name)
             .join(filename)
@@ -231,9 +231,7 @@ mod tests {
         let movie_dest = build_destination_path(&settings, &movie, None, None, "mkv");
         assert_eq!(
             movie_dest,
-            PathBuf::from(
-                "/media/Movies/葬送的芙莉莲 (2023) [tmdbid-209867]/葬送的芙莉莲 (2023) [tmdbid-209867].mkv"
-            )
+            PathBuf::from("/media/Movies/葬送的芙莉莲 (2023) [tmdbid-209867]/葬送的芙莉莲 (2023).mkv")
         );
     }
 
