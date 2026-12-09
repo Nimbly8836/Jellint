@@ -227,6 +227,40 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field>
+                  <FieldLabel htmlFor="jf-prefix">Jellyfin 路径前缀（容器内）</FieldLabel>
+                  <Input
+                    id="jf-prefix"
+                    placeholder="/media"
+                    value={form.jellyfin.path_prefix}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, path_prefix: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="jf-local-prefix">本机对应路径前缀</FieldLabel>
+                  <Input
+                    id="jf-local-prefix"
+                    placeholder="/mnt/NAS/media"
+                    value={form.jellyfin.local_path_prefix}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: {
+                          ...form.jellyfin,
+                          local_path_prefix: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    用于将 Jellyfin 报告的容器路径自动映射为本机挂载路径，以便预览和执行整理。
+                  </FieldDescription>
+                </Field>
                 <Field orientation="horizontal">
                   <FieldLabel htmlFor="jf-refresh">整理完成后自动刷新媒体库</FieldLabel>
                   <Switch

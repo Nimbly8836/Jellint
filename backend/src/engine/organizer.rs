@@ -35,6 +35,27 @@ pub fn sanitize_filename(input: &str) -> String {
         .join(" ")
 }
 
+/// Maps a Jellyfin container path (e.g. `/media/Movie/foo.mkv`) to the local host path
+/// (e.g. `/mnt/NAS/media/Movie/foo.mkv`) when prefixes are configured.
+pub fn map_jellyfin_path_to_local(
+    path: &str,
+    jf_prefix: &str,
+    local_prefix: &str,
+) -> String {
+    let jf = jf_prefix.trim().trim_end_matches('/');
+    let local = local_prefix.trim().trim_end_matches('/');
+    if jf.is_empty() || local.is_empty() {
+        return path.to_string();
+    }
+    if path == jf {
+        return local.to_string();
+    }
+    if let Some(rest) = path.strip_prefix(&format!("{jf}/")) {
+        return format!("{local}/{rest}");
+    }
+    path.to_string()
+}
+
 /// Evaluates whether an existing Jellyfin library path already follows `[tmdbid-xxx]` naming,
 /// and computes the ideal target path (file path for Movie, folder path for Series).
 pub fn audit_existing_naming(
@@ -213,6 +234,22 @@ mod tests {
             PathBuf::from(
                 "/media/Movies/葬送的芙莉莲 (2023) [tmdbid-209867]/葬送的芙莉莲 (2023) [tmdbid-209867].mkv"
             )
+        );
+    }
+
+    #[test]
+    fn maps_jellyfin_container_path_to_local_host_path() {
+        assert_eq!(
+            map_jellyfin_path_to_local("/media/Anime-movie/Totoro.mkv", "/media", "/mnt/NAS/media"),
+            "/mnt/NAS/media/Anime-movie/Totoro.mkv"
+        );
+        assert_eq!(
+            map_jellyfin_path_to_local("/media/Show/Black Mirror", "/media/", "/mnt/NAS/media/"),
+            "/mnt/NAS/media/Show/Black Mirror"
+        );
+        assert_eq!(
+            map_jellyfin_path_to_local("/mnt/NAS/media/Movie/A.mkv", "/media", "/mnt/NAS/media"),
+            "/mnt/NAS/media/Movie/A.mkv"
         );
     }
 

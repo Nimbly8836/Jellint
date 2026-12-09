@@ -18,7 +18,7 @@ use crate::domain::{
     AppSettings, CreateIndexerInput, DownloadTask, Indexer, MediaItem, MediaRequest, Profile,
     ProfileRules, ReleaseCandidate, Season, UnmatchedFile,
 };
-use crate::engine::organizer::audit_existing_naming;
+use crate::engine::organizer::{audit_existing_naming, map_jellyfin_path_to_local};
 use crate::engine::scorer::score_candidate;
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
@@ -605,7 +605,7 @@ async fn sync_jellyfin_library(
     State(state): State<AppState>,
 ) -> AppResult<Json<JellyfinSyncResponse>> {
     let settings = state.db.get_app_settings(&state.config).await?;
-    let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+    let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
     let items = jf.fetch_library_catalog().await?;
 
     let mut movies = 0usize;
@@ -614,6 +614,13 @@ async fn sync_jellyfin_library(
     let mut needs_rename = 0usize;
 
     for item in &items {
+        let local_path = item.library_path.as_deref().map(|p| {
+            map_jellyfin_path_to_local(
+                p,
+                &settings.jellyfin.path_prefix,
+                &settings.jellyfin.local_path_prefix,
+            )
+        });
         let (compliant, suggested) = audit_existing_naming(
             &settings.organizer,
             item.tmdb_id,
@@ -621,7 +628,7 @@ async fn sync_jellyfin_library(
             &item.title,
             item.year,
             item.is_anime,
-            item.library_path.as_deref(),
+            local_path.as_deref(),
         );
 
         state
@@ -635,7 +642,7 @@ async fn sync_jellyfin_library(
                 item.overview.as_deref(),
                 item.is_anime,
                 &item.jellyfin_id,
-                item.library_path.as_deref(),
+                local_path.as_deref(),
                 &item.subtitle_status,
                 Some(&item.subtitle_summary),
                 compliant,
@@ -677,18 +684,24 @@ async fn rename_media(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
 
-    let source_str = media
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let raw_source = media
         .library_path
         .as_deref()
         .filter(|p| !p.trim().is_empty())
         .ok_or_else(|| AppError::BadRequest("media item has no library_path recorded".into()))?;
+    let source_str = map_jellyfin_path_to_local(
+        raw_source,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    );
 
     let target_str = input
         .target_path
         .or(media.suggested_path.clone())
         .ok_or_else(|| AppError::BadRequest("no target_path available".into()))?;
 
-    let src = PathBuf::from(source_str);
+    let src = PathBuf::from(&source_str);
     let dst = PathBuf::from(&target_str);
     let source_exists = src.exists();
 
@@ -778,7 +791,7 @@ async fn rename_media(
 
     let settings = state.db.get_app_settings(&state.config).await?;
     if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
-        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
         let _ = jf.refresh_library().await;
     }
 

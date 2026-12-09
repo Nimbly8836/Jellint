@@ -23,6 +23,10 @@ pub struct JellyfinSettings {
     pub api_key: String,
     #[serde(default)]
     pub auto_refresh: bool,
+    #[serde(default)]
+    pub path_prefix: String,
+    #[serde(default)]
+    pub local_path_prefix: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

@@ -17,6 +17,8 @@ export interface JellyfinSettings {
   url: string
   api_key: string
   auto_refresh: boolean
+  path_prefix: string
+  local_path_prefix: string
 }
 
 export interface TransmissionSettings {
