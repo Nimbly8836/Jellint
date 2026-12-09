@@ -5,8 +5,8 @@ use sqlx::SqlitePool;
 
 use crate::config::AppConfig;
 use crate::domain::{
-    AppSettings, CreateIndexerInput, DownloadTask, Indexer, JellyfinSettings, MediaItem,
-    MediaRequest, OrganizerSettings, Profile, Season, SubtitleSettings, TmdbSettings,
+    ActivityJob, AppSettings, CreateIndexerInput, DownloadTask, Indexer, JellyfinSettings,
+    MediaItem, MediaRequest, OrganizerSettings, Profile, Season, SubtitleSettings, TmdbSettings,
     TransmissionSettings, UnmatchedFile,
 };
 use crate::error::AppResult;
@@ -493,5 +493,58 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified Activity / Task Jobs
+    // -----------------------------------------------------------------------
+
+    pub async fn start_job(&self, kind: &str, title: &str) -> AppResult<i64> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO activity_jobs (kind, title, status, progress) VALUES (?, ?, 'running', 0.1) RETURNING id",
+        )
+        .bind(kind)
+        .bind(title)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn finish_job(
+        &self,
+        id: i64,
+        status: &str,
+        summary: Option<&str>,
+        error_message: Option<&str>,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE activity_jobs
+             SET status = ?, progress = 1.0, summary = ?, error_message = ?, updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(summary)
+        .bind(error_message)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_jobs(&self, limit: i64) -> AppResult<Vec<ActivityJob>> {
+        let rows = sqlx::query_as::<_, ActivityJob>(
+            "SELECT * FROM activity_jobs ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn clear_finished_jobs(&self) -> AppResult<u64> {
+        let res = sqlx::query("DELETE FROM activity_jobs WHERE status != 'running'")
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 }

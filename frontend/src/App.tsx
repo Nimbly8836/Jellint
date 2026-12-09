@@ -7,6 +7,7 @@ import { DownloadsPage } from "@/pages/downloads-page"
 import { LibraryPage } from "@/pages/library-page"
 import { RequestsPage } from "@/pages/requests-page"
 import { SettingsPage } from "@/pages/settings-page"
+import { TasksPage } from "@/pages/tasks-page"
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -27,6 +28,7 @@ export function App() {
             <Route path="requests" element={<RequestsPage />} />
             <Route path="downloads" element={<DownloadsPage />} />
             <Route path="library" element={<LibraryPage />} />
+            <Route path="tasks" element={<TasksPage />} />
             <Route path="settings" element={<SettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>

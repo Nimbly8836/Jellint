@@ -235,6 +235,26 @@ export interface TorrentInfo {
 export interface DownloadsOverview {
   tasks: DownloadTask[]
   live_torrents: TorrentInfo[]
+  transmission_error: string | null
+}
+
+export interface ActivityJob {
+  id: number
+  kind: "download" | "subtitle" | "organize" | "sync" | string
+  title: string
+  status: "running" | "completed" | "failed" | string
+  progress: number
+  summary: string | null
+  error_message: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface TasksOverview {
+  live_torrents: TorrentInfo[]
+  transmission_error: string | null
+  download_tasks: DownloadTask[]
+  jobs: ActivityJob[]
 }
 
 export interface UnmatchedFile {
@@ -377,6 +397,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listDownloads: () => request<DownloadsOverview>("/api/downloads"),
+  getTasks: () => request<TasksOverview>("/api/tasks"),
+  clearFinishedJobs: () =>
+    request<number>("/api/tasks/jobs", { method: "DELETE" }),
   grabRelease: (payload: {
     download_url: string
     raw_title: string

@@ -15,8 +15,8 @@ use utoipa::{OpenApi, ToSchema};
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::domain::{
-    AppSettings, CreateIndexerInput, DownloadTask, Indexer, MediaItem, MediaRequest, Profile,
-    ProfileRules, ReleaseCandidate, Season, UnmatchedFile,
+    ActivityJob, AppSettings, CreateIndexerInput, DownloadTask, Indexer, MediaItem, MediaRequest,
+    Profile, ProfileRules, ReleaseCandidate, Season, UnmatchedFile,
 };
 use crate::engine::ass_cleaner::{llm_subtitle_filename, render_bilingual_ass};
 use crate::engine::organizer::{
@@ -270,6 +270,15 @@ pub struct BatchRenameMediaResponse {
 pub struct DownloadsOverview {
     pub tasks: Vec<DownloadTask>,
     pub live_torrents: Vec<TorrentInfo>,
+    pub transmission_error: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TasksOverview {
+    pub live_torrents: Vec<TorrentInfo>,
+    pub transmission_error: Option<String>,
+    pub download_tasks: Vec<DownloadTask>,
+    pub jobs: Vec<ActivityJob>,
 }
 
 #[derive(OpenApi)]
@@ -298,6 +307,8 @@ pub struct DownloadsOverview {
         create_request,
         list_downloads,
         grab_release,
+        list_tasks,
+        clear_finished_jobs,
         list_unmatched,
         search_subtitles,
         download_subtitle,
@@ -327,6 +338,8 @@ pub struct DownloadsOverview {
         UpdateSeasonConfigInput,
         DownloadTask,
         DownloadsOverview,
+        TasksOverview,
+        ActivityJob,
         GrabReleaseInput,
         GrabReleaseResponse,
         UnmatchedFile,
@@ -374,6 +387,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/requests", get(list_requests).post(create_request))
         .route("/downloads", get(list_downloads))
         .route("/downloads/grab", post(grab_release))
+        .route("/tasks", get(list_tasks))
+        .route("/tasks/jobs", delete(clear_finished_jobs))
         .route("/subtitles/search", get(search_subtitles))
         .route("/subtitles/download", post(download_subtitle))
         .route("/subtitles/auto-grab", post(auto_grab_subtitles))
@@ -694,17 +709,48 @@ async fn list_downloads(State(state): State<AppState>) -> AppResult<Json<Downloa
     let tasks = state.db.list_downloads().await?;
     let settings = state.db.get_app_settings(&state.config).await?;
 
-    let live_torrents = if !settings.transmission.url.trim().is_empty() {
-        let client = TransmissionClient::new(state.http.clone(), settings.transmission);
-        client.list_torrents().await.unwrap_or_default()
-    } else {
-        vec![]
-    };
+    let (live_torrents, transmission_error) = fetch_live_torrents(&state.http, &settings).await;
 
     Ok(Json(DownloadsOverview {
         tasks,
         live_torrents,
+        transmission_error,
     }))
+}
+
+async fn fetch_live_torrents(
+    http: &Client,
+    settings: &AppSettings,
+) -> (Vec<TorrentInfo>, Option<String>) {
+    if settings.transmission.url.trim().is_empty() {
+        return (vec![], Some("尚未配置 Transmission RPC 地址".into()));
+    }
+    let client = TransmissionClient::new(http.clone(), settings.transmission.clone());
+    match client.list_torrents().await {
+        Ok(list) => (list, None),
+        Err(err) => (vec![], Some(err.to_string())),
+    }
+}
+
+#[utoipa::path(get, path = "/api/tasks", responses((status = 200, body = TasksOverview)))]
+async fn list_tasks(State(state): State<AppState>) -> AppResult<Json<TasksOverview>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let (live_torrents, transmission_error) = fetch_live_torrents(&state.http, &settings).await;
+    let download_tasks = state.db.list_downloads().await?;
+    let jobs = state.db.list_jobs(100).await?;
+
+    Ok(Json(TasksOverview {
+        live_torrents,
+        transmission_error,
+        download_tasks,
+        jobs,
+    }))
+}
+
+#[utoipa::path(delete, path = "/api/tasks/jobs", responses((status = 200)))]
+async fn clear_finished_jobs(State(state): State<AppState>) -> AppResult<Json<u64>> {
+    let deleted = state.db.clear_finished_jobs().await?;
+    Ok(Json(deleted))
 }
 
 #[utoipa::path(post, path = "/api/downloads/grab", request_body = GrabReleaseInput, responses((status = 200, body = GrabReleaseResponse)))]
@@ -712,16 +758,33 @@ async fn grab_release(
     State(state): State<AppState>,
     Json(input): Json<GrabReleaseInput>,
 ) -> AppResult<Json<GrabReleaseResponse>> {
+    let job_id = state
+        .db
+        .start_job("download", &format!("推送下载：{}", input.raw_title))
+        .await
+        .ok();
     let settings = state.db.get_app_settings(&state.config).await?;
     let client = TransmissionClient::new(state.http.clone(), settings.transmission);
 
-    let added = client
+    let added = match client
         .add_torrent(AddTorrentRequest {
             filename_or_magnet: input.download_url.clone(),
             download_dir: input.download_dir,
             labels: vec!["jellint".to_string()],
         })
-        .await?;
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "failed", None, Some(&err.to_string()))
+                    .await;
+            }
+            return Err(err);
+        }
+    };
 
     let task = state
         .db
@@ -735,6 +798,18 @@ async fn grab_release(
             Some(&input.download_url),
         )
         .await?;
+
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(
+                jid,
+                "completed",
+                Some(&format!("已加入 Transmission ({})", added.hash)),
+                None,
+            )
+            .await;
+    }
 
     Ok(Json(GrabReleaseResponse { added, task }))
 }
@@ -757,11 +832,24 @@ async fn list_jellyfin_libraries(
 async fn sync_jellyfin_library(
     State(state): State<AppState>,
 ) -> AppResult<Json<JellyfinSyncResponse>> {
+    let job_id = state.db.start_job("sync", "同步 Jellyfin 已有媒体库").await.ok();
     let settings = state.db.get_app_settings(&state.config).await?;
     let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
-    let items = jf
+    let items = match jf
         .fetch_library_catalog(&settings.jellyfin.excluded_library_ids)
-        .await?;
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "failed", None, Some(&err.to_string()))
+                    .await;
+            }
+            return Err(err);
+        }
+    };
 
     let mut movies = 0usize;
     let mut series = 0usize;
@@ -884,6 +972,25 @@ async fn sync_jellyfin_library(
                 }
             }
         }
+    }
+
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(
+                jid,
+                "completed",
+                Some(&format!(
+                    "同步 {} 部（电影 {} / 剧集 {}），缺中字 {}，待整理 {}",
+                    items.len(),
+                    movies,
+                    series,
+                    missing_subtitles,
+                    needs_rename
+                )),
+                None,
+            )
+            .await;
     }
 
     Ok(Json(JellyfinSyncResponse {
@@ -1183,6 +1290,24 @@ async fn rename_media(
         let _ = jf.refresh_library().await;
     }
 
+    if !input.dry_run {
+        if let Ok(jid) = state
+            .db
+            .start_job("organize", &format!("整理重命名：{}", media.title))
+            .await
+        {
+            let _ = state
+                .db
+                .finish_job(
+                    jid,
+                    "completed",
+                    Some(&format!("移动 {} 个文件，跳过 {} 个", moves.len(), skipped)),
+                    None,
+                )
+                .await;
+        }
+    }
+
     Ok(Json(RenameMediaResponse {
         dry_run: false,
         executed: true,
@@ -1333,6 +1458,25 @@ async fn batch_rename_media(
         let _ = jf.refresh_library().await;
     }
 
+    if !input.dry_run {
+        if let Ok(jid) = state
+            .db
+            .start_job("organize", &format!("批量整理 {} 部媒体", items.len()))
+            .await
+        {
+            let status = if failed == 0 { "completed" } else { "completed" };
+            let _ = state
+                .db
+                .finish_job(
+                    jid,
+                    status,
+                    Some(&format!("成功 {} 部，失败/跳过 {} 部", succeeded, failed)),
+                    None,
+                )
+                .await;
+        }
+    }
+
     Ok(Json(BatchRenameMediaResponse {
         dry_run: input.dry_run,
         total: items.len(),
@@ -1418,24 +1562,42 @@ async fn download_subtitle(
         score: 0,
     };
 
-    let raw_bytes = match input.provider.as_str() {
+    let job_id = state
+        .db
+        .start_job(
+            "subtitle",
+            &format!("下载字幕：{} ({})", media.title, input.provider),
+        )
+        .await
+        .ok();
+
+    let raw_bytes = match match input.provider.as_str() {
         "assrt" => {
             AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token.clone())
                 .download(&candidate)
-                .await?
+                .await
         }
         "subdl" => {
             SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone())
                 .download(&candidate)
-                .await?
+                .await
         }
         "animetosho" => AnimeToshoProvider::new(state.http.clone())
             .download(&candidate)
-            .await?,
-        other => {
-            return Err(AppError::BadRequest(format!(
-                "unsupported subtitle provider: {other}"
-            )));
+            .await,
+        other => Err(AppError::BadRequest(format!(
+            "unsupported subtitle provider: {other}"
+        ))),
+    } {
+        Ok(b) => b,
+        Err(err) => {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "failed", None, Some(&err.to_string()))
+                    .await;
+            }
+            return Err(err);
         }
     };
 
@@ -1483,6 +1645,13 @@ async fn download_subtitle(
         let _ = jf.refresh_library().await;
     }
 
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(jid, "completed", Some(&format!("已保存：{saved_str}")), None)
+            .await;
+    }
+
     Ok(Json(DownloadSubtitleResponse {
         saved_path: saved_str.clone(),
         bytes: sub_bytes.len(),
@@ -1499,6 +1668,12 @@ async fn auto_grab_subtitles(
     let settings = state.db.get_app_settings(&state.config).await?;
     let min_score = input.min_score.unwrap_or(settings.subtitles.min_auto_score);
     let limit = input.limit.unwrap_or(15).clamp(1, 50);
+
+    let job_id = state
+        .db
+        .start_job("subtitle", &format!("自动抓取缺失字幕 (≥{min_score}分)"))
+        .await
+        .ok();
 
     let all_media = state.db.list_media().await?;
     let targets: Vec<MediaItem> = if let Some(ids) = input.ids.filter(|v| !v.is_empty()) {
@@ -1699,6 +1874,24 @@ async fn auto_grab_subtitles(
         let _ = jf.refresh_library().await;
     }
 
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(
+                jid,
+                "completed",
+                Some(&format!(
+                    "检查 {} 部：下载 {} / 跳过 {} / 失败 {}",
+                    items.len(),
+                    downloaded,
+                    skipped,
+                    failed
+                )),
+                None,
+            )
+            .await;
+    }
+
     Ok(Json(AutoGrabSubtitlesResponse {
         min_score,
         processed: items.len(),
@@ -1746,11 +1939,36 @@ async fn translate_subtitle(
         })?
     };
 
-    let mut cues = extract_embedded_text_cues(&video_path)?;
+    let job_id = state
+        .db
+        .start_job("subtitle", &format!("LLM 双语翻译：{}", media.title))
+        .await
+        .ok();
+
+    let mut cues = match extract_embedded_text_cues(&video_path) {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "failed", None, Some(&err.to_string()))
+                    .await;
+            }
+            return Err(err);
+        }
+    };
     let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone());
 
     for chunk in cues.chunks_mut(40) {
-        translator.translate_batch(&media.title, chunk).await?;
+        if let Err(err) = translator.translate_batch(&media.title, chunk).await {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "failed", None, Some(&err.to_string()))
+                    .await;
+            }
+            return Err(err);
+        }
     }
 
     let ass_output = render_bilingual_ass(
@@ -1781,6 +1999,18 @@ async fn translate_subtitle(
     if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
         let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
         let _ = jf.refresh_library().await;
+    }
+
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(
+                jid,
+                "completed",
+                Some(&format!("翻译 {} 条对白 → {saved_str}", cues.len())),
+                None,
+            )
+            .await;
     }
 
     Ok(Json(TranslateSubtitleResponse {

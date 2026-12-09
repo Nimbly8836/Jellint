@@ -343,6 +343,19 @@ pub struct UnmatchedFile {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct ActivityJob {
+    pub id: i64,
+    pub kind: String, // "download" | "subtitle" | "organize" | "sync"
+    pub title: String,
+    pub status: String, // "running" | "completed" | "failed"
+    pub progress: f64,
+    pub summary: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 // ---------------------------------------------------------------------------
 // Search & Release Models
 // ---------------------------------------------------------------------------

@@ -106,6 +106,14 @@ export function DownloadsPage() {
         </TabsList>
 
         <TabsContent value="active" className="flex flex-col gap-4 pt-2">
+          {downloadsQuery.data?.transmission_error && (
+            <Alert variant="destructive">
+              <AlertTitle>Transmission 连接异常</AlertTitle>
+              <AlertDescription>
+                {downloadsQuery.data.transmission_error}
+              </AlertDescription>
+            </Alert>
+          )}
           <Card>
             <CardHeader>
               <CardTitle>Transmission 实时任务</CardTitle>

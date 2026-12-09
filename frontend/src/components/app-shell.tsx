@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { NavLink, Outlet } from "react-router-dom"
 import {
+  Activity,
   Compass,
   Download,
   Film,
@@ -23,6 +24,7 @@ const NAV_ITEMS = [
   { to: "/requests", label: "请求", icon: Inbox, end: false },
   { to: "/downloads", label: "下载与搜种", icon: Download, end: false },
   { to: "/library", label: "媒体库与字幕", icon: Library, end: false },
+  { to: "/tasks", label: "任务中心", icon: Activity, end: false },
   { to: "/settings", label: "设置", icon: Settings, end: false },
 ] as const
 
