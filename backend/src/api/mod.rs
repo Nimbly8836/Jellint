@@ -18,7 +18,10 @@ use crate::domain::{
     AppSettings, CreateIndexerInput, DownloadTask, Indexer, MediaItem, MediaRequest, Profile,
     ProfileRules, ReleaseCandidate, Season, UnmatchedFile,
 };
-use crate::engine::organizer::{audit_existing_naming, map_jellyfin_path_to_local};
+use crate::engine::ass_cleaner::{llm_subtitle_filename, render_bilingual_ass};
+use crate::engine::organizer::{
+    audit_existing_naming, is_video_file, map_jellyfin_path_to_local, sanitize_filename,
+};
 use crate::engine::scorer::score_candidate;
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
@@ -26,7 +29,8 @@ use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClie
 use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
-    AssrtProvider, OpenAiSubtitleTranslator, SubtitleCandidate, SubtitleProvider,
+    extract_best_subtitle, extract_embedded_text_cues, normalize_lang_tag, AnimeToshoProvider,
+    AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate, SubtitleProvider,
     SubtitleSearchQuery,
 };
 use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbSummary};
@@ -140,6 +144,36 @@ pub struct SubtitleSearchParams {
     pub episode: Option<i32>,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DownloadSubtitleInput {
+    pub media_id: i64,
+    pub provider: String,
+    pub candidate_id: String,
+    pub download_url: String,
+    pub filename: String,
+    pub language: String,
+    pub episode: Option<i32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DownloadSubtitleResponse {
+    pub saved_path: String,
+    pub bytes: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TranslateSubtitleInput {
+    pub media_id: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TranslateSubtitleResponse {
+    pub saved_path: String,
+    pub cue_count: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct JellyfinSyncResponse {
     pub total_synced: usize,
@@ -235,6 +269,8 @@ pub struct DownloadsOverview {
         grab_release,
         list_unmatched,
         search_subtitles,
+        download_subtitle,
+        translate_subtitle,
     ),
     components(schemas(
         HealthResponse,
@@ -264,6 +300,10 @@ pub struct DownloadsOverview {
         UnmatchedFile,
         ReleaseCandidate,
         SubtitleCandidate,
+        DownloadSubtitleInput,
+        DownloadSubtitleResponse,
+        TranslateSubtitleInput,
+        TranslateSubtitleResponse,
         TmdbSummary,
         TmdbDetail,
         TorrentInfo,
@@ -300,6 +340,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/downloads", get(list_downloads))
         .route("/downloads/grab", post(grab_release))
         .route("/subtitles/search", get(search_subtitles))
+        .route("/subtitles/download", post(download_subtitle))
+        .route("/subtitles/translate", post(translate_subtitle))
         .route("/unmatched", get(list_unmatched));
 
     let mut router = Router::new()
@@ -1052,12 +1094,248 @@ async fn search_subtitles(
         languages: settings.subtitles.languages.clone(),
     };
 
-    let mut results = Vec::new();
     let assrt = AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token);
-    if let Ok(items) = assrt.search(&query).await {
-        results.extend(items);
+    let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key);
+    let tosho = AnimeToshoProvider::new(state.http.clone());
+
+    let (assrt_res, subdl_res, tosho_res) =
+        tokio::join!(assrt.search(&query), subdl.search(&query), tosho.search(&query));
+
+    let mut results = Vec::new();
+    for res in [assrt_res, subdl_res, tosho_res] {
+        match res {
+            Ok(items) => results.extend(items),
+            Err(err) => tracing::warn!(error = %err, "subtitle provider search failed"),
+        }
     }
 
     results.sort_by(|a, b| b.score.cmp(&a.score));
     Ok(Json(results))
+}
+
+#[utoipa::path(post, path = "/api/subtitles/download", request_body = DownloadSubtitleInput, responses((status = 200, body = DownloadSubtitleResponse)))]
+async fn download_subtitle(
+    State(state): State<AppState>,
+    Json(input): Json<DownloadSubtitleInput>,
+) -> AppResult<Json<DownloadSubtitleResponse>> {
+    let media = state
+        .db
+        .get_media(input.media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+
+    let raw_media_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体没有已记录的本地路径，请先从 Jellyfin 同步".into()))?;
+    let local_media_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_media_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+
+    if !local_media_path.exists() {
+        return Err(AppError::BadRequest(format!(
+            "本机路径不存在：{}（请检查 Jellyfin 路径前缀映射）",
+            local_media_path.display()
+        )));
+    }
+
+    let candidate = SubtitleCandidate {
+        id: input.candidate_id,
+        provider: input.provider.clone(),
+        language: input.language.clone(),
+        filename: input.filename.clone(),
+        download_url: input.download_url,
+        score: 0,
+    };
+
+    let raw_bytes = match input.provider.as_str() {
+        "assrt" => {
+            AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token.clone())
+                .download(&candidate)
+                .await?
+        }
+        "subdl" => {
+            SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone())
+                .download(&candidate)
+                .await?
+        }
+        "animetosho" => AnimeToshoProvider::new(state.http.clone())
+            .download(&candidate)
+            .await?,
+        other => {
+            return Err(AppError::BadRequest(format!(
+                "unsupported subtitle provider: {other}"
+            )));
+        }
+    };
+
+    let (ext, sub_bytes) = extract_best_subtitle(&raw_bytes, &input.filename, input.episode)?;
+    let lang_tag = normalize_lang_tag(&input.language);
+
+    let target_path = if local_media_path.is_file() {
+        let stem = local_media_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("subtitle");
+        let parent = local_media_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        parent.join(format!("{stem}.{lang_tag}.{ext}"))
+    } else {
+        // Directory (TV series): try matching episode video file or save cleanly in folder
+        if let Some(ep_video) = find_video_in_dir(&local_media_path, input.episode) {
+            let stem = ep_video
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("subtitle");
+            ep_video
+                .parent()
+                .unwrap_or(&local_media_path)
+                .join(format!("{stem}.{lang_tag}.{ext}"))
+        } else {
+            let clean = sanitize_filename(&input.filename);
+            local_media_path.join(format!("{clean}.{lang_tag}.{ext}"))
+        }
+    };
+
+    std::fs::write(&target_path, &sub_bytes)?;
+
+    let saved_str = target_path.to_string_lossy().into_owned();
+    let summary = format!("已下载外挂字幕 ({})", input.provider);
+    let _ = sqlx::query(
+        "UPDATE media_items SET subtitle_status = 'external', subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(&summary)
+    .bind(media.id)
+    .execute(state.db.pool())
+    .await;
+
+    if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(DownloadSubtitleResponse {
+        saved_path: saved_str.clone(),
+        bytes: sub_bytes.len(),
+        message: format!("字幕已保存到 {saved_str} 并通知 Jellyfin 刷新"),
+    }))
+}
+
+#[utoipa::path(post, path = "/api/subtitles/translate", request_body = TranslateSubtitleInput, responses((status = 200, body = TranslateSubtitleResponse)))]
+async fn translate_subtitle(
+    State(state): State<AppState>,
+    Json(input): Json<TranslateSubtitleInput>,
+) -> AppResult<Json<TranslateSubtitleResponse>> {
+    let media = state
+        .db
+        .get_media(input.media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+
+    if !settings.subtitles.llm_enabled {
+        return Err(AppError::BadRequest(
+            "请先在「设置 → 内置字幕 & LLM」中开启并配置 LLM 翻译".into(),
+        ));
+    }
+
+    let raw_media_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体没有已记录的本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_media_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+
+    let video_path = if local_path.is_file() {
+        local_path
+    } else {
+        find_video_in_dir(&local_path, None).ok_or_else(|| {
+            AppError::BadRequest(format!("目录中未找到视频文件：{}", local_path.display()))
+        })?
+    };
+
+    let mut cues = extract_embedded_text_cues(&video_path)?;
+    let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone());
+
+    for chunk in cues.chunks_mut(40) {
+        translator.translate_batch(&media.title, chunk).await?;
+    }
+
+    let ass_output = render_bilingual_ass(
+        &media.title,
+        &cues,
+        settings.subtitles.llm_bilingual_ass,
+    );
+
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("movie");
+    let filename = llm_subtitle_filename(stem, "zh-Hans");
+    let dest = video_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(filename);
+    std::fs::write(&dest, ass_output.as_bytes())?;
+
+    let saved_str = dest.to_string_lossy().into_owned();
+    let _ = sqlx::query(
+        "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(media.id)
+    .execute(state.db.pool())
+    .await;
+
+    if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(TranslateSubtitleResponse {
+        saved_path: saved_str.clone(),
+        cue_count: cues.len(),
+        message: format!("已完成 {} 条对白翻译，保存至 {saved_str}", cues.len()),
+    }))
+}
+
+fn find_video_in_dir(dir: &std::path::Path, episode: Option<i32>) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut fallback: Option<PathBuf> = None;
+
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if is_video_file(&p) {
+                if let Some(ep) = episode {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let ep2 = format!("{ep:02}");
+                    if name.contains(&format!("e{ep2}")) || name.contains(&format!("[{ep2}]")) {
+                        return Some(p);
+                    }
+                } else {
+                    return Some(p);
+                }
+                if fallback.is_none() {
+                    fallback = Some(p);
+                }
+            }
+        }
+    }
+    fallback
 }

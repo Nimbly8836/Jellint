@@ -256,6 +256,18 @@ export interface SubtitleCandidate {
   score: number
 }
 
+export interface DownloadSubtitleResponse {
+  saved_path: string
+  bytes: number
+  message: string
+}
+
+export interface TranslateSubtitleResponse {
+  saved_path: string
+  cue_count: number
+  message: string
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: {
@@ -357,10 +369,30 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listUnmatched: () => request<UnmatchedFile[]>("/api/unmatched"),
-  searchSubtitles: (title: string) =>
+  searchSubtitles: (title: string, tmdbId?: number) =>
     request<SubtitleCandidate[]>(
-      `/api/subtitles/search?title=${encodeURIComponent(title)}`
+      `/api/subtitles/search?title=${encodeURIComponent(title)}${
+        tmdbId ? `&tmdb_id=${tmdbId}` : ""
+      }`
     ),
+  downloadSubtitle: (payload: {
+    media_id: number
+    provider: string
+    candidate_id: string
+    download_url: string
+    filename: string
+    language: string
+    episode?: number
+  }) =>
+    request<DownloadSubtitleResponse>("/api/subtitles/download", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  translateSubtitle: (media_id: number) =>
+    request<TranslateSubtitleResponse>("/api/subtitles/translate", {
+      method: "POST",
+      body: JSON.stringify({ media_id }),
+    }),
 }
 
 export function tmdbPosterUrl(path: string | null | undefined): string | null {

@@ -1,3 +1,7 @@
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::process::Command;
+
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -5,7 +9,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 
 use crate::domain::SubtitleSettings;
-use crate::engine::ass_cleaner::DialogueCue;
+use crate::engine::ass_cleaner::{clean_ass_dialogues, DialogueCue};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -45,7 +49,308 @@ pub trait SubtitleProvider: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// Assrt (射手网伪) Provider — Chinese movies, TV & anime
+// Smart Archive & Subtitle Normalization Helpers
+// ---------------------------------------------------------------------------
+
+/// If `raw` is a ZIP archive, extracts the highest-scoring Chinese/matching `.ass`/`.srt` file.
+/// Otherwise returns the raw subtitle bytes along with its detected extension.
+pub fn extract_best_subtitle(
+    raw: &[u8],
+    fallback_filename: &str,
+    preferred_episode: Option<i32>,
+) -> AppResult<(String, Vec<u8>)> {
+    // ZIP magic header: PK\x03\x04
+    if raw.len() >= 4 && &raw[..4] == b"PK\x03\x04" {
+        let reader = Cursor::new(raw);
+        let mut archive = zip::ZipArchive::new(reader)
+            .map_err(|e| AppError::Upstream(format!("failed to read subtitle ZIP archive: {e}")))?;
+
+        let mut best: Option<(i32, String, Vec<u8>)> = None;
+
+        for idx in 0..archive.len() {
+            let Ok(mut entry) = archive.by_index(idx) else {
+                continue;
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            let lower = name.to_lowercase();
+            let ext = if lower.ends_with(".ass") {
+                "ass"
+            } else if lower.ends_with(".ssa") {
+                "ssa"
+            } else if lower.ends_with(".srt") {
+                "srt"
+            } else if lower.ends_with(".vtt") {
+                "vtt"
+            } else {
+                continue;
+            };
+
+            let mut score = 0i32;
+            if ext == "ass" {
+                score += 20;
+            }
+            if lower.contains("chs")
+                || lower.contains("zh-hans")
+                || lower.contains(".sc.")
+                || lower.contains("简")
+            {
+                score += 50;
+            } else if lower.contains("cht")
+                || lower.contains("zh-hant")
+                || lower.contains(".tc.")
+                || lower.contains("繁")
+            {
+                score += 35;
+            } else if lower.contains("zh") || lower.contains("chi") || lower.contains("中") {
+                score += 30;
+            }
+            if lower.contains("双语") || lower.contains("bilingual") || lower.contains("简英") {
+                score += 15;
+            }
+            if let Some(ep) = preferred_episode {
+                let ep2 = format!("{ep:02}");
+                if lower.contains(&format!("e{ep2}"))
+                    || lower.contains(&format!("[{ep2}]"))
+                    || lower.contains(&format!(" {ep2} "))
+                {
+                    score += 80;
+                }
+            }
+
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                let replace = best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true);
+                if replace {
+                    best = Some((score, ext.to_string(), buf));
+                }
+            }
+        }
+
+        if let Some((_, ext, bytes)) = best {
+            return Ok((ext, bytes));
+        }
+        return Err(AppError::Upstream(
+            "ZIP 压缩包中未找到 .ass / .srt 字幕文件".to_string(),
+        ));
+    }
+
+    let lower = fallback_filename.to_lowercase();
+    let ext = if lower.ends_with(".ass")
+        || raw
+            .get(..256)
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .map(|s| s.contains("[Script Info]"))
+            .unwrap_or(false)
+    {
+        "ass"
+    } else if lower.ends_with(".ssa") {
+        "ssa"
+    } else if lower.ends_with(".vtt") {
+        "vtt"
+    } else {
+        "srt"
+    };
+
+    Ok((ext.to_string(), raw.to_vec()))
+}
+
+pub fn normalize_lang_tag(lang: &str) -> &'static str {
+    let l = lang.to_lowercase();
+    if l.contains("hant") || l.contains("cht") || l.contains("tw") || l.contains("繁") {
+        "zh-Hant"
+    } else if l.contains("hans")
+        || l.contains("chs")
+        || l.contains("cn")
+        || l.contains("chi")
+        || l.contains("zho")
+        || l.contains("zh")
+        || l.contains("简")
+        || l.contains("中")
+    {
+        "zh-Hans"
+    } else if l.contains("jpn") || l.contains("ja") || l.contains("日") {
+        "ja"
+    } else if l.contains("en") || l.contains("英") {
+        "en"
+    } else {
+        "zh-Hans"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. AnimeTosho.net Provider — 100% Free, Zero API Key Required!
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct AnimeToshoProvider {
+    http: Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToshoSearchItem {
+    id: i64,
+    title: String,
+    #[serde(default)]
+    seeders: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToshoTorrentDetail {
+    #[serde(default)]
+    attachments: Vec<ToshoAttachment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToshoAttachment {
+    id: i64,
+    #[serde(rename = "type")]
+    att_type: Option<String>,
+    url: Option<String>,
+    info: Option<ToshoAttachmentInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToshoAttachmentInfo {
+    format: Option<String>,
+    language: Option<String>,
+    language_code: Option<String>,
+    name: Option<String>,
+}
+
+impl AnimeToshoProvider {
+    pub fn new(http: Client) -> Self {
+        Self { http }
+    }
+}
+
+#[async_trait]
+impl SubtitleProvider for AnimeToshoProvider {
+    fn name(&self) -> &'static str {
+        "animetosho"
+    }
+
+    async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
+        let resp = self
+            .http
+            .get("https://feed.animetosho.net/json")
+            .query(&[("q", query.title.as_str())])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "AnimeTosho search returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let entries: Vec<ToshoSearchItem> = resp.json().await.unwrap_or_default();
+        let mut results = Vec::new();
+
+        // Inspect top 5 matching releases for extracted subtitle attachments
+        for item in entries.into_iter().take(5) {
+            let Ok(detail_resp) = self
+                .http
+                .get("https://feed.animetosho.net/json")
+                .query(&[("show", "torrent"), ("id", &item.id.to_string())])
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !detail_resp.status().is_success() {
+                continue;
+            }
+            let Ok(detail) = detail_resp.json::<ToshoTorrentDetail>().await else {
+                continue;
+            };
+
+            for att in detail.attachments {
+                if att.att_type.as_deref() != Some("subtitle") {
+                    continue;
+                }
+                let Some(url) = att.url else {
+                    continue;
+                };
+                // Skip xz-compressed tracks unless plain ASS/SRT
+                if url.to_lowercase().contains(".xz") {
+                    continue;
+                }
+                let info = att.info.unwrap_or(ToshoAttachmentInfo {
+                    format: None,
+                    language: None,
+                    language_code: None,
+                    name: None,
+                });
+                let fmt = info.format.unwrap_or_else(|| "ass".into()).to_lowercase();
+                if !matches!(fmt.as_str(), "ass" | "ssa" | "srt" | "subrip" | "vtt") {
+                    continue;
+                }
+                let ext = if fmt == "subrip" { "srt" } else { fmt.as_str() };
+
+                let lang_code = info
+                    .language_code
+                    .clone()
+                    .or(info.language.clone())
+                    .unwrap_or_else(|| "und".into());
+                let track_name = info.name.unwrap_or_default();
+                let combined_lower = format!("{} {} {}", lang_code, track_name, item.title).to_lowercase();
+
+                let mut score = 40;
+                if combined_lower.contains("chi")
+                    || combined_lower.contains("zho")
+                    || combined_lower.contains("zh")
+                    || combined_lower.contains("chs")
+                    || combined_lower.contains("简")
+                {
+                    score += 50;
+                } else if combined_lower.contains("cht") || combined_lower.contains("繁") {
+                    score += 40;
+                } else if combined_lower.contains("eng") || combined_lower.contains("en") {
+                    score += 10;
+                }
+                if ext == "ass" {
+                    score += 10;
+                }
+                score += item.seeders.unwrap_or(0).min(20);
+
+                let label = if track_name.is_empty() {
+                    format!("{}.{ext}", item.title)
+                } else {
+                    format!("{} [{}].{ext}", item.title, track_name)
+                };
+
+                results.push(SubtitleCandidate {
+                    id: att.id.to_string(),
+                    provider: "animetosho".to_string(),
+                    language: info.language.unwrap_or(lang_code),
+                    filename: label,
+                    download_url: url,
+                    score,
+                });
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let resp = self.http.get(&candidate.download_url).send().await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "AnimeTosho download failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Assrt (射手网伪) Provider — Chinese movies, TV & anime
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -74,6 +379,15 @@ struct AssrtSubItem {
     subtype: Option<String>,
     vote_score: Option<i32>,
     lang: Option<AssrtLang>,
+    url: Option<String>,
+    #[serde(default)]
+    filelist: Vec<AssrtFileItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssrtFileItem {
+    url: String,
+    f: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,7 +420,11 @@ impl SubtitleProvider for AssrtProvider {
         let resp = self
             .http
             .get("https://api.assrt.net/v1/sub/search")
-            .query(&[("token", self.token.as_str()), ("q", q.as_str()), ("cnt", "15")])
+            .query(&[
+                ("token", self.token.as_str()),
+                ("q", q.as_str()),
+                ("cnt", "15"),
+            ])
             .send()
             .await?;
 
@@ -143,8 +461,171 @@ impl SubtitleProvider for AssrtProvider {
                         "https://api.assrt.net/v1/sub/detail?token={}&id={}",
                         self.token, item.id
                     ),
-                    score: item.vote_score.unwrap_or(50),
+                    score: item.vote_score.unwrap_or(65),
                 }
+            })
+            .collect())
+    }
+
+    async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        // Resolve the actual subtitle file URL via Assrt detail JSON API
+        let detail_resp = self.http.get(&candidate.download_url).send().await?;
+        if !detail_resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "Assrt detail failed with HTTP {}",
+                detail_resp.status()
+            )));
+        }
+
+        let detail: AssrtSearchResponse = detail_resp.json().await?;
+        let sub = detail
+            .sub
+            .and_then(|w| w.subs.into_iter().next())
+            .ok_or_else(|| AppError::Upstream("Assrt detail returned empty subtitle".into()))?;
+
+        // Prefer a direct Chinese .ass/.srt inside filelist, else fall back to archive url
+        let file_url = sub
+            .filelist
+            .iter()
+            .find(|f| {
+                let lower = f.f.as_deref().unwrap_or("").to_lowercase();
+                (lower.ends_with(".ass") || lower.ends_with(".srt"))
+                    && (lower.contains("chs") || lower.contains("简") || lower.contains("zh"))
+            })
+            .or_else(|| {
+                sub.filelist.iter().find(|f| {
+                    let lower = f.f.as_deref().unwrap_or("").to_lowercase();
+                    lower.ends_with(".ass") || lower.ends_with(".srt")
+                })
+            })
+            .map(|f| f.url.clone())
+            .or(sub.url)
+            .ok_or_else(|| AppError::Upstream("Assrt detail contained no download URL".into()))?;
+
+        let file_resp = self.http.get(&file_url).send().await?;
+        if !file_resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "Assrt file download failed with HTTP {}",
+                file_resp.status()
+            )));
+        }
+        Ok(file_resp.bytes().await?.to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. SubDL Provider — Free API Key, Strong Chinese & General Movie/TV Coverage
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct SubDlProvider {
+    http: Client,
+    api_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubDlResponse {
+    #[serde(default)]
+    status: bool,
+    #[serde(default)]
+    subtitles: Vec<SubDlItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubDlItem {
+    release_name: Option<String>,
+    name: Option<String>,
+    lang: Option<String>,
+    url: Option<String>,
+    sd_id: Option<i64>,
+}
+
+impl SubDlProvider {
+    pub fn new(http: Client, api_key: String) -> Self {
+        Self { http, api_key }
+    }
+}
+
+#[async_trait]
+impl SubtitleProvider for SubDlProvider {
+    fn name(&self) -> &'static str {
+        "subdl"
+    }
+
+    async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
+        if self.api_key.trim().is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut params: Vec<(&str, String)> = vec![
+            ("api_key", self.api_key.trim().to_string()),
+            ("languages", "ZH,ZH_BG".to_string()),
+            ("subs_per_page", "20".to_string()),
+        ];
+
+        if let Some(tmdb_id) = query.tmdb_id {
+            params.push(("tmdb_id", tmdb_id.to_string()));
+        } else {
+            params.push(("film_name", query.title.clone()));
+        }
+        if let Some(s) = query.season {
+            params.push(("season_number", s.to_string()));
+        }
+        if let Some(e) = query.episode {
+            params.push(("episode_number", e.to_string()));
+        }
+
+        let resp = self
+            .http
+            .get("https://api.subdl.com/api/v1/subtitles")
+            .query(&params)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "SubDL search returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: SubDlResponse = resp.json().await?;
+        if !body.status {
+            return Ok(vec![]);
+        }
+
+        Ok(body
+            .subtitles
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let rel_url = item.url?;
+                let download_url = if rel_url.starts_with("http") {
+                    rel_url
+                } else {
+                    format!("https://dl.subdl.com{rel_url}")
+                };
+                let filename = item
+                    .release_name
+                    .or(item.name)
+                    .unwrap_or_else(|| format!("subdl-{idx}.zip"));
+                let lang = item.lang.unwrap_or_else(|| "ZH".to_string());
+                let score = if lang.eq_ignore_ascii_case("ZH_BG") {
+                    85
+                } else {
+                    80
+                };
+                Some(SubtitleCandidate {
+                    id: item
+                        .sd_id
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| idx.to_string()),
+                    provider: "subdl".to_string(),
+                    language: lang,
+                    filename,
+                    download_url,
+                    score,
+                })
             })
             .collect())
     }
@@ -153,7 +634,7 @@ impl SubtitleProvider for AssrtProvider {
         let resp = self.http.get(&candidate.download_url).send().await?;
         if !resp.status().is_success() {
             return Err(AppError::Upstream(format!(
-                "Assrt download failed with HTTP {}",
+                "SubDL download failed with HTTP {}",
                 resp.status()
             )));
         }
@@ -162,9 +643,100 @@ impl SubtitleProvider for AssrtProvider {
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI-Compatible / Ollama Context-Aware Subtitle Translator
-// Inspired by finalpi/bazarr: batch translation + optional top cultural notes
+// 4. Embedded Subtitle Extraction via ffprobe/ffmpeg + OpenAI/Ollama Translator
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    index: usize,
+    codec_name: Option<String>,
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
+}
+
+/// Extracts the best embedded text subtitle track (preferring English/Japanese) as ASS via ffmpeg,
+/// then cleans anime signs/karaoke/vector drawings ready for LLM translation.
+pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCue>> {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-select_streams",
+            "s",
+        ])
+        .arg(video_path)
+        .output()
+        .map_err(|e| AppError::Internal(format!("failed to invoke ffprobe: {e}")))?;
+
+    if !probe.status.success() {
+        return Err(AppError::Internal(
+            "ffprobe failed to inspect embedded subtitle tracks".to_string(),
+        ));
+    }
+
+    let parsed: FfprobeOutput = serde_json::from_slice(&probe.stdout)?;
+    let text_stream = parsed
+        .streams
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.codec_name.as_deref().unwrap_or(""),
+                "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "mov_text"
+            )
+        })
+        .max_by_key(|s| {
+            let lang = s
+                .tags
+                .get("language")
+                .map(|v| v.to_lowercase())
+                .unwrap_or_default();
+            if lang == "eng" || lang == "en" {
+                30
+            } else if lang == "jpn" || lang == "ja" {
+                25
+            } else {
+                10
+            }
+        })
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "未在视频中找到可提取的文本内封字幕轨（仅支持 ASS/SRT，不支持 PGS 图形字幕）"
+                    .to_string(),
+            )
+        })?;
+
+    let map_arg = format!("0:{}", text_stream.index);
+    let extract = Command::new("ffmpeg")
+        .args(["-v", "quiet", "-i"])
+        .arg(video_path)
+        .args(["-map", &map_arg, "-f", "ass", "pipe:1"])
+        .output()
+        .map_err(|e| AppError::Internal(format!("failed to invoke ffmpeg: {e}")))?;
+
+    if !extract.status.success() {
+        return Err(AppError::Internal(
+            "ffmpeg failed to extract embedded subtitle stream".to_string(),
+        ));
+    }
+
+    let ass_text = String::from_utf8_lossy(&extract.stdout);
+    let cues = clean_ass_dialogues(&ass_text);
+    if cues.is_empty() {
+        return Err(AppError::BadRequest(
+            "提取出的内封字幕清洗后没有有效对白行".to_string(),
+        ));
+    }
+    Ok(cues)
+}
 
 #[derive(Clone)]
 pub struct OpenAiSubtitleTranslator {
@@ -284,7 +856,6 @@ impl OpenAiSubtitleTranslator {
             .map(|c| c.message.content.trim())
             .ok_or_else(|| AppError::Upstream("LLM returned empty choices".into()))?;
 
-        // Extract JSON array even if wrapped in markdown code fences
         let json_slice = raw_content
             .find('[')
             .and_then(|start| raw_content.rfind(']').map(|end| &raw_content[start..=end]))

@@ -4,10 +4,13 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Download,
+  ExternalLink,
   FolderSync,
   Layers,
   RefreshCw,
   Search,
+  Sparkles,
   Subtitles,
   Wand2,
   X,
@@ -98,6 +101,7 @@ export function LibraryPage() {
 
   const [subInput, setSubInput] = useState("")
   const [subQuery, setSubQuery] = useState("")
+  const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
   const [renameTarget, setRenameTarget] = useState<MediaItem | null>(null)
   const [renamePreview, setRenamePreview] = useState<RenameMediaResponse | null>(null)
@@ -113,9 +117,34 @@ export function LibraryPage() {
     queryFn: api.listUnmatched,
   })
   const subtitlesQuery = useQuery({
-    queryKey: ["subtitle-search", subQuery],
-    queryFn: () => api.searchSubtitles(subQuery),
+    queryKey: ["subtitle-search", subQuery, subTarget?.tmdb_id],
+    queryFn: () => api.searchSubtitles(subQuery, subTarget?.tmdb_id),
     enabled: subQuery.trim().length > 0,
+  })
+
+  const downloadSubMutation = useMutation({
+    mutationFn: (payload: {
+      media_id: number
+      provider: string
+      candidate_id: string
+      download_url: string
+      filename: string
+      language: string
+    }) => api.downloadSubtitle(payload),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `下载字幕失败：${err.message}` }),
+  })
+
+  const translateSubMutation = useMutation({
+    mutationFn: (mediaId: number) => api.translateSubtitle(mediaId),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `LLM 翻译失败：${err.message}` }),
   })
 
   const syncMutation = useMutation({
@@ -242,9 +271,11 @@ export function LibraryPage() {
     setSubQuery(subInput)
   }
 
-  function jumpToSubtitleSearch(title: string) {
-    setSubInput(title)
-    setSubQuery(title)
+  function jumpToSubtitleSearch(item: MediaItem) {
+    setSubTarget(item)
+    const searchTerm = item.original_title || item.title
+    setSubInput(searchTerm)
+    setSubQuery(searchTerm)
     setActiveTab("subtitles")
   }
 
@@ -506,7 +537,7 @@ export function LibraryPage() {
                               <Button
                                 size="sm"
                                 variant="outline"
-                                onClick={() => jumpToSubtitleSearch(m.title)}
+                                onClick={() => jumpToSubtitleSearch(m)}
                               >
                                 <Subtitles data-icon="inline-start" />
                                 搜字幕
@@ -621,15 +652,54 @@ export function LibraryPage() {
         </TabsContent>
 
         <TabsContent value="subtitles" className="flex flex-col gap-4 pt-2">
+          {subTarget && (
+            <Card className="bg-muted/30">
+              <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-sm font-medium">
+                    当前目标影片：{subTarget.title}{" "}
+                    {subTarget.year ? `(${subTarget.year})` : ""}
+                  </span>
+                  {subTarget.library_path && (
+                    <span className="font-mono text-xs text-muted-foreground">
+                      保存目录：{subTarget.library_path}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={translateSubMutation.isPending}
+                    onClick={() => translateSubMutation.mutate(subTarget.id)}
+                  >
+                    <Sparkles data-icon="inline-start" />
+                    {translateSubMutation.isPending
+                      ? "正在提取并 LLM 翻译..."
+                      : "LLM 翻译内封字幕 (.llm.zh-Hans.ass)"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSubTarget(null)}
+                  >
+                    <X data-icon="inline-start" />
+                    解绑目标
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
           <form onSubmit={handleSubSearch} className="flex gap-2">
             <Input
-              placeholder="输入片名搜索字幕（Assrt 等内置源）..."
+              placeholder="输入中/英文片名搜索（AnimeTosho 免 Key + Assrt + SubDL）..."
               value={subInput}
               onChange={(e) => setSubInput(e.target.value)}
             />
             <Button type="submit" disabled={subtitlesQuery.isFetching}>
               <Search data-icon="inline-start" />
-              搜字幕
+              {subtitlesQuery.isFetching ? "搜索中..." : "搜字幕"}
             </Button>
           </form>
 
@@ -637,10 +707,10 @@ export function LibraryPage() {
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 <Subtitles className="size-4" />
-                字幕候选结果
+                字幕候选结果 ({subtitlesQuery.data?.length ?? 0})
               </CardTitle>
               <CardDescription>
-                内置中文/日漫字幕源 + 内封 ASS 特效清洗 + OpenAI/Ollama 双语样式化 ASS 兜底翻译（.llm.&lt;lang&gt;.ass）。
+                支持 AnimeTosho（免 Key）、Assrt、SubDL 聚合搜索，下载时自动解压 ZIP 并按 Jellyfin 规范落盘到视频同目录。
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -652,17 +722,58 @@ export function LibraryPage() {
                       <TableHead>来源</TableHead>
                       <TableHead>语言</TableHead>
                       <TableHead>评分</TableHead>
+                      <TableHead className="text-right">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {subtitlesQuery.data.map((sub) => (
                       <TableRow key={`${sub.provider}-${sub.id}`}>
-                        <TableCell className="font-medium">{sub.filename}</TableCell>
+                        <TableCell className="max-w-md truncate font-medium">
+                          {sub.filename}
+                        </TableCell>
                         <TableCell>
                           <Badge variant="secondary">{sub.provider}</Badge>
                         </TableCell>
                         <TableCell>{sub.language}</TableCell>
                         <TableCell>{sub.score}</TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex justify-end gap-1.5">
+                            {subTarget ? (
+                              <Button
+                                size="sm"
+                                disabled={downloadSubMutation.isPending}
+                                onClick={() =>
+                                  downloadSubMutation.mutate({
+                                    media_id: subTarget.id,
+                                    provider: sub.provider,
+                                    candidate_id: sub.id,
+                                    download_url: sub.download_url,
+                                    filename: sub.filename,
+                                    language: sub.language,
+                                  })
+                                }
+                              >
+                                <Download data-icon="inline-start" />
+                                下载到媒体目录
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                render={
+                                  <a
+                                    href={sub.download_url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                  />
+                                }
+                              >
+                                <ExternalLink data-icon="inline-start" />
+                                直接下载
+                              </Button>
+                            )}
+                          </div>
+                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -672,7 +783,7 @@ export function LibraryPage() {
                   <EmptyHeader>
                     <EmptyTitle>暂无字幕候选</EmptyTitle>
                     <EmptyDescription>
-                      输入关键词搜索，或前往「设置 → 内置字幕 & LLM」配置 Assrt Token 与翻译模型。
+                      从「已有媒体库」点击任意影片的「搜字幕」即可自动绑定保存目录；AnimeTosho 免 Key 开箱即用，电影/美剧建议在设置页填入 Assrt Token 或 SubDL API Key。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
