@@ -1,17 +1,30 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Client;
+use serde_json::Value;
 
 use crate::domain::{Indexer, ReleaseCandidate};
 use crate::engine::parser::parse_release_title;
 use crate::error::{AppError, AppResult};
 
-/// Queries a Prowlarr or Jackett Torznab endpoint and parses standard Torznab XML items.
+/// Queries a Prowlarr or Jackett endpoint.
+/// - If `indexer.url` is a Prowlarr base URL (not ending with `/api` or returning HTML),
+///   automatically uses Prowlarr's native aggregate search API (`/api/v1/search` with `X-Api-Key`).
+/// - Otherwise queries standard Torznab XML (`t=search&q=...`).
 pub async fn search_torznab(
     http: &Client,
     indexer: &Indexer,
     query: &str,
 ) -> AppResult<Vec<ReleaseCandidate>> {
+    let trimmed = indexer.url.trim().trim_end_matches('/');
+    let looks_like_torznab_api = trimmed.ends_with("/api")
+        || trimmed.contains("/torznab")
+        || trimmed.contains("t=search");
+
+    if !looks_like_torznab_api {
+        return search_prowlarr_v1(http, indexer, trimmed, query).await;
+    }
+
     let mut req = http.get(&indexer.url).query(&[("t", "search"), ("q", query)]);
 
     if let Some(api_key) = indexer.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
@@ -35,7 +48,84 @@ pub async fn search_torznab(
     }
 
     let xml = resp.text().await?;
+    if xml.trim_start().starts_with("<!DOCTYPE html") || xml.trim_start().starts_with("<html") {
+        return search_prowlarr_v1(http, indexer, trimmed, query).await;
+    }
     parse_torznab_xml(&xml, indexer)
+}
+
+async fn search_prowlarr_v1(
+    http: &Client,
+    indexer: &Indexer,
+    base_url: &str,
+    query: &str,
+) -> AppResult<Vec<ReleaseCandidate>> {
+    let mut req = http
+        .get(format!("{base_url}/api/v1/search"))
+        .query(&[("query", query), ("type", "search")]);
+
+    if let Some(api_key) = indexer.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        req = req.header("X-Api-Key", api_key);
+    }
+
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        return Err(AppError::Upstream(format!(
+            "Prowlarr API '{}' returned HTTP {} (请检查 API Key 或地址)",
+            indexer.name,
+            resp.status()
+        )));
+    }
+
+    let items: Vec<Value> = resp.json().await?;
+    let mut results = Vec::new();
+    for item in items {
+        let Some(title) = item.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        let download_url = item
+            .get("magnetUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                item.get("downloadUrl")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let Some(download_url) = download_url else {
+            continue;
+        };
+
+        let sub_indexer = item
+            .get("indexer")
+            .and_then(Value::as_str)
+            .map(|s| format!("{} · {s}", indexer.name))
+            .unwrap_or_else(|| indexer.name.clone());
+
+        results.push(ReleaseCandidate {
+            indexer_id: indexer.id,
+            indexer_name: sub_indexer,
+            title: title.to_string(),
+            download_url: download_url.to_string(),
+            info_hash: item
+                .get("infoHash")
+                .and_then(Value::as_str)
+                .map(|s| s.to_lowercase()),
+            size_bytes: item.get("size").and_then(Value::as_u64),
+            seeders: item
+                .get("seeders")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
+            peers: item.get("leechers").and_then(Value::as_u64).map(|v| v as u32),
+            published_at: item
+                .get("publishDate")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            parsed: parse_release_title(title),
+            score: 0,
+        });
+    }
+    Ok(results)
 }
 
 pub fn parse_torznab_xml(xml: &str, indexer: &Indexer) -> AppResult<Vec<ReleaseCandidate>> {
