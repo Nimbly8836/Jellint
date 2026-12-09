@@ -32,9 +32,9 @@ use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClie
 use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
-    extract_best_subtitle, extract_embedded_text_cues, normalize_lang_tag, AnimeToshoProvider,
-    AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate, SubtitleProvider,
-    SubtitleSearchQuery,
+    extract_best_subtitle, extract_embedded_text_cues, normalize_lang_tag, score_title_relevance,
+    AnimeToshoProvider, AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate,
+    SubtitleProvider, SubtitleSearchQuery,
 };
 use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbSummary};
 use crate::providers::torznab::search_torznab;
@@ -830,7 +830,17 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
             match fetched {
                 Ok(mut items) => {
                     for item in &mut items {
-                        item.score = score_candidate(item, &rules);
+                        // Guard against indexers returning unrelated latest/popular torrents on empty search
+                        let rel = queries
+                            .iter()
+                            .map(|qt| score_title_relevance(&item.title, qt))
+                            .max()
+                            .unwrap_or(0);
+                        if rel < 50 {
+                            item.score = -999;
+                        } else {
+                            item.score = score_candidate(item, &rules);
+                        }
                     }
                     all_candidates.extend(items);
                 }
