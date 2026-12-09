@@ -14,14 +14,41 @@ use crate::providers::downloader::transmission::TransmissionClient;
 use crate::providers::downloader::DownloadClient;
 use crate::providers::jellyfin::JellyfinClient;
 
-/// Spawns lightweight background loops for syncing download progress and organizing completed torrents.
+/// Spawns lightweight background loops for syncing download progress, organizing completed torrents,
+/// and automatically grabbing high-scoring missing subtitles when enabled.
 pub fn spawn_background_jobs(db: Database, config: AppConfig, http: Client) {
+    let db_dl = db.clone();
+    let cfg_dl = config.clone();
+    let http_dl = http.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
-            if let Err(err) = poll_downloads_once(&db, &config, &http).await {
+            if let Err(err) = poll_downloads_once(&db_dl, &cfg_dl, &http_dl).await {
                 tracing::debug!(error = %err, "download sync tick skipped or failed");
+            }
+        }
+    });
+
+    // Periodic missing-subtitle auto-grabber (every 30 minutes when subtitles.auto_download is enabled)
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        // Skip immediate startup spike; wait first interval or user manual trigger
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Ok(settings) = db.get_app_settings(&config).await {
+                if settings.subtitles.auto_download {
+                    tracing::info!(
+                        min_score = settings.subtitles.min_auto_score,
+                        "running scheduled missing-subtitle check"
+                    );
+                    let _ = http
+                        .post(format!("http://127.0.0.1:{}/api/subtitles/auto-grab", config.bind.port()))
+                        .json(&serde_json::json!({ "limit": 10 }))
+                        .send()
+                        .await;
+                }
             }
         }
     });

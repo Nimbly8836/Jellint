@@ -53,6 +53,7 @@ export interface OrganizerSettings {
 export interface SubtitleSettings {
   languages: string[]
   auto_download: boolean
+  min_auto_score: number
   skip_if_embedded_chinese: boolean
   assrt_token: string
   subdl_api_key: string
@@ -262,6 +263,25 @@ export interface DownloadSubtitleResponse {
   message: string
 }
 
+export interface AutoGrabItemResult {
+  media_id: number
+  title: string
+  status: "downloaded" | "skipped" | "failed" | string
+  provider: string | null
+  score: number | null
+  saved_path: string | null
+  message: string
+}
+
+export interface AutoGrabSubtitlesResponse {
+  min_score: number
+  processed: number
+  downloaded: number
+  skipped: number
+  failed: number
+  items: AutoGrabItemResult[]
+}
+
 export interface TranslateSubtitleResponse {
   saved_path: string
   cue_count: number
@@ -387,6 +407,15 @@ export const api = {
     request<DownloadSubtitleResponse>("/api/subtitles/download", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  autoGrabSubtitles: (payload?: {
+    ids?: number[]
+    min_score?: number
+    limit?: number
+  }) =>
+    request<AutoGrabSubtitlesResponse>("/api/subtitles/auto-grab", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
     }),
   translateSubtitle: (media_id: number) =>
     request<TranslateSubtitleResponse>("/api/subtitles/translate", {

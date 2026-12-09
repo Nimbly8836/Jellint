@@ -128,6 +128,8 @@ pub struct SubtitleSettings {
     pub languages: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_download: bool,
+    #[serde(default = "default_min_auto_score")]
+    pub min_auto_score: i32,
     #[serde(default = "default_true")]
     pub skip_if_embedded_chinese: bool,
     #[serde(default)]
@@ -154,6 +156,10 @@ fn default_sub_languages() -> Vec<String> {
     vec!["zh-Hans".to_string(), "zh-Hant".to_string()]
 }
 
+fn default_min_auto_score() -> i32 {
+    80
+}
+
 fn default_llm_base_url() -> String {
     "https://api.openai.com/v1".to_string()
 }
@@ -167,6 +173,7 @@ impl Default for SubtitleSettings {
         Self {
             languages: default_sub_languages(),
             auto_download: true,
+            min_auto_score: default_min_auto_score(),
             skip_if_embedded_chinese: true,
             assrt_token: String::new(),
             subdl_api_key: String::new(),

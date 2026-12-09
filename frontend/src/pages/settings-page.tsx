@@ -846,7 +846,7 @@ export function SettingsPage() {
             <CardContent>
               <FieldGroup>
                 <Field orientation="horizontal">
-                  <FieldLabel htmlFor="sub-auto">入库后自动搜索字幕</FieldLabel>
+                  <FieldLabel htmlFor="sub-auto">定时自动搜索并抓取缺失字幕</FieldLabel>
                   <Switch
                     id="sub-auto"
                     checked={form.subtitles.auto_download}
@@ -857,6 +857,28 @@ export function SettingsPage() {
                       })
                     }
                   />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-min-score">自动抓取最低分数阈值</FieldLabel>
+                  <Input
+                    id="sub-min-score"
+                    type="number"
+                    min={0}
+                    max={200}
+                    value={form.subtitles.min_auto_score}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          min_auto_score: Number(e.target.value) || 0,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    仅自动下载评分达到或超过此分数的最高分字幕（默认 80 分；后台每 30 分钟自动巡检，也可在媒体库一键触发）。
+                  </FieldDescription>
                 </Field>
                 <Field orientation="horizontal">
                   <FieldLabel htmlFor="sub-skip-embedded">

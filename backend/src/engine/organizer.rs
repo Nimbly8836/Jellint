@@ -156,6 +156,46 @@ pub fn render_naming_template(template: &str, ctx: &NamingContext<'_>) -> String
         .to_string()
 }
 
+fn re_season_dir_number() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:season\s*|s|第)(\d{1,2})(?:季)?").unwrap())
+}
+
+/// Infers season number from a parent directory name like `Season 02`, `Season02`, `S02`, `第2季`.
+pub fn infer_season_from_path(path: &Path) -> Option<i64> {
+    let mut cur = path.parent();
+    for _ in 0..2 {
+        let Some(dir) = cur else { break };
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            if let Some(caps) = re_season_dir_number().captures(name) {
+                if let Ok(num) = caps[1].parse::<i64>() {
+                    return Some(num);
+                }
+            }
+            if name.eq_ignore_ascii_case("specials") {
+                return Some(0);
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Removes empty subdirectories recursively under `root` without touching any non-empty directory.
+pub fn cleanup_empty_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            cleanup_empty_dirs(&p);
+            let _ = std::fs::remove_dir(&p);
+        }
+    }
+    let _ = std::fs::remove_dir(root);
+}
+
 /// Evaluates whether an existing Jellyfin library path already matches the configured template,
 /// and computes the ideal target path (file path for Movie, folder path for Series).
 #[allow(clippy::too_many_arguments)]
@@ -397,6 +437,22 @@ mod tests {
         assert_eq!(
             no_year_dest,
             PathBuf::from("/media/Movies/葬送的芙莉莲[tmdbid-209867]/葬送的芙莉莲.mkv")
+        );
+    }
+
+    #[test]
+    fn infers_season_number_from_parent_folders() {
+        assert_eq!(
+            infer_season_from_path(Path::new("/mnt/NAS/media/Show/Test/Season 02/ep01.mkv")),
+            Some(2)
+        );
+        assert_eq!(
+            infer_season_from_path(Path::new("/mnt/NAS/media/Show/Test/Season03/ep05.mkv")),
+            Some(3)
+        );
+        assert_eq!(
+            infer_season_from_path(Path::new("/mnt/NAS/media/Show/Test/Specials/ova.mkv")),
+            Some(0)
         );
     }
 

@@ -20,8 +20,11 @@ use crate::domain::{
 };
 use crate::engine::ass_cleaner::{llm_subtitle_filename, render_bilingual_ass};
 use crate::engine::organizer::{
-    audit_existing_naming, is_video_file, map_jellyfin_path_to_local, sanitize_filename,
+    apply_episode_offset, audit_existing_naming, build_destination_path, cleanup_empty_dirs,
+    infer_season_from_path, is_sample_or_extra, is_video_file, map_jellyfin_path_to_local,
+    sanitize_filename,
 };
+use crate::engine::parser::parse_release_title;
 use crate::engine::scorer::score_candidate;
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
@@ -163,6 +166,34 @@ pub struct DownloadSubtitleResponse {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+pub struct AutoGrabSubtitlesInput {
+    pub ids: Option<Vec<i64>>,
+    pub min_score: Option<i32>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AutoGrabItemResult {
+    pub media_id: i64,
+    pub title: String,
+    pub status: String, // "downloaded" | "skipped" | "failed"
+    pub provider: Option<String>,
+    pub score: Option<i32>,
+    pub saved_path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AutoGrabSubtitlesResponse {
+    pub min_score: i32,
+    pub processed: usize,
+    pub downloaded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub items: Vec<AutoGrabItemResult>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct TranslateSubtitleInput {
     pub media_id: i64,
 }
@@ -270,6 +301,7 @@ pub struct DownloadsOverview {
         list_unmatched,
         search_subtitles,
         download_subtitle,
+        auto_grab_subtitles,
         translate_subtitle,
     ),
     components(schemas(
@@ -302,6 +334,9 @@ pub struct DownloadsOverview {
         SubtitleCandidate,
         DownloadSubtitleInput,
         DownloadSubtitleResponse,
+        AutoGrabSubtitlesInput,
+        AutoGrabItemResult,
+        AutoGrabSubtitlesResponse,
         TranslateSubtitleInput,
         TranslateSubtitleResponse,
         TmdbSummary,
@@ -341,6 +376,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/downloads/grab", post(grab_release))
         .route("/subtitles/search", get(search_subtitles))
         .route("/subtitles/download", post(download_subtitle))
+        .route("/subtitles/auto-grab", post(auto_grab_subtitles))
         .route("/subtitles/translate", post(translate_subtitle))
         .route("/unmatched", get(list_unmatched));
 
@@ -859,11 +895,75 @@ async fn sync_jellyfin_library(
     }))
 }
 
+fn collect_sibling_subtitle_moves(
+    src_video: &std::path::Path,
+    dst_video: &std::path::Path,
+    moves: &mut Vec<RenameMoveItem>,
+) {
+    let (Some(src_parent), Some(src_stem), Some(dst_parent), Some(dst_stem)) = (
+        src_video.parent(),
+        src_video.file_stem().and_then(|s| s.to_str()),
+        dst_video.parent(),
+        dst_video.file_stem().and_then(|s| s.to_str()),
+    ) else {
+        return;
+    };
+
+    let Ok(entries) = std::fs::read_dir(src_parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p == src_video || !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let lower = fname.to_lowercase();
+        let is_sub = [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
+            .iter()
+            .any(|ext| lower.ends_with(ext));
+        if is_sub && fname.starts_with(src_stem) {
+            let suffix = &fname[src_stem.len()..];
+            let sub_dst = dst_parent.join(format!("{dst_stem}{suffix}"));
+            if p != sub_dst {
+                moves.push(RenameMoveItem {
+                    from: p.to_string_lossy().into_owned(),
+                    to: sub_dst.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+}
+
+fn collect_all_videos(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if is_video_file(&p) && !is_sample_or_extra(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Plans rename moves for a Movie (file + sibling subtitles) OR recursively for a TV Series
+/// (every episode video file inside the series folder + sibling subtitles, skipping unparseable files safely).
+/// Returns `(target_root_path, source_exists, moves, skipped_episode_count)`.
 fn plan_media_rename_moves(
     media: &MediaItem,
+    seasons: &[Season],
     settings: &AppSettings,
     override_target: Option<String>,
-) -> AppResult<(String, bool, Vec<RenameMoveItem>)> {
+) -> AppResult<(String, bool, Vec<RenameMoveItem>, usize)> {
     let raw_source = media
         .library_path
         .as_deref()
@@ -883,46 +983,107 @@ fn plan_media_rename_moves(
     let dst = PathBuf::from(&target_str);
     let source_exists = src.exists();
 
-    let mut moves = vec![RenameMoveItem {
-        from: src.to_string_lossy().into_owned(),
-        to: dst.to_string_lossy().into_owned(),
-    }];
-
-    if media.media_type == "movie" && source_exists {
-        if let (Some(src_parent), Some(src_stem), Some(dst_parent), Some(dst_stem)) = (
-            src.parent(),
-            src.file_stem().and_then(|s| s.to_str()),
-            dst.parent(),
-            dst.file_stem().and_then(|s| s.to_str()),
-        ) {
-            if let Ok(entries) = std::fs::read_dir(src_parent) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p == src || !p.is_file() {
-                        continue;
-                    }
-                    let fname = entry.file_name().to_string_lossy().into_owned();
-                    let lower = fname.to_lowercase();
-                    let is_sub = [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
-                        .iter()
-                        .any(|ext| lower.ends_with(ext));
-                    if is_sub && fname.starts_with(src_stem) {
-                        let suffix = &fname[src_stem.len()..];
-                        let sub_dst = dst_parent.join(format!("{dst_stem}{suffix}"));
-                        moves.push(RenameMoveItem {
-                            from: p.to_string_lossy().into_owned(),
-                            to: sub_dst.to_string_lossy().into_owned(),
-                        });
-                    }
-                }
-            }
+    if media.media_type == "movie" {
+        let mut moves = Vec::new();
+        if src != dst {
+            moves.push(RenameMoveItem {
+                from: src.to_string_lossy().into_owned(),
+                to: dst.to_string_lossy().into_owned(),
+            });
         }
+        if source_exists {
+            collect_sibling_subtitle_moves(&src, &dst, &mut moves);
+        }
+        return Ok((target_str, source_exists, moves, 0));
     }
 
-    Ok((target_str, source_exists, moves))
+    // TV Series / Anime: inspect every video file inside the series directory
+    if !source_exists {
+        return Ok((
+            target_str,
+            false,
+            vec![RenameMoveItem {
+                from: src.to_string_lossy().into_owned(),
+                to: dst.to_string_lossy().into_owned(),
+            }],
+            0,
+        ));
+    }
+
+    let videos = collect_all_videos(&src);
+    if videos.is_empty() {
+        let mut moves = Vec::new();
+        if src != dst {
+            moves.push(RenameMoveItem {
+                from: src.to_string_lossy().into_owned(),
+                to: dst.to_string_lossy().into_owned(),
+            });
+        }
+        return Ok((target_str, true, moves, 0));
+    }
+
+    let mut moves = Vec::new();
+    let mut skipped = 0usize;
+    let mut seen_targets = HashSet::new();
+
+    for video in videos {
+        let fname = video
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let ext = video
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mkv");
+
+        let parsed = parse_release_title(fname);
+        let season_num = parsed
+            .season
+            .map(i64::from)
+            .or_else(|| infer_season_from_path(&video))
+            .unwrap_or(1);
+
+        let raw_ep = parsed.episode.map(i64::from);
+        let offset = seasons
+            .iter()
+            .find(|s| s.season_number == season_num)
+            .map(|s| s.episode_offset)
+            .unwrap_or(0);
+        let mapped_ep = raw_ep.and_then(|e| apply_episode_offset(e, offset));
+
+        let Some(ep_num) = mapped_ep else {
+            skipped += 1;
+            continue;
+        };
+
+        let ep_dst = build_destination_path(
+            &settings.organizer,
+            media,
+            Some(season_num),
+            Some(ep_num),
+            ext,
+        );
+
+        let ep_dst_str = ep_dst.to_string_lossy().into_owned();
+        if !seen_targets.insert(ep_dst_str.clone()) {
+            // Avoid two duplicate video encodes colliding onto the same SxxExx target
+            skipped += 1;
+            continue;
+        }
+
+        if video != ep_dst {
+            moves.push(RenameMoveItem {
+                from: video.to_string_lossy().into_owned(),
+                to: ep_dst_str,
+            });
+        }
+        collect_sibling_subtitle_moves(&video, &ep_dst, &mut moves);
+    }
+
+    Ok((target_str, true, moves, skipped))
 }
 
-fn execute_rename_moves(moves: &[RenameMoveItem]) -> AppResult<()> {
+fn execute_rename_moves(moves: &[RenameMoveItem], cleanup_source_dir: Option<&std::path::Path>) -> AppResult<()> {
     for mv in moves {
         let from_p = PathBuf::from(&mv.from);
         let to_p = PathBuf::from(&mv.to);
@@ -944,6 +1105,11 @@ fn execute_rename_moves(moves: &[RenameMoveItem]) -> AppResult<()> {
             }
         }
     }
+    if let Some(old_dir) = cleanup_source_dir {
+        if old_dir.is_dir() {
+            cleanup_empty_dirs(old_dir);
+        }
+    }
     Ok(())
 }
 
@@ -958,26 +1124,36 @@ async fn rename_media(
         .get_media(id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let seasons = state.db.list_seasons(id).await.unwrap_or_default();
     let settings = state.db.get_app_settings(&state.config).await?;
-    let (target_str, source_exists, moves) =
-        plan_media_rename_moves(&media, &settings, input.target_path)?;
+    let (target_str, source_exists, moves, skipped) =
+        plan_media_rename_moves(&media, &seasons, &settings, input.target_path)?;
 
     if input.dry_run {
-        let dst_already_exists = moves
-            .first()
-            .map(|m| std::path::Path::new(&m.to).exists())
-            .unwrap_or(false);
-        let message = if source_exists {
-            format!("预览完成：将移动 {} 个文件/目录（尚未修改磁盘）", moves.len())
-        } else if dst_already_exists {
+        let dst_already_exists = std::path::Path::new(&target_str).exists();
+        let message = if !source_exists && dst_already_exists {
             let _ = state.db.mark_media_renamed(id, &target_str).await;
             "目标规范路径已存在于磁盘（重命名已完成，等待 Jellyfin 后台扫描更新，已自动修正状态）"
                 .to_string()
-        } else {
+        } else if !source_exists {
             format!(
                 "当前主机找不到源路径 `{}`（请检查 Jellyfin 路径前缀映射）",
                 moves.first().map(|m| m.from.as_str()).unwrap_or("")
             )
+        } else if moves.is_empty() {
+            if skipped > 0 {
+                format!("无可自动重命名的文件（已安全跳过 {skipped} 个无法解析集数的文件）")
+            } else {
+                "该目录及内部全部文件均已符合当前命名模板，无需改动".to_string()
+            }
+        } else if skipped > 0 {
+            format!(
+                "预览完成：将移动 {} 个视频/字幕文件（已安全跳过 {} 个无法解析集数的文件）",
+                moves.len(),
+                skipped
+            )
+        } else {
+            format!("预览完成：将移动 {} 个文件/目录（尚未修改磁盘）", moves.len())
         };
         return Ok(Json(RenameMediaResponse {
             dry_run: true,
@@ -992,7 +1168,14 @@ async fn rename_media(
         return Err(AppError::BadRequest("源路径不存在，无法重命名".into()));
     }
 
-    execute_rename_moves(&moves)?;
+    let old_dir_cleanup = media.library_path.as_deref().map(|p| {
+        PathBuf::from(map_jellyfin_path_to_local(
+            p,
+            &settings.jellyfin.path_prefix,
+            &settings.jellyfin.local_path_prefix,
+        ))
+    });
+    execute_rename_moves(&moves, old_dir_cleanup.as_deref())?;
     state.db.mark_media_renamed(id, &target_str).await?;
 
     if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
@@ -1005,7 +1188,9 @@ async fn rename_media(
         executed: true,
         source_exists: true,
         moves,
-        message: "重命名整理完成，并已通知 Jellyfin 刷新媒体库".to_string(),
+        message: format!(
+            "重命名整理完成（移动成功，安全跳过 {skipped} 个未识别文件），已通知 Jellyfin 后台刷新"
+        ),
     }))
 }
 
@@ -1036,8 +1221,9 @@ async fn batch_rename_media(
             });
             continue;
         };
+        let seasons = state.db.list_seasons(id).await.unwrap_or_default();
 
-        let planned = match plan_media_rename_moves(&media, &settings, None) {
+        let planned = match plan_media_rename_moves(&media, &seasons, &settings, None) {
             Ok(p) => p,
             Err(err) => {
                 failed += 1;
@@ -1053,9 +1239,10 @@ async fn batch_rename_media(
             }
         };
 
-        let (target_str, source_exists, moves) = planned;
+        let (target_str, source_exists, moves, skipped) = planned;
         if input.dry_run {
-            if source_exists {
+            let actionable = source_exists && !moves.is_empty();
+            if actionable {
                 succeeded += 1;
             } else {
                 failed += 1;
@@ -1063,10 +1250,16 @@ async fn batch_rename_media(
             items.push(BatchRenameItemResult {
                 media_id: id,
                 title: media.title,
-                ok: source_exists,
+                ok: actionable,
                 source_exists,
-                message: if source_exists {
-                    format!("就绪：{} 个文件/目录", moves.len())
+                message: if actionable {
+                    if skipped > 0 {
+                        format!("就绪：{} 个文件（跳过 {}）", moves.len(), skipped)
+                    } else {
+                        format!("就绪：{} 个文件/目录", moves.len())
+                    }
+                } else if source_exists {
+                    "已全部规范，无需移动".into()
                 } else {
                     "本机未找到源路径".into()
                 },
@@ -1075,20 +1268,32 @@ async fn batch_rename_media(
             continue;
         }
 
-        if !source_exists {
+        if !source_exists || moves.is_empty() {
             failed += 1;
             items.push(BatchRenameItemResult {
                 media_id: id,
                 title: media.title,
                 ok: false,
-                source_exists: false,
+                source_exists,
                 moves,
-                message: "本机未找到源路径，已跳过".into(),
+                message: if !source_exists {
+                    "本机未找到源路径，已跳过".into()
+                } else {
+                    "无需移动，已跳过".into()
+                },
             });
             continue;
         }
 
-        match execute_rename_moves(&moves) {
+        let old_dir_cleanup = media.library_path.as_deref().map(|p| {
+            PathBuf::from(map_jellyfin_path_to_local(
+                p,
+                &settings.jellyfin.path_prefix,
+                &settings.jellyfin.local_path_prefix,
+            ))
+        });
+
+        match execute_rename_moves(&moves, old_dir_cleanup.as_deref()) {
             Ok(()) => {
                 state.db.mark_media_renamed(id, &target_str).await?;
                 succeeded += 1;
@@ -1098,7 +1303,11 @@ async fn batch_rename_media(
                     ok: true,
                     source_exists: true,
                     moves,
-                    message: "已完成".into(),
+                    message: if skipped > 0 {
+                        format!("已完成（安全跳过 {skipped} 个）")
+                    } else {
+                        "已完成".into()
+                    },
                 });
             }
             Err(err) => {
@@ -1115,7 +1324,6 @@ async fn batch_rename_media(
         }
     }
 
-    // Trigger a single serialized Jellyfin refresh at the end of the batch
     if !input.dry_run
         && succeeded > 0
         && settings.jellyfin.auto_refresh
@@ -1279,6 +1487,225 @@ async fn download_subtitle(
         saved_path: saved_str.clone(),
         bytes: sub_bytes.len(),
         message: format!("字幕已保存到 {saved_str} 并通知 Jellyfin 刷新"),
+    }))
+}
+
+/// Automatically searches and downloads the best subtitle meeting `min_score` for missing-subtitle media items.
+#[utoipa::path(post, path = "/api/subtitles/auto-grab", request_body = AutoGrabSubtitlesInput, responses((status = 200, body = AutoGrabSubtitlesResponse)))]
+async fn auto_grab_subtitles(
+    State(state): State<AppState>,
+    Json(input): Json<AutoGrabSubtitlesInput>,
+) -> AppResult<Json<AutoGrabSubtitlesResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let min_score = input.min_score.unwrap_or(settings.subtitles.min_auto_score);
+    let limit = input.limit.unwrap_or(15).clamp(1, 50);
+
+    let all_media = state.db.list_media().await?;
+    let targets: Vec<MediaItem> = if let Some(ids) = input.ids.filter(|v| !v.is_empty()) {
+        let id_set: HashSet<i64> = ids.into_iter().collect();
+        all_media
+            .into_iter()
+            .filter(|m| id_set.contains(&m.id))
+            .take(limit)
+            .collect()
+    } else {
+        all_media
+            .into_iter()
+            .filter(|m| m.subtitle_status == "missing" && m.library_path.is_some())
+            .take(limit)
+            .collect()
+    };
+
+    let mut items = Vec::with_capacity(targets.len());
+    let mut downloaded = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    for media in targets {
+        if settings.subtitles.skip_if_embedded_chinese && media.subtitle_status == "embedded" {
+            skipped += 1;
+            items.push(AutoGrabItemResult {
+                media_id: media.id,
+                title: media.title,
+                status: "skipped".into(),
+                provider: None,
+                score: None,
+                saved_path: None,
+                message: "已有内封中字，已跳过".into(),
+            });
+            continue;
+        }
+
+        let Some(raw_path) = media.library_path.as_deref().filter(|p| !p.trim().is_empty()) else {
+            skipped += 1;
+            items.push(AutoGrabItemResult {
+                media_id: media.id,
+                title: media.title,
+                status: "skipped".into(),
+                provider: None,
+                score: None,
+                saved_path: None,
+                message: "无本地路径".into(),
+            });
+            continue;
+        };
+
+        let local_path = PathBuf::from(map_jellyfin_path_to_local(
+            raw_path,
+            &settings.jellyfin.path_prefix,
+            &settings.jellyfin.local_path_prefix,
+        ));
+        if !local_path.exists() {
+            skipped += 1;
+            items.push(AutoGrabItemResult {
+                media_id: media.id,
+                title: media.title,
+                status: "skipped".into(),
+                provider: None,
+                score: None,
+                saved_path: None,
+                message: "本机路径不存在".into(),
+            });
+            continue;
+        }
+
+        let search_title = media
+            .original_title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| media.title.clone());
+        let query = SubtitleSearchQuery {
+            tmdb_id: Some(media.tmdb_id),
+            title: search_title,
+            season: None,
+            episode: None,
+            languages: settings.subtitles.languages.clone(),
+        };
+
+        let assrt = AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token.clone());
+        let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
+        let tosho = AnimeToshoProvider::new(state.http.clone());
+        let (r1, r2, r3) = tokio::join!(assrt.search(&query), subdl.search(&query), tosho.search(&query));
+
+        let mut candidates = Vec::new();
+        for r in [r1, r2, r3].into_iter().flatten() {
+            candidates.extend(r);
+        }
+        candidates.sort_by(|a, b| b.score.cmp(&a.score));
+
+        let best = candidates.into_iter().find(|c| c.score >= min_score);
+        let Some(candidate) = best else {
+            skipped += 1;
+            items.push(AutoGrabItemResult {
+                media_id: media.id,
+                title: media.title,
+                status: "skipped".into(),
+                provider: None,
+                score: None,
+                saved_path: None,
+                message: format!("未找到 >= {min_score} 分的候选字幕"),
+            });
+            continue;
+        };
+
+        let dl_res = match candidate.provider.as_str() {
+            "assrt" => assrt.download(&candidate).await,
+            "subdl" => subdl.download(&candidate).await,
+            "animetosho" => tosho.download(&candidate).await,
+            _ => continue,
+        };
+
+        match dl_res.and_then(|bytes| extract_best_subtitle(&bytes, &candidate.filename, None)) {
+            Ok((ext, sub_bytes)) => {
+                let lang_tag = normalize_lang_tag(&candidate.language);
+                let target_path = if local_path.is_file() {
+                    let stem = local_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("subtitle");
+                    local_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join(format!("{stem}.{lang_tag}.{ext}"))
+                } else if let Some(ep_video) = find_video_in_dir(&local_path, None) {
+                    let stem = ep_video
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("subtitle");
+                    ep_video
+                        .parent()
+                        .unwrap_or(&local_path)
+                        .join(format!("{stem}.{lang_tag}.{ext}"))
+                } else {
+                    let clean = sanitize_filename(&candidate.filename);
+                    local_path.join(format!("{clean}.{lang_tag}.{ext}"))
+                };
+
+                if let Err(err) = std::fs::write(&target_path, &sub_bytes) {
+                    failed += 1;
+                    items.push(AutoGrabItemResult {
+                        media_id: media.id,
+                        title: media.title,
+                        status: "failed".into(),
+                        provider: Some(candidate.provider),
+                        score: Some(candidate.score),
+                        saved_path: None,
+                        message: format!("写入文件失败：{err}"),
+                    });
+                    continue;
+                }
+
+                let saved_str = target_path.to_string_lossy().into_owned();
+                let summary = format!(
+                    "自动抓取外挂字幕 ({} · {}分)",
+                    candidate.provider, candidate.score
+                );
+                let _ = sqlx::query(
+                    "UPDATE media_items SET subtitle_status = 'external', subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
+                )
+                .bind(&summary)
+                .bind(media.id)
+                .execute(state.db.pool())
+                .await;
+
+                downloaded += 1;
+                items.push(AutoGrabItemResult {
+                    media_id: media.id,
+                    title: media.title,
+                    status: "downloaded".into(),
+                    provider: Some(candidate.provider),
+                    score: Some(candidate.score),
+                    saved_path: Some(saved_str),
+                    message: format!("已自动下载（{}分）", candidate.score),
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                items.push(AutoGrabItemResult {
+                    media_id: media.id,
+                    title: media.title,
+                    status: "failed".into(),
+                    provider: Some(candidate.provider),
+                    score: Some(candidate.score),
+                    saved_path: None,
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    if downloaded > 0 && settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(AutoGrabSubtitlesResponse {
+        min_score,
+        processed: items.len(),
+        downloaded,
+        skipped,
+        failed,
+        items,
     }))
 }
 

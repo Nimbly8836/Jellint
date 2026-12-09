@@ -63,6 +63,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   api,
   formatBytes,
+  type AutoGrabSubtitlesResponse,
   type BatchRenameMediaResponse,
   type MediaItem,
   type RenameMediaResponse,
@@ -106,6 +107,7 @@ export function LibraryPage() {
   const [renameTarget, setRenameTarget] = useState<MediaItem | null>(null)
   const [renamePreview, setRenamePreview] = useState<RenameMediaResponse | null>(null)
   const [batchPreview, setBatchPreview] = useState<BatchRenameMediaResponse | null>(null)
+  const [autoGrabResult, setAutoGrabResult] = useState<AutoGrabSubtitlesResponse | null>(null)
   const queryClient = useQueryClient()
 
   const mediaQuery = useQuery({
@@ -145,6 +147,20 @@ export function LibraryPage() {
       setBanner({ ok: true, text: res.message })
     },
     onError: (err) => setBanner({ ok: false, text: `LLM 翻译失败：${err.message}` }),
+  })
+
+  const autoGrabSubMutation = useMutation({
+    mutationFn: (ids?: number[]) =>
+      api.autoGrabSubtitles(ids && ids.length > 0 ? { ids } : { limit: 15 }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      setAutoGrabResult(res)
+      setBanner({
+        ok: res.failed === 0,
+        text: `自动抓字幕完成（阈值 ≥${res.min_score} 分）：成功下载 ${res.downloaded} 部，未达标/跳过 ${res.skipped} 部，失败 ${res.failed} 部。`,
+      })
+    },
+    onError: (err) => setBanner({ ok: false, text: `自动抓字幕失败：${err.message}` }),
   })
 
   const syncMutation = useMutation({
@@ -292,13 +308,23 @@ export function LibraryPage() {
           </p>
         </div>
 
-        <Button
-          disabled={syncMutation.isPending}
-          onClick={() => syncMutation.mutate()}
-        >
-          <RefreshCw data-icon="inline-start" />
-          {syncMutation.isPending ? "正在同步 Jellyfin..." : "从 Jellyfin 同步已有库"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={autoGrabSubMutation.isPending}
+            onClick={() => autoGrabSubMutation.mutate(undefined)}
+          >
+            <Subtitles data-icon="inline-start" />
+            {autoGrabSubMutation.isPending ? "正在自动抓取字幕..." : "自动抓缺失字幕"}
+          </Button>
+          <Button
+            disabled={syncMutation.isPending}
+            onClick={() => syncMutation.mutate()}
+          >
+            <RefreshCw data-icon="inline-start" />
+            {syncMutation.isPending ? "正在同步 Jellyfin..." : "从 Jellyfin 同步已有库"}
+          </Button>
+        </div>
       </div>
 
       {banner && (
@@ -411,7 +437,18 @@ export function LibraryPage() {
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={selectedIds.length === 0 || autoGrabSubMutation.isPending}
+                  onClick={() => autoGrabSubMutation.mutate(selectedIds)}
+                >
+                  <Subtitles data-icon="inline-start" />
+                  {autoGrabSubMutation.isPending
+                    ? "抓取中..."
+                    : `批量自动抓字幕 (${selectedIds.length})`}
+                </Button>
                 <Button
                   size="sm"
                   disabled={selectedIds.length === 0 || batchPreviewMutation.isPending}
@@ -543,7 +580,7 @@ export function LibraryPage() {
                                 <Subtitles data-icon="inline-start" />
                                 搜字幕
                               </Button>
-                              {m.library_path && !m.naming_compliant && (
+                              {m.library_path && (!m.naming_compliant || m.media_type === "tv") && (
                                 <Button
                                   size="sm"
                                   variant="secondary"
@@ -551,7 +588,7 @@ export function LibraryPage() {
                                   onClick={() => previewRenameMutation.mutate(m)}
                                 >
                                   <Wand2 data-icon="inline-start" />
-                                  预览整理
+                                  {m.media_type === "tv" ? "整理剧集文件" : "预览整理"}
                                 </Button>
                               )}
                             </div>
@@ -822,14 +859,22 @@ export function LibraryPage() {
                   </Alert>
                 )}
 
-                <div className="flex flex-col gap-2 rounded-lg border p-3">
-                  {renamePreview.moves.map((mv, idx) => (
-                    <div key={idx} className="flex flex-col gap-1 font-mono text-xs">
-                      <span className="break-all text-muted-foreground">- {mv.from}</span>
-                      <span className="break-all text-foreground">+ {mv.to}</span>
-                    </div>
-                  ))}
-                </div>
+                <ScrollArea className="max-h-96 rounded-lg border p-3">
+                  <div className="flex flex-col gap-2">
+                    {renamePreview.moves.length > 0 ? (
+                      renamePreview.moves.map((mv, idx) => (
+                        <div key={idx} className="flex flex-col gap-0.5 font-mono text-xs">
+                          <span className="break-all text-muted-foreground">- {mv.from}</span>
+                          <span className="break-all text-foreground">+ {mv.to}</span>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        无需移动的文件。
+                      </p>
+                    )}
+                  </div>
+                </ScrollArea>
               </div>
 
               <DialogFooter>
@@ -843,7 +888,11 @@ export function LibraryPage() {
                   取消
                 </Button>
                 <Button
-                  disabled={!renamePreview.source_exists || applyRenameMutation.isPending}
+                  disabled={
+                    !renamePreview.source_exists ||
+                    renamePreview.moves.length === 0 ||
+                    applyRenameMutation.isPending
+                  }
                   onClick={() => applyRenameMutation.mutate(renameTarget)}
                 >
                   <FolderSync data-icon="inline-start" />
@@ -931,6 +980,65 @@ export function LibraryPage() {
                 ) : (
                   <Button onClick={() => setBatchPreview(null)}>完成并关闭</Button>
                 )}
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Auto-Grab Subtitles Result Dialog */}
+      <Dialog
+        open={autoGrabResult !== null}
+        onOpenChange={(open) => {
+          if (!open) setAutoGrabResult(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-2xl">
+          {autoGrabResult && (
+            <>
+              <DialogHeader>
+                <DialogTitle>
+                  自动抓取字幕结果（阈值 ≥{autoGrabResult.min_score} 分）
+                </DialogTitle>
+                <DialogDescription>
+                  共检查 {autoGrabResult.processed} 部：成功下载 {autoGrabResult.downloaded}{" "}
+                  部，未达标/跳过 {autoGrabResult.skipped} 部，失败 {autoGrabResult.failed} 部。
+                </DialogDescription>
+              </DialogHeader>
+
+              <ScrollArea className="max-h-96 rounded-lg border p-3">
+                <div className="flex flex-col gap-2.5">
+                  {autoGrabResult.items.map((item) => (
+                    <div
+                      key={item.media_id}
+                      className="flex flex-col gap-1 rounded-md border p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-medium">{item.title}</span>
+                        <Badge
+                          variant={
+                            item.status === "downloaded"
+                              ? "default"
+                              : item.status === "failed"
+                                ? "destructive"
+                                : "secondary"
+                          }
+                        >
+                          {item.message}
+                        </Badge>
+                      </div>
+                      {item.saved_path && (
+                        <span className="break-all font-mono text-xs text-muted-foreground">
+                          {item.saved_path}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </ScrollArea>
+
+              <DialogFooter>
+                <Button onClick={() => setAutoGrabResult(null)}>完成并关闭</Button>
               </DialogFooter>
             </>
           )}
