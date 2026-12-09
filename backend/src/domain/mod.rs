@@ -62,6 +62,16 @@ pub struct OrganizerSettings {
     pub min_video_size_mb: u64,
     #[serde(default = "default_true")]
     pub skip_subtitles_for_anime: bool,
+    #[serde(default = "default_movie_folder_template")]
+    pub movie_folder_template: String,
+    #[serde(default = "default_movie_file_template")]
+    pub movie_file_template: String,
+    #[serde(default = "default_series_folder_template")]
+    pub series_folder_template: String,
+    #[serde(default = "default_season_folder_template")]
+    pub season_folder_template: String,
+    #[serde(default = "default_episode_file_template")]
+    pub episode_file_template: String,
 }
 
 fn default_true() -> bool {
@@ -70,6 +80,26 @@ fn default_true() -> bool {
 
 fn default_min_video_mb() -> u64 {
     50
+}
+
+pub fn default_movie_folder_template() -> String {
+    "{title}({year}) [tmdbid-{tmdb_id}]".to_string()
+}
+
+pub fn default_movie_file_template() -> String {
+    "{title}({year})".to_string()
+}
+
+pub fn default_series_folder_template() -> String {
+    "{title}({year}) [tmdbid-{tmdb_id}]".to_string()
+}
+
+pub fn default_season_folder_template() -> String {
+    "Season {season:02}".to_string()
+}
+
+pub fn default_episode_file_template() -> String {
+    "{title} - S{season:02}E{episode:02}".to_string()
 }
 
 impl Default for OrganizerSettings {
@@ -81,6 +111,11 @@ impl Default for OrganizerSettings {
             prefer_hardlink: true,
             min_video_size_mb: 50,
             skip_subtitles_for_anime: true,
+            movie_folder_template: default_movie_folder_template(),
+            movie_file_template: default_movie_file_template(),
+            series_folder_template: default_series_folder_template(),
+            season_folder_template: default_season_folder_template(),
+            episode_file_template: default_episode_file_template(),
         }
     }
 }

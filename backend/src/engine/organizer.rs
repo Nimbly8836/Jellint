@@ -74,35 +74,89 @@ pub fn map_jellyfin_path_to_local(
     path.to_string()
 }
 
-/// Evaluates whether an existing Jellyfin library path already follows `[tmdbid-xxx]` naming,
+fn re_empty_parens() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s*\(\s*\)").unwrap())
+}
+
+pub struct NamingContext<'a> {
+    pub title: &'a str,
+    pub original_title: Option<&'a str>,
+    pub year: Option<i64>,
+    pub tmdb_id: i64,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+}
+
+/// Renders a user-configurable naming template safely into a filesystem segment.
+/// Supports `{title}`, `{original_title}`, `{year}`, `{tmdb_id}`, `{season}`, `{season:02}`, `{episode}`, `{episode:02}`.
+pub fn render_naming_template(template: &str, ctx: &NamingContext<'_>) -> String {
+    let safe_title = sanitize_filename(ctx.title);
+    let safe_orig = ctx
+        .original_title
+        .map(sanitize_filename)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| safe_title.clone());
+    let year_str = ctx.year.map(|y| y.to_string()).unwrap_or_default();
+    let s = ctx.season.unwrap_or(1).max(0);
+    let e = ctx.episode.unwrap_or(1).max(0);
+
+    let rendered = template
+        .replace("{title}", &safe_title)
+        .replace("{original_title}", &safe_orig)
+        .replace("{year}", &year_str)
+        .replace("{tmdb_id}", &ctx.tmdb_id.to_string())
+        .replace("{season:02}", &format!("{s:02}"))
+        .replace("{season}", &s.to_string())
+        .replace("{episode:02}", &format!("{e:02}"))
+        .replace("{episode}", &e.to_string());
+
+    // Remove empty `()` when year is missing and clean unsafe path characters
+    let cleaned = re_empty_parens().replace_all(&rendered, "");
+    cleaned
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Evaluates whether an existing Jellyfin library path already matches the configured template,
 /// and computes the ideal target path (file path for Movie, folder path for Series).
+#[allow(clippy::too_many_arguments)]
 pub fn audit_existing_naming(
     settings: &OrganizerSettings,
     tmdb_id: i64,
     media_type: &str,
     title: &str,
+    original_title: Option<&str>,
     year: Option<i64>,
     is_anime: bool,
     existing_path: Option<&str>,
 ) -> (bool, Option<String>) {
-    let tag = format!("[tmdbid-{tmdb_id}]");
-    let safe_title = sanitize_filename(title);
-    let year_part = year.map(|y| format!(" ({y})")).unwrap_or_default();
-    let folder_name = format!("{safe_title}{year_part} {tag}");
-
-    let compliant = existing_path
-        .map(|p| p.contains(&tag))
-        .unwrap_or(false);
+    let ctx = NamingContext {
+        title,
+        original_title,
+        year,
+        tmdb_id,
+        season: None,
+        episode: None,
+    };
 
     let suggested = if media_type == "movie" {
+        let folder_name = render_naming_template(&settings.movie_folder_template, &ctx);
+        let file_stem = render_naming_template(&settings.movie_file_template, &ctx);
         let ext = existing_path
             .and_then(|p| Path::new(p).extension())
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
-        let filename = format!("{safe_title}{year_part}.{ext}");
         PathBuf::from(&settings.movies_dir)
             .join(folder_name)
-            .join(filename)
+            .join(format!("{file_stem}.{ext}"))
             .to_string_lossy()
             .into_owned()
     } else {
@@ -111,17 +165,21 @@ pub fn audit_existing_naming(
         } else {
             &settings.series_dir
         };
+        let folder_name = render_naming_template(&settings.series_folder_template, &ctx);
         PathBuf::from(root)
             .join(folder_name)
             .to_string_lossy()
             .into_owned()
     };
 
+    let compliant = existing_path
+        .map(|p| p == suggested)
+        .unwrap_or(false);
+
     (compliant, Some(suggested))
 }
 
-/// Computes the Jellyfin-compliant destination path for a movie or episode.
-/// Including `[tmdbid-xxx]` allows Jellyfin to match accurately without NFO files.
+/// Computes the Jellyfin-compliant destination path for a movie or episode using configured templates.
 pub fn build_destination_path(
     settings: &OrganizerSettings,
     media: &MediaItem,
@@ -129,32 +187,34 @@ pub fn build_destination_path(
     episode: Option<i64>,
     extension: &str,
 ) -> PathBuf {
-    let safe_title = sanitize_filename(&media.title);
-    let year_part = media
-        .year
-        .map(|y| format!(" ({y})"))
-        .unwrap_or_default();
-    let folder_name = format!("{safe_title}{year_part} [tmdbid-{}]", media.tmdb_id);
+    let ctx = NamingContext {
+        title: &media.title,
+        original_title: media.original_title.as_deref(),
+        year: media.year,
+        tmdb_id: media.tmdb_id,
+        season,
+        episode,
+    };
 
     if media.media_type == "movie" {
-        let filename = format!("{safe_title}{year_part}.{extension}");
+        let folder_name = render_naming_template(&settings.movie_folder_template, &ctx);
+        let file_stem = render_naming_template(&settings.movie_file_template, &ctx);
         PathBuf::from(&settings.movies_dir)
             .join(folder_name)
-            .join(filename)
+            .join(format!("{file_stem}.{extension}"))
     } else {
         let root = if media.is_anime && !settings.anime_dir.trim().is_empty() {
             &settings.anime_dir
         } else {
             &settings.series_dir
         };
-        let s = season.unwrap_or(1).max(0);
-        let e = episode.unwrap_or(1).max(0);
-        let season_dir = format!("Season {s:02}");
-        let filename = format!("{safe_title} - S{s:02}E{e:02}.{extension}");
+        let folder_name = render_naming_template(&settings.series_folder_template, &ctx);
+        let season_dir = render_naming_template(&settings.season_folder_template, &ctx);
+        let file_stem = render_naming_template(&settings.episode_file_template, &ctx);
         PathBuf::from(root)
             .join(folder_name)
             .join(season_dir)
-            .join(filename)
+            .join(format!("{file_stem}.{extension}"))
     }
 }
 
@@ -241,7 +301,7 @@ mod tests {
         assert_eq!(
             dest,
             PathBuf::from(
-                "/media/Anime/葬送的芙莉莲 (2023) [tmdbid-209867]/Season 02/葬送的芙莉莲 - S02E02.mkv"
+                "/media/Anime/葬送的芙莉莲(2023) [tmdbid-209867]/Season 02/葬送的芙莉莲 - S02E02.mkv"
             )
         );
 
@@ -249,7 +309,7 @@ mod tests {
         let movie_dest = build_destination_path(&settings, &movie, None, None, "mkv");
         assert_eq!(
             movie_dest,
-            PathBuf::from("/media/Movies/葬送的芙莉莲 (2023) [tmdbid-209867]/葬送的芙莉莲 (2023).mkv")
+            PathBuf::from("/media/Movies/葬送的芙莉莲(2023) [tmdbid-209867]/葬送的芙莉莲(2023).mkv")
         );
     }
 
@@ -261,13 +321,36 @@ mod tests {
             316350,
             "tv",
             "我.的.王.室.死.对 头（2026）",
+            None,
             Some(2026),
             false,
             Some("/mnt/NAS/media/Show/我.的.王.室.死.对 头（2026）"),
         );
         assert_eq!(
             suggested.as_deref(),
-            Some("/media/TV/我.的.王.室.死.对 头 (2026) [tmdbid-316350]")
+            Some("/media/TV/我.的.王.室.死.对 头(2026) [tmdbid-316350]")
+        );
+    }
+
+    #[test]
+    fn supports_custom_templates_and_missing_year() {
+        let mut settings = OrganizerSettings::default();
+        settings.movie_folder_template = "{title}.{year}.[tmdbid-{tmdb_id}]".into();
+        settings.movie_file_template = "{original_title}({year})".into();
+
+        let mut movie = sample_media("movie", false);
+        let dest = build_destination_path(&settings, &movie, None, None, "mkv");
+        assert_eq!(
+            dest,
+            PathBuf::from("/media/Movies/葬送的芙莉莲.2023.[tmdbid-209867]/葬送のフリーレン(2023).mkv")
+        );
+
+        movie.year = None;
+        let default_settings = OrganizerSettings::default();
+        let no_year_dest = build_destination_path(&default_settings, &movie, None, None, "mkv");
+        assert_eq!(
+            no_year_dest,
+            PathBuf::from("/media/Movies/葬送的芙莉莲 [tmdbid-209867]/葬送的芙莉莲.mkv")
         );
     }
 

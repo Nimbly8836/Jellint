@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { CheckCircle2, Plug, Plus, Save, Trash2 } from "lucide-react"
+import { CheckCircle2, Plug, Plus, RotateCcw, Save, Trash2 } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -40,6 +40,36 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, type AppSettings } from "@/lib/api"
 
+const DEFAULT_TEMPLATES = {
+  movie_folder_template: "{title}({year}) [tmdbid-{tmdb_id}]",
+  movie_file_template: "{title}({year})",
+  series_folder_template: "{title}({year}) [tmdbid-{tmdb_id}]",
+  season_folder_template: "Season {season:02}",
+  episode_file_template: "{title} - S{season:02}E{episode:02}",
+}
+
+function previewTemplate(
+  tpl: string,
+  sample: {
+    title: string
+    original_title: string
+    year: string
+    tmdb_id: string
+    season: number
+    episode: number
+  }
+) {
+  return tpl
+    .replaceAll("{title}", sample.title)
+    .replaceAll("{original_title}", sample.original_title)
+    .replaceAll("{year}", sample.year)
+    .replaceAll("{tmdb_id}", sample.tmdb_id)
+    .replaceAll("{season:02}", String(sample.season).padStart(2, "0"))
+    .replaceAll("{season}", String(sample.season))
+    .replaceAll("{episode:02}", String(sample.episode).padStart(2, "0"))
+    .replaceAll("{episode}", String(sample.episode))
+}
+
 export function SettingsPage() {
   const queryClient = useQueryClient()
   const settingsQuery = useQuery({
@@ -70,7 +100,8 @@ export function SettingsPage() {
     onSuccess: (saved) => {
       setForm(saved)
       queryClient.setQueryData(["settings"], saved)
-      setStatusMsg({ ok: true, text: "设置已保存到 SQLite" })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      setStatusMsg({ ok: true, text: "设置已保存，并已按新模板刷新媒体库建议路径" })
     },
     onError: (err) => setStatusMsg({ ok: false, text: err.message }),
   })
@@ -482,12 +513,12 @@ export function SettingsPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="organizer" className="pt-2">
-          <Card className="max-w-2xl">
+        <TabsContent value="organizer" className="grid gap-4 pt-2 lg:grid-cols-2">
+          <Card>
             <CardHeader>
               <CardTitle>媒体库目录与硬链接整理</CardTitle>
               <CardDescription>
-                默认按 Jellyfin 规范命名并附加 [tmdbid-xxx]，无需生成繁琐的 NFO 即可 100% 精准刮削。
+                默认文件夹带 [tmdbid-xxx]，视频与字幕文件名保持干净，无需 NFO 即可被 Jellyfin/Emby 精准刮削。
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -546,6 +577,172 @@ export function SettingsPage() {
                 </Field>
               </FieldGroup>
             </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>自定义命名模板</CardTitle>
+              <CardDescription>
+                可用变量：{"{title}"}、{"{original_title}"}、{"{year}"}、{"{tmdb_id}"}、{"{season:02}"}、{"{episode:02}"}。保存后立即刷新全部建议路径。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-4">
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="tpl-movie-folder">电影文件夹模板</FieldLabel>
+                  <Input
+                    id="tpl-movie-folder"
+                    value={form.organizer.movie_folder_template}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        organizer: {
+                          ...form.organizer,
+                          movie_folder_template: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tpl-movie-file">电影文件名模板（不含扩展名）</FieldLabel>
+                  <Input
+                    id="tpl-movie-file"
+                    value={form.organizer.movie_file_template}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        organizer: {
+                          ...form.organizer,
+                          movie_file_template: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tpl-series-folder">剧集 / 日漫文件夹模板</FieldLabel>
+                  <Input
+                    id="tpl-series-folder"
+                    value={form.organizer.series_folder_template}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        organizer: {
+                          ...form.organizer,
+                          series_folder_template: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="tpl-season-folder">季目录模板</FieldLabel>
+                    <Input
+                      id="tpl-season-folder"
+                      value={form.organizer.season_folder_template}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          organizer: {
+                            ...form.organizer,
+                            season_folder_template: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="tpl-ep-file">单集文件名模板</FieldLabel>
+                    <Input
+                      id="tpl-ep-file"
+                      value={form.organizer.episode_file_template}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          organizer: {
+                            ...form.organizer,
+                            episode_file_template: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+              </FieldGroup>
+
+              <div className="flex flex-col gap-1.5 rounded-lg border bg-muted/40 p-3 font-mono text-xs">
+                <span className="font-sans text-xs font-medium text-muted-foreground">
+                  实时效果预览
+                </span>
+                <span className="break-all">
+                  电影：{form.organizer.movies_dir}/
+                  {previewTemplate(form.organizer.movie_folder_template, {
+                    title: "龙猫",
+                    original_title: "となりのトトロ",
+                    year: "1988",
+                    tmdb_id: "8392",
+                    season: 1,
+                    episode: 1,
+                  })}
+                  /
+                  {previewTemplate(form.organizer.movie_file_template, {
+                    title: "龙猫",
+                    original_title: "となりのトトロ",
+                    year: "1988",
+                    tmdb_id: "8392",
+                    season: 1,
+                    episode: 1,
+                  })}
+                  .mkv
+                </span>
+                <span className="break-all">
+                  剧集：{form.organizer.series_dir}/
+                  {previewTemplate(form.organizer.series_folder_template, {
+                    title: "黑镜",
+                    original_title: "Black Mirror",
+                    year: "2011",
+                    tmdb_id: "42009",
+                    season: 1,
+                    episode: 1,
+                  })}
+                  /
+                  {previewTemplate(form.organizer.season_folder_template, {
+                    title: "黑镜",
+                    original_title: "Black Mirror",
+                    year: "2011",
+                    tmdb_id: "42009",
+                    season: 1,
+                    episode: 1,
+                  })}
+                  /
+                  {previewTemplate(form.organizer.episode_file_template, {
+                    title: "黑镜",
+                    original_title: "Black Mirror",
+                    year: "2011",
+                    tmdb_id: "42009",
+                    season: 1,
+                    episode: 1,
+                  })}
+                  .mkv
+                </span>
+              </div>
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() =>
+                  setForm({
+                    ...form,
+                    organizer: { ...form.organizer, ...DEFAULT_TEMPLATES },
+                  })
+                }
+              >
+                <RotateCcw data-icon="inline-start" />
+                恢复默认模板
+              </Button>
+            </CardFooter>
           </Card>
         </TabsContent>
 

@@ -341,6 +341,38 @@ async fn save_settings(
     Json(payload): Json<AppSettings>,
 ) -> AppResult<Json<AppSettings>> {
     state.db.save_app_settings(&payload).await?;
+
+    // Recompute suggested_path & naming_compliant immediately so template changes take effect right away
+    if let Ok(existing) = state.db.list_media().await {
+        for item in existing {
+            let local_path = item.library_path.as_deref().map(|p| {
+                map_jellyfin_path_to_local(
+                    p,
+                    &payload.jellyfin.path_prefix,
+                    &payload.jellyfin.local_path_prefix,
+                )
+            });
+            let (compliant, suggested) = audit_existing_naming(
+                &payload.organizer,
+                item.tmdb_id,
+                &item.media_type,
+                &item.title,
+                item.original_title.as_deref(),
+                item.year,
+                item.is_anime,
+                local_path.as_deref(),
+            );
+            let _ = sqlx::query(
+                "UPDATE media_items SET naming_compliant = ?, suggested_path = ? WHERE id = ?",
+            )
+            .bind(compliant)
+            .bind(suggested)
+            .bind(item.id)
+            .execute(state.db.pool())
+            .await;
+        }
+    }
+
     Ok(Json(payload))
 }
 
@@ -657,6 +689,7 @@ async fn sync_jellyfin_library(
             item.tmdb_id,
             &item.media_type,
             &item.title,
+            item.original_title.as_deref(),
             item.year,
             item.is_anime,
             local_path.as_deref(),

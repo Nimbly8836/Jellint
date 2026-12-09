@@ -35,6 +35,11 @@ export interface OrganizerSettings {
   prefer_hardlink: boolean
   min_video_size_mb: number
   skip_subtitles_for_anime: boolean
+  movie_folder_template: string
+  movie_file_template: string
+  series_folder_template: string
+  season_folder_template: string
+  episode_file_template: string
 }
 
 export interface SubtitleSettings {
