@@ -27,6 +27,8 @@ pub struct JellyfinSettings {
     pub path_prefix: String,
     #[serde(default)]
     pub local_path_prefix: String,
+    #[serde(default)]
+    pub excluded_library_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

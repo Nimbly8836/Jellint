@@ -19,6 +19,14 @@ export interface JellyfinSettings {
   auto_refresh: boolean
   path_prefix: string
   local_path_prefix: string
+  excluded_library_ids: string[]
+}
+
+export interface JellyfinLibrary {
+  id: string
+  name: string
+  collection_type: string | null
+  locations: string[]
 }
 
 export interface TransmissionSettings {
@@ -304,6 +312,7 @@ export const api = {
   searchReleases: (q: string) =>
     request<ReleaseCandidate[]>(`/api/search/releases?q=${encodeURIComponent(q)}`),
   listMedia: () => request<MediaItem[]>("/api/media"),
+  listJellyfinLibraries: () => request<JellyfinLibrary[]>("/api/jellyfin/libraries"),
   syncJellyfin: () =>
     request<JellyfinSyncResponse>("/api/jellyfin/sync", {
       method: "POST",

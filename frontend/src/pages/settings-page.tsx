@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { CheckCircle2, Plug, Plus, RotateCcw, Save, Trash2 } from "lucide-react"
+import { CheckCircle2, Plug, Plus, RefreshCw, RotateCcw, Save, Trash2 } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -79,6 +79,11 @@ export function SettingsPage() {
   const indexersQuery = useQuery({
     queryKey: ["indexers"],
     queryFn: api.listIndexers,
+  })
+  const jellyfinLibsQuery = useQuery({
+    queryKey: ["jellyfin-libraries"],
+    queryFn: api.listJellyfinLibraries,
+    retry: false,
   })
 
   const [form, setForm] = useState<AppSettings | null>(null)
@@ -316,6 +321,90 @@ export function SettingsPage() {
                 测试 Jellyfin 连接
               </Button>
             </CardFooter>
+          </Card>
+
+          <Card className="md:col-span-2">
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <CardTitle>Jellyfin 媒体库排除范围</CardTitle>
+                <CardDescription>
+                  关闭不想同步或整理的仓库（如家庭录像、特定收藏等）。保存后重新点击「从 Jellyfin 同步已有库」，被排除仓库的条目会自动移出列表。
+                </CardDescription>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={jellyfinLibsQuery.isFetching}
+                onClick={() => jellyfinLibsQuery.refetch()}
+              >
+                <RefreshCw data-icon="inline-start" />
+                刷新仓库列表
+              </Button>
+            </CardHeader>
+            <CardContent>
+              {jellyfinLibsQuery.data && jellyfinLibsQuery.data.length > 0 ? (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>仓库名称</TableHead>
+                      <TableHead>类型</TableHead>
+                      <TableHead>目录路径</TableHead>
+                      <TableHead className="text-right">参与同步与整理</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {jellyfinLibsQuery.data.map((lib) => {
+                      const excluded = form.jellyfin.excluded_library_ids.includes(lib.id)
+                      return (
+                        <TableRow key={lib.id}>
+                          <TableCell className="font-medium">{lib.name}</TableCell>
+                          <TableCell>
+                            <Badge variant="secondary">
+                              {lib.collection_type ?? "mixed"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
+                            {lib.locations.join(", ") || "-"}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="flex items-center justify-end gap-2">
+                              <Badge variant={excluded ? "destructive" : "outline"}>
+                                {excluded ? "已排除" : "已启用"}
+                              </Badge>
+                              <Switch
+                                checked={!excluded}
+                                onCheckedChange={(included) => {
+                                  const prev = form.jellyfin.excluded_library_ids
+                                  const next = included
+                                    ? prev.filter((id) => id !== lib.id)
+                                    : prev.includes(lib.id)
+                                      ? prev
+                                      : [...prev, lib.id]
+                                  setForm({
+                                    ...form,
+                                    jellyfin: {
+                                      ...form.jellyfin,
+                                      excluded_library_ids: next,
+                                    },
+                                  })
+                                }}
+                                aria-label={`切换仓库 ${lib.name}`}
+                              />
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {jellyfinLibsQuery.isError
+                    ? `无法拉取 Jellyfin 仓库列表：${jellyfinLibsQuery.error.message}`
+                    : "正在加载或尚未配置 Jellyfin。"}
+                </p>
+              )}
+            </CardContent>
           </Card>
         </TabsContent>
 

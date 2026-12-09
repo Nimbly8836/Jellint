@@ -1,10 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::domain::JellyfinSettings;
 use crate::error::{AppError, AppResult};
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct JellyfinLibrary {
+    pub id: String,
+    pub name: String,
+    pub collection_type: Option<String>,
+    pub locations: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawVirtualFolder {
+    item_id: Option<String>,
+    name: String,
+    collection_type: Option<String>,
+    #[serde(default)]
+    locations: Vec<String>,
+}
 
 #[derive(Clone)]
 pub struct JellyfinClient {
@@ -113,61 +132,145 @@ impl JellyfinClient {
         ))
     }
 
-    /// Fetches all Movies & Series from Jellyfin along with subtitle stream audits
-    /// (aggregating episode subtitle tracks for Series).
-    pub async fn fetch_library_catalog(&self) -> AppResult<Vec<SyncedJellyfinItem>> {
+    pub async fn list_libraries(&self) -> AppResult<Vec<JellyfinLibrary>> {
         let base = self.base_url()?;
         let resp = self
             .http
-            .get(format!("{base}/Items"))
+            .get(format!("{base}/Library/VirtualFolders"))
             .header("X-Emby-Token", &self.settings.api_key)
-            .query(&[
-                ("Recursive", "true"),
-                ("IncludeItemTypes", "Movie,Series"),
-                (
-                    "Fields",
-                    "ProviderIds,Path,MediaStreams,Overview,OriginalTitle,Genres",
-                ),
-            ])
             .send()
             .await?;
 
         if !resp.status().is_success() {
             return Err(AppError::Upstream(format!(
-                "Jellyfin library query failed with HTTP {}",
+                "Jellyfin VirtualFolders query failed with HTTP {}",
                 resp.status()
             )));
         }
 
-        let catalog: ItemsResponse = resp.json().await?;
+        let raw: Vec<RawVirtualFolder> = resp.json().await?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|f| {
+                let id = f.item_id?;
+                Some(JellyfinLibrary {
+                    id,
+                    name: f.name,
+                    collection_type: f.collection_type,
+                    locations: f.locations,
+                })
+            })
+            .collect())
+    }
 
-        // Fetch episodes to inspect subtitle coverage per series
-        let ep_resp = self
-            .http
-            .get(format!("{base}/Items"))
-            .header("X-Emby-Token", &self.settings.api_key)
-            .query(&[
-                ("Recursive", "true"),
-                ("IncludeItemTypes", "Episode"),
-                ("Fields", "MediaStreams,Path"),
-            ])
-            .send()
-            .await;
+    /// Fetches all Movies & Series from non-excluded Jellyfin libraries along with subtitle stream audits
+    /// (aggregating episode subtitle tracks for Series).
+    pub async fn fetch_library_catalog(
+        &self,
+        excluded_library_ids: &[String],
+    ) -> AppResult<Vec<SyncedJellyfinItem>> {
+        let base = self.base_url()?;
+        let excluded_set: HashSet<&str> = excluded_library_ids.iter().map(String::as_str).collect();
 
-        let mut series_ep_stats: HashMap<String, SeriesSubStats> = HashMap::new();
-        if let Ok(r) = ep_resp {
-            if r.status().is_success() {
-                if let Ok(ep_body) = r.json::<ItemsResponse>().await {
-                    for ep in ep_body.items {
-                        if let Some(series_id) = ep.series_id {
-                            let (status, _) = analyze_subtitle_streams(&ep.media_streams);
-                            let entry = series_ep_stats.entry(series_id).or_default();
-                            entry.total += 1;
-                            match status.as_str() {
-                                "embedded" => entry.embedded += 1,
-                                "external" => entry.external += 1,
-                                "llm" => entry.llm += 1,
-                                _ => entry.missing += 1,
+        let mut raw_items: Vec<JellyfinRawItem> = Vec::new();
+        let mut raw_episodes: Vec<JellyfinRawItem> = Vec::new();
+
+        if excluded_set.is_empty() {
+            let resp = self
+                .http
+                .get(format!("{base}/Items"))
+                .header("X-Emby-Token", &self.settings.api_key)
+                .query(&[
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Movie,Series"),
+                    (
+                        "Fields",
+                        "ProviderIds,Path,MediaStreams,Overview,OriginalTitle,Genres",
+                    ),
+                ])
+                .send()
+                .await?;
+
+            if !resp.status().is_success() {
+                return Err(AppError::Upstream(format!(
+                    "Jellyfin library query failed with HTTP {}",
+                    resp.status()
+                )));
+            }
+            raw_items = resp.json::<ItemsResponse>().await?.items;
+
+            if let Ok(r) = self
+                .http
+                .get(format!("{base}/Items"))
+                .header("X-Emby-Token", &self.settings.api_key)
+                .query(&[
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Episode"),
+                    ("Fields", "MediaStreams,Path"),
+                ])
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    if let Ok(ep_body) = r.json::<ItemsResponse>().await {
+                        raw_episodes = ep_body.items;
+                    }
+                }
+            }
+        } else {
+            let libs = self.list_libraries().await?;
+            let mut seen_ids = HashSet::new();
+            let mut seen_ep_ids = HashSet::new();
+
+            for lib in libs {
+                if excluded_set.contains(lib.id.as_str()) {
+                    continue;
+                }
+                let resp = self
+                    .http
+                    .get(format!("{base}/Items"))
+                    .header("X-Emby-Token", &self.settings.api_key)
+                    .query(&[
+                        ("ParentId", lib.id.as_str()),
+                        ("Recursive", "true"),
+                        ("IncludeItemTypes", "Movie,Series"),
+                        (
+                            "Fields",
+                            "ProviderIds,Path,MediaStreams,Overview,OriginalTitle,Genres",
+                        ),
+                    ])
+                    .send()
+                    .await?;
+
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<ItemsResponse>().await {
+                        for item in body.items {
+                            if seen_ids.insert(item.id.clone()) {
+                                raw_items.push(item);
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(r) = self
+                    .http
+                    .get(format!("{base}/Items"))
+                    .header("X-Emby-Token", &self.settings.api_key)
+                    .query(&[
+                        ("ParentId", lib.id.as_str()),
+                        ("Recursive", "true"),
+                        ("IncludeItemTypes", "Episode"),
+                        ("Fields", "MediaStreams,Path"),
+                    ])
+                    .send()
+                    .await
+                {
+                    if r.status().is_success() {
+                        if let Ok(ep_body) = r.json::<ItemsResponse>().await {
+                            for ep in ep_body.items {
+                                if seen_ep_ids.insert(ep.id.clone()) {
+                                    raw_episodes.push(ep);
+                                }
                             }
                         }
                     }
@@ -175,8 +278,23 @@ impl JellyfinClient {
             }
         }
 
+        let mut series_ep_stats: HashMap<String, SeriesSubStats> = HashMap::new();
+        for ep in raw_episodes {
+            if let Some(series_id) = ep.series_id {
+                let (status, _) = analyze_subtitle_streams(&ep.media_streams);
+                let entry = series_ep_stats.entry(series_id).or_default();
+                entry.total += 1;
+                match status.as_str() {
+                    "embedded" => entry.embedded += 1,
+                    "external" => entry.external += 1,
+                    "llm" => entry.llm += 1,
+                    _ => entry.missing += 1,
+                }
+            }
+        }
+
         let mut out = Vec::new();
-        for item in catalog.items {
+        for item in raw_items {
             let media_type = match item.item_type.as_str() {
                 "Movie" => "movie",
                 "Series" => "tv",

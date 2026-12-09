@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use axum::body::Bytes;
@@ -23,7 +23,7 @@ use crate::engine::scorer::score_candidate;
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
 use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClient, TorrentInfo};
-use crate::providers::jellyfin::JellyfinClient;
+use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
     AssrtProvider, OpenAiSubtitleTranslator, SubtitleCandidate, SubtitleProvider,
@@ -227,6 +227,7 @@ pub struct DownloadsOverview {
         upsert_season,
         rename_media,
         batch_rename_media,
+        list_jellyfin_libraries,
         sync_jellyfin_library,
         list_requests,
         create_request,
@@ -245,6 +246,7 @@ pub struct DownloadsOverview {
         ProfileRules,
         MediaItem,
         Season,
+        JellyfinLibrary,
         JellyfinSyncResponse,
         RenameMediaInput,
         RenameMoveItem,
@@ -292,6 +294,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
         .route("/media/{id}/rename", post(rename_media))
         .route("/media/batch-rename", post(batch_rename_media))
+        .route("/jellyfin/libraries", get(list_jellyfin_libraries))
         .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
         .route("/downloads", get(list_downloads))
@@ -663,20 +666,33 @@ async fn list_unmatched(State(state): State<AppState>) -> AppResult<Json<Vec<Unm
     Ok(Json(state.db.list_unmatched().await?))
 }
 
+#[utoipa::path(get, path = "/api/jellyfin/libraries", responses((status = 200, body = [JellyfinLibrary])))]
+async fn list_jellyfin_libraries(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<JellyfinLibrary>>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+    Ok(Json(jf.list_libraries().await?))
+}
+
 #[utoipa::path(post, path = "/api/jellyfin/sync", responses((status = 200, body = JellyfinSyncResponse)))]
 async fn sync_jellyfin_library(
     State(state): State<AppState>,
 ) -> AppResult<Json<JellyfinSyncResponse>> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
-    let items = jf.fetch_library_catalog().await?;
+    let items = jf
+        .fetch_library_catalog(&settings.jellyfin.excluded_library_ids)
+        .await?;
 
     let mut movies = 0usize;
     let mut series = 0usize;
     let mut missing_subtitles = 0usize;
     let mut needs_rename = 0usize;
+    let mut active_jf_ids = HashSet::with_capacity(items.len());
 
     for item in &items {
+        active_jf_ids.insert(item.jellyfin_id.clone());
         let local_path = item.library_path.as_deref().map(|p| {
             map_jellyfin_path_to_local(
                 p,
@@ -724,6 +740,25 @@ async fn sync_jellyfin_library(
         }
         if !compliant {
             needs_rename += 1;
+        }
+    }
+
+    // Prune stale Jellyfin-only rows (e.g. from newly excluded libraries) that have no requests/downloads
+    if let Ok(existing) = state.db.list_media().await {
+        for row in existing {
+            if let Some(jf_id) = row.jellyfin_item_id {
+                if !active_jf_ids.contains(&jf_id) {
+                    let _ = sqlx::query(
+                        "DELETE FROM media_items
+                         WHERE id = ?
+                           AND NOT EXISTS (SELECT 1 FROM requests WHERE media_id = media_items.id)
+                           AND NOT EXISTS (SELECT 1 FROM download_tasks WHERE media_id = media_items.id)",
+                    )
+                    .bind(row.id)
+                    .execute(state.db.pool())
+                    .await;
+                }
+            }
         }
     }
 
