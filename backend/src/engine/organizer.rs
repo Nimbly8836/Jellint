@@ -1,7 +1,20 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use crate::domain::{MediaItem, OrganizerSettings};
 use crate::error::AppResult;
+
+fn re_trailing_year_parens() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\s._-]*[(（]\s*(?:19|20)\d{2}\s*[)）]\s*$").unwrap())
+}
+
+fn re_fullwidth_year_parens() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"（\s*((?:19|20)\d{2})\s*）").unwrap())
+}
 
 const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "avi", "mov", "m4v", "ts", "webm", "wmv"];
 
@@ -21,9 +34,14 @@ pub fn is_sample_or_extra(path: &Path) -> bool {
     lower.contains("sample") || lower.contains("trailer") || lower.contains("ncop") || lower.contains("nced")
 }
 
-/// Sanitizes media titles for filesystem paths while preserving Unicode (Chinese/Japanese).
+/// Sanitizes media titles for filesystem paths while preserving Unicode (Chinese/Japanese),
+/// stripping redundant trailing `(YYYY)` / `（YYYY）` and normalizing fullwidth year parentheses to ASCII.
 pub fn sanitize_filename(input: &str) -> String {
-    input
+    let without_trailing_year = re_trailing_year_parens().replace(input.trim(), "");
+    let normalized_year_parens =
+        re_fullwidth_year_parens().replace_all(&without_trailing_year, "($1)");
+
+    normalized_year_parens
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
@@ -232,6 +250,24 @@ mod tests {
         assert_eq!(
             movie_dest,
             PathBuf::from("/media/Movies/葬送的芙莉莲 (2023) [tmdbid-209867]/葬送的芙莉莲 (2023).mkv")
+        );
+    }
+
+    #[test]
+    fn strips_chinese_and_duplicate_year_parentheses() {
+        let settings = OrganizerSettings::default();
+        let (_, suggested) = audit_existing_naming(
+            &settings,
+            316350,
+            "tv",
+            "我.的.王.室.死.对 头（2026）",
+            Some(2026),
+            false,
+            Some("/mnt/NAS/media/Show/我.的.王.室.死.对 头（2026）"),
+        );
+        assert_eq!(
+            suggested.as_deref(),
+            Some("/media/TV/我.的.王.室.死.对 头 (2026) [tmdbid-316350]")
         );
     }
 
