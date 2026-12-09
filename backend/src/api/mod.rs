@@ -733,16 +733,25 @@ async fn sync_jellyfin_library(
     let mut needs_rename = 0usize;
     let mut active_jf_ids = HashSet::with_capacity(items.len());
 
+    let existing_by_key: HashMap<(i64, String), MediaItem> = state
+        .db
+        .list_media()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| ((m.tmdb_id, m.media_type.clone()), m))
+        .collect();
+
     for item in &items {
         active_jf_ids.insert(item.jellyfin_id.clone());
-        let local_path = item.library_path.as_deref().map(|p| {
+        let jf_local_path = item.library_path.as_deref().map(|p| {
             map_jellyfin_path_to_local(
                 p,
                 &settings.jellyfin.path_prefix,
                 &settings.jellyfin.local_path_prefix,
             )
         });
-        let (compliant, suggested) = audit_existing_naming(
+        let (mut compliant, suggested) = audit_existing_naming(
             &settings.organizer,
             item.tmdb_id,
             &item.media_type,
@@ -750,8 +759,45 @@ async fn sync_jellyfin_library(
             item.original_title.as_deref(),
             item.year,
             item.is_anime,
-            local_path.as_deref(),
+            jf_local_path.as_deref(),
         );
+
+        // Guard against stale Jellyfin cache after a rename:
+        // If Jellyfin's reported path no longer exists on disk, prefer the real existing path
+        // (either our suggested target path or previously recorded local library_path).
+        let mut effective_path = jf_local_path;
+        let jf_exists = effective_path
+            .as_deref()
+            .map(|p| std::path::Path::new(p).exists())
+            .unwrap_or(false);
+        if !jf_exists {
+            if let Some(sug) = suggested.as_deref() {
+                if std::path::Path::new(sug).exists() {
+                    effective_path = Some(sug.to_string());
+                    compliant = true;
+                }
+            }
+            if !compliant {
+                if let Some(prev) = existing_by_key.get(&(item.tmdb_id, item.media_type.clone())) {
+                    if let Some(prev_path) = prev.library_path.as_deref() {
+                        if std::path::Path::new(prev_path).exists() {
+                            effective_path = Some(prev_path.to_string());
+                            let (prev_ok, _) = audit_existing_naming(
+                                &settings.organizer,
+                                item.tmdb_id,
+                                &item.media_type,
+                                &item.title,
+                                item.original_title.as_deref(),
+                                item.year,
+                                item.is_anime,
+                                Some(prev_path),
+                            );
+                            compliant = prev_ok;
+                        }
+                    }
+                }
+            }
+        }
 
         state
             .db
@@ -764,7 +810,7 @@ async fn sync_jellyfin_library(
                 item.overview.as_deref(),
                 item.is_anime,
                 &item.jellyfin_id,
-                local_path.as_deref(),
+                effective_path.as_deref(),
                 &item.subtitle_status,
                 Some(&item.subtitle_summary),
                 compliant,
@@ -917,8 +963,16 @@ async fn rename_media(
         plan_media_rename_moves(&media, &settings, input.target_path)?;
 
     if input.dry_run {
+        let dst_already_exists = moves
+            .first()
+            .map(|m| std::path::Path::new(&m.to).exists())
+            .unwrap_or(false);
         let message = if source_exists {
             format!("预览完成：将移动 {} 个文件/目录（尚未修改磁盘）", moves.len())
+        } else if dst_already_exists {
+            let _ = state.db.mark_media_renamed(id, &target_str).await;
+            "目标规范路径已存在于磁盘（重命名已完成，等待 Jellyfin 后台扫描更新，已自动修正状态）"
+                .to_string()
         } else {
             format!(
                 "当前主机找不到源路径 `{}`（请检查 Jellyfin 路径前缀映射）",

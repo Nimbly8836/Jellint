@@ -191,11 +191,12 @@ export function LibraryPage() {
     mutationFn: (ids: number[]) => api.batchRenameMedia(ids, false),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
-      setBatchPreview(null)
+      // Keep the dialog open and switch it into the execution result report!
+      setBatchPreview(res)
       setSelectedIds([])
       setBanner({
         ok: res.failed === 0,
-        text: `批量重命名完成：成功 ${res.succeeded} 条，失败/跳过 ${res.failed} 条，已统一通知 Jellyfin 刷新媒体库。`,
+        text: `批量重命名完成：成功 ${res.succeeded} 条，失败/跳过 ${res.failed} 条，已通知 Jellyfin 后台扫描。`,
       })
     },
     onError: (err) => setBanner({ ok: false, text: `批量重命名失败：${err.message}` }),
@@ -856,7 +857,7 @@ export function LibraryPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Batch Rename Preview Dialog */}
+      {/* Batch Rename Preview & Result Dialog */}
       <Dialog
         open={batchPreview !== null}
         onOpenChange={(open) => {
@@ -868,11 +869,14 @@ export function LibraryPage() {
             <>
               <DialogHeader>
                 <DialogTitle>
-                  批量安全整理预览（共 {batchPreview.total} 部）
+                  {batchPreview.dry_run
+                    ? `批量安全整理预览（共 ${batchPreview.total} 部）`
+                    : `批量整理执行结果（共 ${batchPreview.total} 部）`}
                 </DialogTitle>
                 <DialogDescription>
-                  就绪可执行 {batchPreview.succeeded} 部，缺失/不可达 {batchPreview.failed}{" "}
-                  部（执行完后统一刷新一次 Jellyfin）。
+                  {batchPreview.dry_run
+                    ? `就绪可执行 ${batchPreview.succeeded} 部，缺失/不可达 ${batchPreview.failed} 部（执行完后统一通知 Jellyfin 后台扫描）。`
+                    : `成功 ${batchPreview.succeeded} 部，失败/跳过 ${batchPreview.failed} 部。已通知 Jellyfin 后台刷新（Jellyfin 扫库通常需几十秒，期间重复同步不会覆盖新路径）。`}
                 </DialogDescription>
               </DialogHeader>
 
@@ -903,24 +907,30 @@ export function LibraryPage() {
               </ScrollArea>
 
               <DialogFooter>
-                <Button variant="outline" onClick={() => setBatchPreview(null)}>
-                  取消
-                </Button>
-                <Button
-                  disabled={
-                    batchPreview.succeeded === 0 || batchApplyMutation.isPending
-                  }
-                  onClick={() =>
-                    batchApplyMutation.mutate(
-                      batchPreview.items.filter((i) => i.ok).map((i) => i.media_id)
-                    )
-                  }
-                >
-                  <FolderSync data-icon="inline-start" />
-                  {batchApplyMutation.isPending
-                    ? "正在批量执行..."
-                    : `确认批量整理 ${batchPreview.succeeded} 部并刷新 Jellyfin`}
-                </Button>
+                {batchPreview.dry_run ? (
+                  <>
+                    <Button variant="outline" onClick={() => setBatchPreview(null)}>
+                      取消
+                    </Button>
+                    <Button
+                      disabled={
+                        batchPreview.succeeded === 0 || batchApplyMutation.isPending
+                      }
+                      onClick={() =>
+                        batchApplyMutation.mutate(
+                          batchPreview.items.filter((i) => i.ok).map((i) => i.media_id)
+                        )
+                      }
+                    >
+                      <FolderSync data-icon="inline-start" />
+                      {batchApplyMutation.isPending
+                        ? "正在批量执行..."
+                        : `确认批量整理 ${batchPreview.succeeded} 部并刷新 Jellyfin`}
+                    </Button>
+                  </>
+                ) : (
+                  <Button onClick={() => setBatchPreview(null)}>完成并关闭</Button>
+                )}
               </DialogFooter>
             </>
           )}
