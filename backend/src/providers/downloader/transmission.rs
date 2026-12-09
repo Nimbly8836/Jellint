@@ -138,6 +138,75 @@ fn map_transmission_status(code: i64) -> &'static str {
     }
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Resolves Prowlarr/Jackett HTTP download URLs before sending to Transmission:
+/// - Follows HTTP 301/302 redirects cleanly; if it lands on a `magnet:` URI, returns `Ok((Some(magnet), None))`.
+/// - If it returns raw `.torrent` bytes, returns `Ok((None, Some(base64_metainfo)))`.
+async fn resolve_http_torrent_url(url: &str) -> AppResult<(Option<String>, Option<String>)> {
+    let no_redirect = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+
+    let mut current = url.to_string();
+    for _ in 0..6 {
+        let resp = no_redirect.get(&current).send().await?;
+        let status = resp.status();
+        if status.is_redirection() {
+            if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+                if loc.starts_with("magnet:") {
+                    return Ok((Some(loc.to_string()), None));
+                }
+                if loc.starts_with("http://") || loc.starts_with("https://") {
+                    current = loc.to_string();
+                } else if let Ok(base) = reqwest::Url::parse(&current) {
+                    if let Ok(joined) = base.join(loc) {
+                        current = joined.to_string();
+                    }
+                }
+                continue;
+            }
+        }
+
+        if !status.is_success() {
+            return Err(AppError::Upstream(format!(
+                "获取种子文件失败 (HTTP {status}): {current}"
+            )));
+        }
+
+        let bytes = resp.bytes().await?;
+        if bytes.is_empty() {
+            return Err(AppError::Upstream("下载到的种子文件为空".into()));
+        }
+        return Ok((None, Some(encode_base64(&bytes))));
+    }
+
+    Err(AppError::Upstream("种子链接重定向次数过多".into()))
+}
+
 #[async_trait]
 impl DownloadClient for TransmissionClient {
     fn kind(&self) -> &'static str {
@@ -154,9 +223,17 @@ impl DownloadClient for TransmissionClient {
     }
 
     async fn add_torrent(&self, req: AddTorrentRequest) -> AppResult<AddedTorrent> {
-        let mut arguments = json!({
-            "filename": req.filename_or_magnet,
-        });
+        let mut arguments = if req.filename_or_magnet.starts_with("http://")
+            || req.filename_or_magnet.starts_with("https://")
+        {
+            match resolve_http_torrent_url(&req.filename_or_magnet).await? {
+                (Some(magnet), _) => json!({ "filename": magnet }),
+                (_, Some(metainfo)) => json!({ "metainfo": metainfo }),
+                _ => json!({ "filename": req.filename_or_magnet }),
+            }
+        } else {
+            json!({ "filename": req.filename_or_magnet })
+        };
 
         let target_dir = req
             .download_dir
