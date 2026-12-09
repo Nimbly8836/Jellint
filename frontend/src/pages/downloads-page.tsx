@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Download, RefreshCw, Search } from "lucide-react"
 import { useSearchParams } from "react-router-dom"
@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
+import { Switch } from "@/components/ui/switch"
 import {
   Table,
   TableBody,
@@ -38,6 +39,7 @@ export function DownloadsPage() {
   const [tab, setTab] = useState(initialQuery ? "search" : "active")
   const [queryInput, setQueryInput] = useState(initialQuery)
   const [submittedQuery, setSubmittedQuery] = useState(initialQuery)
+  const [showExternal, setShowExternal] = useState(false)
   const [grabMessage, setGrabMessage] = useState<string | null>(null)
   const queryClient = useQueryClient()
 
@@ -46,6 +48,19 @@ export function DownloadsPage() {
     queryFn: api.listDownloads,
     refetchInterval: 10_000,
   })
+
+  const liveByHash = useMemo(
+    () =>
+      new Map(
+        (downloadsQuery.data?.live_torrents ?? []).map((t) => [
+          t.hash.toLowerCase(),
+          t,
+        ])
+      ),
+    [downloadsQuery.data?.live_torrents]
+  )
+  const jellintTasks = downloadsQuery.data?.tasks ?? []
+  const liveTorrents = downloadsQuery.data?.live_torrents ?? []
 
   const releaseSearchQuery = useQuery({
     queryKey: ["release-search", submittedQuery],
@@ -100,7 +115,7 @@ export function DownloadsPage() {
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="active">
-            Transmission 队列 ({downloadsQuery.data?.live_torrents.length ?? 0})
+            我的下载任务 ({jellintTasks.length})
           </TabsTrigger>
           <TabsTrigger value="search">聚合搜种 (Torznab / RSS)</TabsTrigger>
         </TabsList>
@@ -115,12 +130,83 @@ export function DownloadsPage() {
             </Alert>
           )}
           <Card>
-            <CardHeader>
-              <CardTitle>Transmission 实时任务</CardTitle>
-              <CardDescription>每 10 秒自动同步一次，完成后由后台引擎自动硬链接重命名。</CardDescription>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <CardTitle>Jellint 发起的下载任务 ({jellintTasks.length})</CardTitle>
+                <CardDescription>
+                  默认仅显示在这里请求/推送的任务，完成后自动硬链接重命名入库。
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <span>显示 Transmission 外部种子 ({liveTorrents.length})</span>
+                <Switch checked={showExternal} onCheckedChange={setShowExternal} />
+              </div>
             </CardHeader>
             <CardContent>
-              {downloadsQuery.data && downloadsQuery.data.live_torrents.length > 0 ? (
+              {jellintTasks.length > 0 ? (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>名称</TableHead>
+                      <TableHead>状态</TableHead>
+                      <TableHead>进度</TableHead>
+                      <TableHead>体积 / 速度</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {jellintTasks.map((dt) => {
+                      const live = liveByHash.get(dt.torrent_hash.toLowerCase())
+                      const pct = Math.round(
+                        (live ? live.percent_done : dt.progress) * 100
+                      )
+                      return (
+                        <TableRow key={dt.id}>
+                          <TableCell className="max-w-md truncate font-medium">
+                            {dt.raw_title}
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex gap-1">
+                              <Badge variant="outline">{dt.state}</Badge>
+                              {live && <Badge variant="secondary">{live.status}</Badge>}
+                            </div>
+                          </TableCell>
+                          <TableCell className="w-44">
+                            <div className="flex items-center gap-2">
+                              <Progress value={pct} />
+                              <span className="text-xs text-muted-foreground">
+                                {pct}%
+                              </span>
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-muted-foreground">
+                            {live
+                              ? `${formatBytes(live.total_size)} · ${formatBytes(live.rate_download)}/s`
+                              : "-"}
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              ) : (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyTitle>暂无通过 Jellint 发起的下载任务</EmptyTitle>
+                    <EmptyDescription>
+                      切换到「聚合搜种」推送新任务；如需查看 Transmission 原有做种，可打开右上角开关。
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
+            </CardContent>
+          </Card>
+
+          {showExternal && liveTorrents.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Transmission 全部外部种子 ({liveTorrents.length})</CardTitle>
+              </CardHeader>
+              <CardContent>
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -128,11 +214,10 @@ export function DownloadsPage() {
                       <TableHead>状态</TableHead>
                       <TableHead>进度</TableHead>
                       <TableHead>体积</TableHead>
-                      <TableHead>下载速度</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {downloadsQuery.data.live_torrents.map((t) => (
+                    {liveTorrents.map((t) => (
                       <TableRow key={t.hash}>
                         <TableCell className="max-w-md truncate font-medium">
                           {t.name}
@@ -149,25 +234,13 @@ export function DownloadsPage() {
                           </div>
                         </TableCell>
                         <TableCell>{formatBytes(t.total_size)}</TableCell>
-                        <TableCell className="text-muted-foreground">
-                          {formatBytes(t.rate_download)}/s
-                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
                 </Table>
-              ) : (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyTitle>当前无活跃种子</EmptyTitle>
-                    <EmptyDescription>
-                      确认设置页已配置 Transmission RPC 地址，或切换到「聚合搜种」推送新任务。
-                    </EmptyDescription>
-                  </EmptyHeader>
-                </Empty>
-              )}
-            </CardContent>
-          </Card>
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
 
         <TabsContent value="search" className="flex flex-col gap-4 pt-2">

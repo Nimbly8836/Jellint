@@ -500,14 +500,41 @@ impl Database {
     // -----------------------------------------------------------------------
 
     pub async fn start_job(&self, kind: &str, title: &str) -> AppResult<i64> {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let initial_log = format!("[{ts}] 启动任务：{title}");
         let id = sqlx::query_scalar::<_, i64>(
-            "INSERT INTO activity_jobs (kind, title, status, progress) VALUES (?, ?, 'running', 0.1) RETURNING id",
+            "INSERT INTO activity_jobs (kind, title, status, progress, summary, logs)
+             VALUES (?, ?, 'running', 0.05, '准备中...', ?) RETURNING id",
         )
         .bind(kind)
         .bind(title)
+        .bind(initial_log)
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
+    }
+
+    pub async fn update_job_step(
+        &self,
+        id: i64,
+        progress: f64,
+        summary: &str,
+        log_line: &str,
+    ) -> AppResult<()> {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let line = format!("\n[{ts}] {log_line}");
+        sqlx::query(
+            "UPDATE activity_jobs
+             SET progress = ?, summary = ?, logs = logs || ?, updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(progress.clamp(0.0, 1.0))
+        .bind(summary)
+        .bind(line)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn finish_job(
@@ -517,14 +544,22 @@ impl Database {
         summary: Option<&str>,
         error_message: Option<&str>,
     ) -> AppResult<()> {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let tail = match (status, summary, error_message) {
+            ("failed", _, Some(err)) => format!("\n[{ts}] ✗ 任务失败：{err}"),
+            (_, Some(s), _) => format!("\n[{ts}] ✓ {s}"),
+            _ => format!("\n[{ts}] 任务结束 ({status})"),
+        };
         sqlx::query(
             "UPDATE activity_jobs
-             SET status = ?, progress = 1.0, summary = ?, error_message = ?, updated_at = datetime('now')
+             SET status = ?, progress = 1.0, summary = COALESCE(?, summary),
+                 error_message = ?, logs = logs || ?, updated_at = datetime('now')
              WHERE id = ?",
         )
         .bind(status)
         .bind(summary)
         .bind(error_message)
+        .bind(tail)
         .bind(id)
         .execute(&self.pool)
         .await?;

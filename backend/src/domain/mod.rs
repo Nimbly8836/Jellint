@@ -352,6 +352,8 @@ pub struct ActivityJob {
     pub progress: f64,
     pub summary: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub logs: String,
     pub created_at: String,
     pub updated_at: String,
 }

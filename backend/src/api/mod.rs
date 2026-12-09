@@ -170,6 +170,8 @@ pub struct AutoGrabSubtitlesInput {
     pub ids: Option<Vec<i64>>,
     pub min_score: Option<i32>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -185,6 +187,8 @@ pub struct AutoGrabItemResult {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AutoGrabSubtitlesResponse {
+    pub job_id: Option<i64>,
+    pub started_in_background: bool,
     pub min_score: i32,
     pub processed: usize,
     pub downloaded: usize,
@@ -834,6 +838,12 @@ async fn sync_jellyfin_library(
 ) -> AppResult<Json<JellyfinSyncResponse>> {
     let job_id = state.db.start_job("sync", "同步 Jellyfin 已有媒体库").await.ok();
     let settings = state.db.get_app_settings(&state.config).await?;
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(jid, 0.2, "正在向 Jellyfin 拉取电影、剧集与字幕轨道...", "连接 Jellyfin API 拉取媒体目录与媒体流")
+            .await;
+    }
     let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
     let items = match jf
         .fetch_library_catalog(&settings.jellyfin.excluded_library_ids)
@@ -850,6 +860,17 @@ async fn sync_jellyfin_library(
             return Err(err);
         }
     };
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                0.65,
+                &format!("拉取到 {} 部作品，正在体检字幕与命名规范...", items.len()),
+                &format!("已获取 {} 部作品，开始对比本地磁盘路径并写入 SQLite", items.len()),
+            )
+            .await;
+    }
 
     let mut movies = 0usize;
     let mut series = 0usize;
@@ -1328,12 +1349,23 @@ async fn batch_rename_media(
         return Err(AppError::BadRequest("请至少选择一条媒体记录".into()));
     }
 
+    let job_id = if !input.dry_run {
+        state
+            .db
+            .start_job("organize", &format!("批量整理 {} 部媒体", input.ids.len()))
+            .await
+            .ok()
+    } else {
+        None
+    };
+
     let settings = state.db.get_app_settings(&state.config).await?;
+    let total_req = input.ids.len().max(1);
     let mut items = Vec::with_capacity(input.ids.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
 
-    for id in input.ids {
+    for (idx, id) in input.ids.into_iter().enumerate() {
         let Some(media) = state.db.get_media(id).await? else {
             failed += 1;
             items.push(BatchRenameItemResult {
@@ -1422,6 +1454,18 @@ async fn batch_rename_media(
             Ok(()) => {
                 state.db.mark_media_renamed(id, &target_str).await?;
                 succeeded += 1;
+                if let Some(jid) = job_id {
+                    let pct = (idx + 1) as f64 / total_req as f64;
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct,
+                            &format!("整理中 ({}/{total_req})：{}", idx + 1, media.title),
+                            &format!("({}/{total_req}) ✓ {}：移动 {} 个文件", idx + 1, media.title, moves.len()),
+                        )
+                        .await;
+                }
                 items.push(BatchRenameItemResult {
                     media_id: id,
                     title: media.title,
@@ -1437,6 +1481,18 @@ async fn batch_rename_media(
             }
             Err(err) => {
                 failed += 1;
+                if let Some(jid) = job_id {
+                    let pct = (idx + 1) as f64 / total_req as f64;
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct,
+                            &format!("整理中 ({}/{total_req})：{} 失败", idx + 1, media.title),
+                            &format!("({}/{total_req}) ✗ {}：{}", idx + 1, media.title, err),
+                        )
+                        .await;
+                }
                 items.push(BatchRenameItemResult {
                     media_id: id,
                     title: media.title,
@@ -1458,23 +1514,16 @@ async fn batch_rename_media(
         let _ = jf.refresh_library().await;
     }
 
-    if !input.dry_run {
-        if let Ok(jid) = state
+    if let Some(jid) = job_id {
+        let _ = state
             .db
-            .start_job("organize", &format!("批量整理 {} 部媒体", items.len()))
-            .await
-        {
-            let status = if failed == 0 { "completed" } else { "completed" };
-            let _ = state
-                .db
-                .finish_job(
-                    jid,
-                    status,
-                    Some(&format!("成功 {} 部，失败/跳过 {} 部", succeeded, failed)),
-                    None,
-                )
-                .await;
-        }
+            .finish_job(
+                jid,
+                "completed",
+                Some(&format!("成功 {} 部，失败/跳过 {} 部", succeeded, failed)),
+                None,
+            )
+            .await;
     }
 
     Ok(Json(BatchRenameMediaResponse {
@@ -1660,6 +1709,7 @@ async fn download_subtitle(
 }
 
 /// Automatically searches and downloads the best subtitle meeting `min_score` for missing-subtitle media items.
+/// Set `background: true` to launch immediately and stream live progress/logs to `activity_jobs`.
 #[utoipa::path(post, path = "/api/subtitles/auto-grab", request_body = AutoGrabSubtitlesInput, responses((status = 200, body = AutoGrabSubtitlesResponse)))]
 async fn auto_grab_subtitles(
     State(state): State<AppState>,
@@ -1667,13 +1717,41 @@ async fn auto_grab_subtitles(
 ) -> AppResult<Json<AutoGrabSubtitlesResponse>> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let min_score = input.min_score.unwrap_or(settings.subtitles.min_auto_score);
-    let limit = input.limit.unwrap_or(15).clamp(1, 50);
-
     let job_id = state
         .db
         .start_job("subtitle", &format!("自动抓取缺失字幕 (≥{min_score}分)"))
         .await
         .ok();
+
+    if input.background {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let _ = execute_auto_grab_subtitles(state_bg, input, job_id).await;
+        });
+        return Ok(Json(AutoGrabSubtitlesResponse {
+            job_id,
+            started_in_background: true,
+            min_score,
+            processed: 0,
+            downloaded: 0,
+            skipped: 0,
+            failed: 0,
+            items: vec![],
+        }));
+    }
+
+    let res = execute_auto_grab_subtitles(state, input, job_id).await?;
+    Ok(Json(res))
+}
+
+async fn execute_auto_grab_subtitles(
+    state: AppState,
+    input: AutoGrabSubtitlesInput,
+    job_id: Option<i64>,
+) -> AppResult<AutoGrabSubtitlesResponse> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let min_score = input.min_score.unwrap_or(settings.subtitles.min_auto_score);
+    let limit = input.limit.unwrap_or(15).clamp(1, 50);
 
     let all_media = state.db.list_media().await?;
     let targets: Vec<MediaItem> = if let Some(ids) = input.ids.filter(|v| !v.is_empty()) {
@@ -1691,14 +1769,41 @@ async fn auto_grab_subtitles(
             .collect()
     };
 
-    let mut items = Vec::with_capacity(targets.len());
+    let total_targets = targets.len();
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                0.08,
+                &format!("共待检 {total_targets} 部缺中字作品（阈值 ≥{min_score} 分）"),
+                &format!("筛选出 {total_targets} 部待处理作品，最低分数阈值 {min_score}"),
+            )
+            .await;
+    }
+
+    let mut items = Vec::with_capacity(total_targets);
     let mut downloaded = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
-    for media in targets {
+    for (idx, media) in targets.into_iter().enumerate() {
+        let step_num = idx + 1;
+        let pct = (step_num as f64) / (total_targets.max(1) as f64);
+
         if settings.subtitles.skip_if_embedded_chinese && media.subtitle_status == "embedded" {
             skipped += 1;
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct,
+                        &format!("({step_num}/{total_targets}) 跳过《{}》（已有内封中字）", media.title),
+                        &format!("({step_num}/{total_targets}) 跳过《{}》：已有内封中字", media.title),
+                    )
+                    .await;
+            }
             items.push(AutoGrabItemResult {
                 media_id: media.id,
                 title: media.title,
@@ -1732,6 +1837,17 @@ async fn auto_grab_subtitles(
         ));
         if !local_path.exists() {
             skipped += 1;
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct,
+                        &format!("({step_num}/{total_targets}) 跳过《{}》（路径不存在）", media.title),
+                        &format!("({step_num}/{total_targets}) 跳过《{}》：本机未找到 {}", media.title, local_path.display()),
+                    )
+                    .await;
+            }
             items.push(AutoGrabItemResult {
                 media_id: media.id,
                 title: media.title,
@@ -1749,6 +1865,19 @@ async fn auto_grab_subtitles(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| media.title.clone());
+
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    ((idx as f64) + 0.3) / (total_targets.max(1) as f64),
+                    &format!("({step_num}/{total_targets}) 正在搜索《{}》字幕...", media.title),
+                    &format!("({step_num}/{total_targets}) 搜索《{}》（关键词：{search_title}）", media.title),
+                )
+                .await;
+        }
+
         let query = SubtitleSearchQuery {
             tmdb_id: Some(media.tmdb_id),
             title: search_title,
@@ -1760,7 +1889,8 @@ async fn auto_grab_subtitles(
         let assrt = AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token.clone());
         let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
         let tosho = AnimeToshoProvider::new(state.http.clone());
-        let (r1, r2, r3) = tokio::join!(assrt.search(&query), subdl.search(&query), tosho.search(&query));
+        let (r1, r2, r3) =
+            tokio::join!(assrt.search(&query), subdl.search(&query), tosho.search(&query));
 
         let mut candidates = Vec::new();
         for r in [r1, r2, r3].into_iter().flatten() {
@@ -1768,20 +1898,54 @@ async fn auto_grab_subtitles(
         }
         candidates.sort_by(|a, b| b.score.cmp(&a.score));
 
+        let top_score = candidates.first().map(|c| c.score);
         let best = candidates.into_iter().find(|c| c.score >= min_score);
         let Some(candidate) = best else {
             skipped += 1;
+            let msg = match top_score {
+                Some(s) => format!("最高仅 {s} 分，低于阈值 {min_score}"),
+                None => "各字幕源均未搜到候选".to_string(),
+            };
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct,
+                        &format!("({step_num}/{total_targets}) 跳过《{}》：{msg}", media.title),
+                        &format!("({step_num}/{total_targets}) 跳过《{}》：{msg}", media.title),
+                    )
+                    .await;
+            }
             items.push(AutoGrabItemResult {
                 media_id: media.id,
                 title: media.title,
                 status: "skipped".into(),
                 provider: None,
-                score: None,
+                score: top_score,
                 saved_path: None,
-                message: format!("未找到 >= {min_score} 分的候选字幕"),
+                message: msg,
             });
             continue;
         };
+
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    ((idx as f64) + 0.65) / (total_targets.max(1) as f64),
+                    &format!(
+                        "({step_num}/{total_targets}) 命中 [{} · {}分]，正在下载《{}》字幕...",
+                        candidate.provider, candidate.score, media.title
+                    ),
+                    &format!(
+                        "({step_num}/{total_targets}) 命中 {} ({}分)：{}，开始下载",
+                        candidate.provider, candidate.score, candidate.filename
+                    ),
+                )
+                .await;
+        }
 
         let dl_res = match candidate.provider.as_str() {
             "assrt" => assrt.download(&candidate).await,
@@ -1818,6 +1982,17 @@ async fn auto_grab_subtitles(
 
                 if let Err(err) = std::fs::write(&target_path, &sub_bytes) {
                     failed += 1;
+                    if let Some(jid) = job_id {
+                        let _ = state
+                            .db
+                            .update_job_step(
+                                jid,
+                                pct,
+                                &format!("({step_num}/{total_targets}) 写入失败：{}", media.title),
+                                &format!("({step_num}/{total_targets}) ✗ 写入失败：{err}"),
+                            )
+                            .await;
+                    }
                     items.push(AutoGrabItemResult {
                         media_id: media.id,
                         title: media.title,
@@ -1844,6 +2019,17 @@ async fn auto_grab_subtitles(
                 .await;
 
                 downloaded += 1;
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct,
+                            &format!("({step_num}/{total_targets}) 已下载《{}》字幕", media.title),
+                            &format!("({step_num}/{total_targets}) ✓ 已保存：{saved_str}"),
+                        )
+                        .await;
+                }
                 items.push(AutoGrabItemResult {
                     media_id: media.id,
                     title: media.title,
@@ -1856,6 +2042,17 @@ async fn auto_grab_subtitles(
             }
             Err(err) => {
                 failed += 1;
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct,
+                            &format!("({step_num}/{total_targets}) 下载失败：{}", media.title),
+                            &format!("({step_num}/{total_targets}) ✗ 《{}》下载失败：{err}", media.title),
+                        )
+                        .await;
+                }
                 items.push(AutoGrabItemResult {
                     media_id: media.id,
                     title: media.title,
@@ -1892,14 +2089,16 @@ async fn auto_grab_subtitles(
             .await;
     }
 
-    Ok(Json(AutoGrabSubtitlesResponse {
+    Ok(AutoGrabSubtitlesResponse {
+        job_id,
+        started_in_background: false,
         min_score,
         processed: items.len(),
         downloaded,
         skipped,
         failed,
         items,
-    }))
+    })
 }
 
 #[utoipa::path(post, path = "/api/subtitles/translate", request_body = TranslateSubtitleInput, responses((status = 200, body = TranslateSubtitleResponse)))]
@@ -1945,6 +2144,18 @@ async fn translate_subtitle(
         .await
         .ok();
 
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                0.1,
+                "正在用 ffmpeg 提取并清洗内封文本字幕...",
+                &format!("开始处理视频：{}", video_path.display()),
+            )
+            .await;
+    }
+
     let mut cues = match extract_embedded_text_cues(&video_path) {
         Ok(c) => c,
         Err(err) => {
@@ -1957,9 +2168,33 @@ async fn translate_subtitle(
             return Err(err);
         }
     };
+    let total_batches = cues.len().div_ceil(40).max(1);
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                0.2,
+                &format!("清洗出 {} 条有效对白，分 {} 批 LLM 翻译...", cues.len(), total_batches),
+                &format!("ASS 清洗完成：共 {} 条对白，分 {} 批调用 {}", cues.len(), total_batches, settings.subtitles.llm_model),
+            )
+            .await;
+    }
     let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone());
 
-    for chunk in cues.chunks_mut(40) {
+    for (batch_idx, chunk) in cues.chunks_mut(40).enumerate() {
+        if let Some(jid) = job_id {
+            let pct = 0.2 + 0.75 * ((batch_idx + 1) as f64 / total_batches as f64);
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    pct,
+                    &format!("正在 LLM 翻译第 {}/{total_batches} 批...", batch_idx + 1),
+                    &format!("翻译第 {}/{total_batches} 批 ({} 条对白)", batch_idx + 1, chunk.len()),
+                )
+                .await;
+        }
         if let Err(err) = translator.translate_batch(&media.title, chunk).await {
             if let Some(jid) = job_id {
                 let _ = state

@@ -246,6 +246,7 @@ export interface ActivityJob {
   progress: number
   summary: string | null
   error_message: string | null
+  logs: string
   created_at: string
   updated_at: string
 }
@@ -294,6 +295,8 @@ export interface AutoGrabItemResult {
 }
 
 export interface AutoGrabSubtitlesResponse {
+  job_id?: number | null
+  started_in_background?: boolean
   min_score: number
   processed: number
   downloaded: number
@@ -435,6 +438,7 @@ export const api = {
     ids?: number[]
     min_score?: number
     limit?: number
+    background?: boolean
   }) =>
     request<AutoGrabSubtitlesResponse>("/api/subtitles/auto-grab", {
       method: "POST",

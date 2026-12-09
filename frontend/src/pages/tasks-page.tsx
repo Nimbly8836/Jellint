@@ -1,7 +1,9 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Activity,
+  ChevronDown,
+  ChevronRight,
   Download,
   RefreshCw,
   Subtitles,
@@ -25,6 +27,8 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty"
 import { Progress } from "@/components/ui/progress"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import { Switch } from "@/components/ui/switch"
 import {
   Table,
   TableBody,
@@ -34,7 +38,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { api, formatBytes } from "@/lib/api"
+import { api, formatBytes, type ActivityJob } from "@/lib/api"
 
 type JobKindFilter = "all" | "subtitle" | "download" | "organize" | "sync"
 
@@ -66,15 +70,68 @@ function jobStatusBadge(status: string) {
   }
 }
 
+function JobLogCard({
+  job,
+  expanded,
+  onToggle,
+}: {
+  job: ActivityJob
+  expanded: boolean
+  onToggle: () => void
+}) {
+  const pct = Math.round((job.progress ?? 0) * 100)
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border p-3">
+      <div
+        className="flex cursor-pointer flex-wrap items-center justify-between gap-2"
+        onClick={onToggle}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {expanded ? (
+            <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+          )}
+          {jobKindLabel(job.kind)}
+          <span className="truncate text-sm font-medium">{job.title}</span>
+          {jobStatusBadge(job.status)}
+        </div>
+        <span className="text-xs text-muted-foreground">{job.updated_at}</span>
+      </div>
+
+      <div className="flex items-center gap-3 pl-6">
+        <Progress value={pct} className="max-w-xs" />
+        <span className="text-xs font-medium">{pct}%</span>
+        <span className="truncate text-xs text-muted-foreground">
+          {job.error_message || job.summary || "等待执行..."}
+        </span>
+      </div>
+
+      {expanded && (
+        <ScrollArea className="mt-1 ml-6 max-h-56 rounded-md border bg-muted/40 p-2.5">
+          <pre className="whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-foreground">
+            {job.logs || "(暂无详细日志)"}
+          </pre>
+        </ScrollArea>
+      )}
+    </div>
+  )
+}
+
 export function TasksPage() {
   const [kindFilter, setKindFilter] = useState<JobKindFilter>("all")
+  const [showExternalTorrents, setShowExternalTorrents] = useState(false)
+  const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({})
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const queryClient = useQueryClient()
 
   const tasksQuery = useQuery({
     queryKey: ["tasks"],
     queryFn: api.getTasks,
-    refetchInterval: 5_000,
+    refetchInterval: (query) => {
+      const hasRunning = query.state.data?.jobs.some((j) => j.status === "running")
+      return hasRunning ? 2_000 : 5_000
+    },
   })
 
   const clearMutation = useMutation({
@@ -86,16 +143,18 @@ export function TasksPage() {
   })
 
   const autoGrabMutation = useMutation({
-    mutationFn: () => api.autoGrabSubtitles({ limit: 15 }),
+    mutationFn: () => api.autoGrabSubtitles({ limit: 15, background: true }),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
-      queryClient.invalidateQueries({ queryKey: ["media"] })
+      if (res.job_id) {
+        setExpandedIds((prev) => ({ ...prev, [res.job_id!]: true }))
+      }
       setNotice({
-        ok: res.failed === 0,
-        text: `自动抓字幕完成（阈值 ≥${res.min_score} 分）：下载 ${res.downloaded} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
+        ok: true,
+        text: `已启动后台自动抓字幕任务（阈值 ≥${res.min_score} 分），下方将实时滚动每一步进度与日志。`,
       })
     },
-    onError: (err) => setNotice({ ok: false, text: `自动抓字幕失败：${err.message}` }),
+    onError: (err) => setNotice({ ok: false, text: `启动自动抓字幕失败：${err.message}` }),
   })
 
   const data = tasksQuery.data
@@ -103,10 +162,24 @@ export function TasksPage() {
   const downloadTasks = data?.download_tasks ?? []
   const jobs = data?.jobs ?? []
 
+  const liveByHash = useMemo(
+    () => new Map(liveTorrents.map((t) => [t.hash.toLowerCase(), t])),
+    [liveTorrents]
+  )
+
   const subtitleJobs = jobs.filter((j) => j.kind === "subtitle")
   const runningJobs = jobs.filter((j) => j.status === "running")
   const filteredJobs =
     kindFilter === "all" ? jobs : jobs.filter((j) => j.kind === kindFilter)
+
+  function isJobExpanded(job: ActivityJob) {
+    if (job.id in expandedIds) return expandedIds[job.id]
+    return job.status === "running"
+  }
+
+  function toggleJob(id: number, current: boolean) {
+    setExpandedIds((prev) => ({ ...prev, [id]: !current }))
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -114,7 +187,7 @@ export function TasksPage() {
         <div className="flex flex-col gap-1">
           <h1 className="text-2xl font-semibold tracking-tight">任务中心</h1>
           <p className="text-sm text-muted-foreground">
-            统一监控 Transmission 实时下载、Jellint 下载追踪、字幕自动抓取 / LLM 翻译及媒体整理任务（每 5 秒自动刷新）。
+            实时查看正在干什么：下载页默认仅展示你在 Jellint 中发起的任务；字幕/整理/同步任务自动展开实时进度条和逐行日志。
           </p>
         </div>
 
@@ -125,7 +198,7 @@ export function TasksPage() {
             onClick={() => autoGrabMutation.mutate()}
           >
             <Subtitles data-icon="inline-start" />
-            {autoGrabMutation.isPending ? "抓取中..." : "立即执行自动抓字幕"}
+            {autoGrabMutation.isPending ? "启动中..." : "立即执行自动抓字幕"}
           </Button>
           <Button
             variant="outline"
@@ -162,13 +235,13 @@ export function TasksPage() {
       <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Transmission 活跃种子</CardDescription>
-            <CardTitle className="text-2xl">{liveTorrents.length}</CardTitle>
+            <CardDescription>正在运行中任务</CardDescription>
+            <CardTitle className="text-2xl">{runningJobs.length}</CardTitle>
           </CardHeader>
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>下载追踪记录</CardDescription>
+            <CardDescription>Jellint 下载任务</CardDescription>
             <CardTitle className="text-2xl">{downloadTasks.length}</CardTitle>
           </CardHeader>
         </Card>
@@ -180,17 +253,19 @@ export function TasksPage() {
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>当前运行中任务</CardDescription>
-            <CardTitle className="text-2xl">{runningJobs.length}</CardTitle>
+            <CardDescription>全部任务日志</CardDescription>
+            <CardTitle className="text-2xl">{jobs.length}</CardTitle>
           </CardHeader>
         </Card>
       </div>
 
       <Tabs defaultValue="all">
         <TabsList>
-          <TabsTrigger value="all">全部任务流 ({jobs.length})</TabsTrigger>
+          <TabsTrigger value="all">
+            全部任务流 ({jobs.length})
+          </TabsTrigger>
           <TabsTrigger value="downloads">
-            下载任务 ({liveTorrents.length} / {downloadTasks.length})
+            下载任务 ({downloadTasks.length})
           </TabsTrigger>
           <TabsTrigger value="subtitles">
             字幕任务 ({subtitleJobs.length})
@@ -221,47 +296,30 @@ export function TasksPage() {
 
           <Card>
             <CardHeader>
-              <CardTitle>近期任务执行日志</CardTitle>
+              <CardTitle>实时任务进度与执行日志</CardTitle>
               <CardDescription>
-                记录最近 100 条字幕抓取/翻译、下载推送、批量整理和 Jellyfin 同步任务。
+                运行中的任务会自动展开实时日志（每 2 秒刷新），点击任意历史任务可展开完整步骤详情。
               </CardDescription>
             </CardHeader>
-            <CardContent>
+            <CardContent className="flex flex-col gap-3">
               {filteredJobs.length > 0 ? (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>类型</TableHead>
-                      <TableHead>任务名称</TableHead>
-                      <TableHead>状态</TableHead>
-                      <TableHead>详情 / 报错</TableHead>
-                      <TableHead>更新时间</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredJobs.map((job) => (
-                      <TableRow key={job.id}>
-                        <TableCell>{jobKindLabel(job.kind)}</TableCell>
-                        <TableCell className="max-w-xs truncate font-medium">
-                          {job.title}
-                        </TableCell>
-                        <TableCell>{jobStatusBadge(job.status)}</TableCell>
-                        <TableCell className="max-w-md break-all text-xs text-muted-foreground">
-                          {job.error_message || job.summary || "-"}
-                        </TableCell>
-                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                          {job.updated_at}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                filteredJobs.map((job) => {
+                  const exp = isJobExpanded(job)
+                  return (
+                    <JobLogCard
+                      key={job.id}
+                      job={job}
+                      expanded={exp}
+                      onToggle={() => toggleJob(job.id, exp)}
+                    />
+                  )
+                })
               ) : (
                 <Empty>
                   <EmptyHeader>
                     <EmptyTitle>暂无任务记录</EmptyTitle>
                     <EmptyDescription>
-                      触发一次同步、字幕抓取、整理重命名或推种后，状态与日志会实时出现在这里。
+                      点击右上角「立即执行自动抓字幕」，或进行同步/整理/下载，即可实时查看每一步在干什么。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
@@ -272,15 +330,96 @@ export function TasksPage() {
 
         <TabsContent value="downloads" className="flex flex-col gap-4 pt-2">
           <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Download className="size-4" />
-                Transmission 实时种子 ({liveTorrents.length})
-              </CardTitle>
-              <CardDescription>直接从 Transmission RPC 读取的实时进度与速率。</CardDescription>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <CardTitle className="flex items-center gap-2">
+                  <Download className="size-4" />
+                  Jellint 请求的下载任务 ({downloadTasks.length})
+                </CardTitle>
+                <CardDescription>
+                  仅展示你在 Jellint 中发起的下载，实时合并 Transmission 的下载进度、速率与后续硬链接整理状态。
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <span>显示 Transmission 全部外部种子 ({liveTorrents.length})</span>
+                <Switch
+                  checked={showExternalTorrents}
+                  onCheckedChange={setShowExternalTorrents}
+                />
+              </div>
             </CardHeader>
             <CardContent>
-              {liveTorrents.length > 0 ? (
+              {downloadTasks.length > 0 ? (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>名称</TableHead>
+                      <TableHead>Jellint 状态</TableHead>
+                      <TableHead>实时进度</TableHead>
+                      <TableHead>大小 / 速率</TableHead>
+                      <TableHead>错误信息</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {downloadTasks.map((dt) => {
+                      const live = liveByHash.get(dt.torrent_hash.toLowerCase())
+                      const pct = Math.round(
+                        (live ? live.percent_done : dt.progress) * 100
+                      )
+                      return (
+                        <TableRow key={dt.id}>
+                          <TableCell className="max-w-md truncate font-medium">
+                            {dt.raw_title}
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex gap-1">
+                              <Badge variant="outline">{dt.state}</Badge>
+                              {live && <Badge variant="secondary">{live.status}</Badge>}
+                            </div>
+                          </TableCell>
+                          <TableCell className="w-44">
+                            <div className="flex items-center gap-2">
+                              <Progress value={pct} />
+                              <span className="text-xs text-muted-foreground">
+                                {pct}%
+                              </span>
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {live
+                              ? `${formatBytes(live.total_size)} · ↓ ${formatBytes(live.rate_download)}/s`
+                              : "-"}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {dt.error_message || "-"}
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              ) : (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyTitle>暂无通过 Jellint 发起的下载任务</EmptyTitle>
+                    <EmptyDescription>
+                      前往「发现」或「下载与搜种」推送新种子后，任务和实时进度会集中显示在这里。
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
+            </CardContent>
+          </Card>
+
+          {showExternalTorrents && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Transmission 全部外部种子 ({liveTorrents.length})</CardTitle>
+                <CardDescription>
+                  包含不是通过 Jellint 发起的原有做种/下载任务。
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -288,7 +427,7 @@ export function TasksPage() {
                       <TableHead>状态</TableHead>
                       <TableHead>进度</TableHead>
                       <TableHead>大小</TableHead>
-                      <TableHead>下载 / 上传</TableHead>
+                      <TableHead>速率</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -300,7 +439,7 @@ export function TasksPage() {
                         <TableCell>
                           <Badge variant="secondary">{t.status}</Badge>
                         </TableCell>
-                        <TableCell className="w-44">
+                        <TableCell className="w-40">
                           <div className="flex items-center gap-2">
                             <Progress value={Math.round(t.percent_done * 100)} />
                             <span className="text-xs text-muted-foreground">
@@ -310,76 +449,15 @@ export function TasksPage() {
                         </TableCell>
                         <TableCell>{formatBytes(t.total_size)}</TableCell>
                         <TableCell className="text-xs text-muted-foreground">
-                          ↓ {formatBytes(t.rate_download)}/s · ↑ {formatBytes(t.rate_upload)}/s
+                          ↓ {formatBytes(t.rate_download)}/s
                         </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
                 </Table>
-              ) : (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyTitle>Transmission 中暂无种子</EmptyTitle>
-                    <EmptyDescription>
-                      在「下载与搜种」推送新任务，或检查上方 Transmission 连接状态。
-                    </EmptyDescription>
-                  </EmptyHeader>
-                </Empty>
-              )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Jellint 哈希绑定追踪 ({downloadTasks.length})</CardTitle>
-              <CardDescription>
-                由 Jellint 推送的下载任务会记录 torrent_hash 与目标媒体的绑定，完成后自动硬链接入库。
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {downloadTasks.length > 0 ? (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>任务名称</TableHead>
-                      <TableHead>状态</TableHead>
-                      <TableHead>进度</TableHead>
-                      <TableHead>Hash</TableHead>
-                      <TableHead>错误信息</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {downloadTasks.map((dt) => (
-                      <TableRow key={dt.id}>
-                        <TableCell className="max-w-md truncate font-medium">
-                          {dt.raw_title}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline">{dt.state}</Badge>
-                        </TableCell>
-                        <TableCell>{Math.round(dt.progress * 100)}%</TableCell>
-                        <TableCell className="font-mono text-xs text-muted-foreground">
-                          {dt.torrent_hash.slice(0, 10)}
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground">
-                          {dt.error_message || "-"}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              ) : (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyTitle>暂无 Jellint 推送记录</EmptyTitle>
-                    <EmptyDescription>
-                      通过「下载与搜种」一键推送给 Transmission 的任务会在这里持久追踪。
-                    </EmptyDescription>
-                  </EmptyHeader>
-                </Empty>
-              )}
-            </CardContent>
-          </Card>
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
 
         <TabsContent value="subtitles" className="pt-2">
@@ -387,44 +465,31 @@ export function TasksPage() {
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 <Subtitles className="size-4" />
-                字幕抓取与 LLM 翻译任务 ({subtitleJobs.length})
+                字幕任务实时进度与日志 ({subtitleJobs.length})
               </CardTitle>
               <CardDescription>
-                包含手动下载字幕、定时/一键自动抓取（按分数阈值）以及内置 LLM 双语 ASS 翻译记录。
+                可看到正在搜哪部影片、命中哪个字幕源、多少分、保存到哪条路径或跳过原因。
               </CardDescription>
             </CardHeader>
-            <CardContent>
+            <CardContent className="flex flex-col gap-3">
               {subtitleJobs.length > 0 ? (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>任务名称</TableHead>
-                      <TableHead>状态</TableHead>
-                      <TableHead>结果 / 保存路径</TableHead>
-                      <TableHead>时间</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {subtitleJobs.map((job) => (
-                      <TableRow key={job.id}>
-                        <TableCell className="font-medium">{job.title}</TableCell>
-                        <TableCell>{jobStatusBadge(job.status)}</TableCell>
-                        <TableCell className="max-w-md break-all font-mono text-xs text-muted-foreground">
-                          {job.error_message || job.summary || "-"}
-                        </TableCell>
-                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                          {job.updated_at}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                subtitleJobs.map((job) => {
+                  const exp = isJobExpanded(job)
+                  return (
+                    <JobLogCard
+                      key={job.id}
+                      job={job}
+                      expanded={exp}
+                      onToggle={() => toggleJob(job.id, exp)}
+                    />
+                  )
+                })
               ) : (
                 <Empty>
                   <EmptyHeader>
                     <EmptyTitle>暂无字幕任务记录</EmptyTitle>
                     <EmptyDescription>
-                      点击右上角「立即执行自动抓字幕」，或在「媒体库与字幕」中下载/翻译字幕即可查看记录。
+                      点右上角「立即执行自动抓字幕」，或在「媒体库与字幕」中下载/翻译字幕即可看到实时日志。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
