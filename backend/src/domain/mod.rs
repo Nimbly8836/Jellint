@@ -229,6 +229,12 @@ pub struct MediaItem {
     pub search_aliases_json: String,
     pub profile_id: Option<i64>,
     pub library_path: Option<String>,
+    #[serde(default)]
+    pub subtitle_status: String, // "embedded" | "external" | "llm" | "missing" | "unknown"
+    pub subtitle_summary: Option<String>,
+    #[serde(default)]
+    pub naming_compliant: bool,
+    pub suggested_path: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

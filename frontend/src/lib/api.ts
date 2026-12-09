@@ -69,6 +69,8 @@ export interface TmdbSummary {
   release_date: string | null
   vote_average: number
   is_anime: boolean
+  in_library?: boolean
+  library_status?: string | null
 }
 
 export interface Indexer {
@@ -134,6 +136,31 @@ export interface MediaItem {
   status: string
   jellyfin_item_id: string | null
   library_path: string | null
+  subtitle_status: string
+  subtitle_summary: string | null
+  naming_compliant: boolean
+  suggested_path: string | null
+}
+
+export interface JellyfinSyncResponse {
+  total_synced: number
+  movies: number
+  series: number
+  missing_subtitles: number
+  needs_rename: number
+}
+
+export interface RenameMoveItem {
+  from: string
+  to: string
+}
+
+export interface RenameMediaResponse {
+  dry_run: boolean
+  executed: boolean
+  source_exists: boolean
+  moves: RenameMoveItem[]
+  message: string
 }
 
 export interface MediaRequest {
@@ -226,9 +253,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(settings),
     }),
-  testConnection: (service: "tmdb" | "jellyfin" | "transmission" | "llm") =>
+  testConnection: (
+    service: "tmdb" | "jellyfin" | "transmission" | "llm",
+    settings?: AppSettings
+  ) =>
     request<ConnectionTestResponse>(`/api/settings/test/${service}`, {
       method: "POST",
+      body: settings ? JSON.stringify(settings) : undefined,
     }),
   discoverTrending: (mediaType = "all", page = 1) =>
     request<TmdbSummary[]>(
@@ -249,6 +280,15 @@ export const api = {
   searchReleases: (q: string) =>
     request<ReleaseCandidate[]>(`/api/search/releases?q=${encodeURIComponent(q)}`),
   listMedia: () => request<MediaItem[]>("/api/media"),
+  syncJellyfin: () =>
+    request<JellyfinSyncResponse>("/api/jellyfin/sync", {
+      method: "POST",
+    }),
+  renameMedia: (id: number, dry_run: boolean, target_path?: string) =>
+    request<RenameMediaResponse>(`/api/media/${id}/rename`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run, target_path }),
+    }),
   listRequests: () => request<MediaRequest[]>("/api/requests"),
   createRequest: (payload: {
     tmdb_id: number

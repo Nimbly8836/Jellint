@@ -252,6 +252,88 @@ impl Database {
         Ok(item)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_jellyfin_media(
+        &self,
+        tmdb_id: i64,
+        media_type: &str,
+        title: &str,
+        original_title: Option<&str>,
+        year: Option<i64>,
+        overview: Option<&str>,
+        is_anime: bool,
+        jellyfin_item_id: &str,
+        library_path: Option<&str>,
+        subtitle_status: &str,
+        subtitle_summary: Option<&str>,
+        naming_compliant: bool,
+        suggested_path: Option<&str>,
+    ) -> AppResult<MediaItem> {
+        sqlx::query(
+            "INSERT INTO media_items
+                (tmdb_id, media_type, title, original_title, year, overview, is_anime, status,
+                 jellyfin_item_id, library_path, subtitle_status, subtitle_summary, naming_compliant, suggested_path)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
+                title = excluded.title,
+                original_title = COALESCE(excluded.original_title, media_items.original_title),
+                year = COALESCE(excluded.year, media_items.year),
+                overview = COALESCE(excluded.overview, media_items.overview),
+                is_anime = excluded.is_anime,
+                status = 'available',
+                jellyfin_item_id = excluded.jellyfin_item_id,
+                library_path = excluded.library_path,
+                subtitle_status = excluded.subtitle_status,
+                subtitle_summary = excluded.subtitle_summary,
+                naming_compliant = excluded.naming_compliant,
+                suggested_path = excluded.suggested_path,
+                updated_at = datetime('now')",
+        )
+        .bind(tmdb_id)
+        .bind(media_type)
+        .bind(title)
+        .bind(original_title)
+        .bind(year)
+        .bind(overview)
+        .bind(is_anime)
+        .bind(jellyfin_item_id)
+        .bind(library_path)
+        .bind(subtitle_status)
+        .bind(subtitle_summary)
+        .bind(naming_compliant)
+        .bind(suggested_path)
+        .execute(&self.pool)
+        .await?;
+
+        let item = sqlx::query_as::<_, MediaItem>(
+            "SELECT * FROM media_items WHERE tmdb_id = ? AND media_type = ?",
+        )
+        .bind(tmdb_id)
+        .bind(media_type)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(item)
+    }
+
+    pub async fn mark_media_renamed(&self, id: i64, new_path: &str) -> AppResult<MediaItem> {
+        sqlx::query(
+            "UPDATE media_items
+             SET library_path = ?, naming_compliant = 1, suggested_path = ?, updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(new_path)
+        .bind(new_path)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        let item = sqlx::query_as::<_, MediaItem>("SELECT * FROM media_items WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(item)
+    }
+
     pub async fn list_seasons(&self, media_id: i64) -> AppResult<Vec<Season>> {
         let rows = sqlx::query_as::<_, Season>(
             "SELECT * FROM seasons WHERE media_id = ? ORDER BY season_number ASC",

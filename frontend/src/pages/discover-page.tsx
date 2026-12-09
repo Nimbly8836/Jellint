@@ -153,7 +153,7 @@ export function DiscoverPage() {
                       <Film className="size-8" />
                     </div>
                   )}
-                  <div className="absolute top-2 left-2 flex gap-1">
+                  <div className="absolute top-2 left-2 flex flex-wrap gap-1">
                     <Badge variant="secondary">
                       {item.media_type === "movie" ? "电影" : "剧集"}
                     </Badge>
@@ -161,6 +161,11 @@ export function DiscoverPage() {
                       <Badge variant="default">
                         <Sparkles data-icon="inline-start" />
                         日漫
+                      </Badge>
+                    )}
+                    {item.in_library && (
+                      <Badge variant="outline" className="bg-background/85">
+                        已在库中
                       </Badge>
                     )}
                   </div>

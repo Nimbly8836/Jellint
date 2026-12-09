@@ -22,17 +22,56 @@ struct SystemInfo {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemsResponse {
-    items: Vec<JellyfinItem>,
+    #[serde(default)]
+    items: Vec<JellyfinRawItem>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct JellyfinItem {
+struct JellyfinRawItem {
     id: String,
+    name: String,
+    original_title: Option<String>,
     #[serde(rename = "Type")]
     item_type: String,
+    production_year: Option<i64>,
+    overview: Option<String>,
+    path: Option<String>,
+    series_id: Option<String>,
+    #[serde(default)]
+    genres: Vec<String>,
     #[serde(default)]
     provider_ids: HashMap<String, String>,
+    #[serde(default)]
+    media_streams: Vec<JellyfinMediaStream>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct JellyfinMediaStream {
+    #[serde(rename = "Type")]
+    stream_type: String,
+    language: Option<String>,
+    display_title: Option<String>,
+    codec: Option<String>,
+    #[serde(default)]
+    is_external: bool,
+    path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncedJellyfinItem {
+    pub jellyfin_id: String,
+    pub tmdb_id: i64,
+    pub media_type: String, // "movie" | "tv"
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<i64>,
+    pub overview: Option<String>,
+    pub library_path: Option<String>,
+    pub is_anime: bool,
+    pub subtitle_status: String, // "embedded" | "external" | "llm" | "missing" | "unknown"
+    pub subtitle_summary: String,
 }
 
 impl JellyfinClient {
@@ -74,8 +113,9 @@ impl JellyfinClient {
         ))
     }
 
-    /// Returns a map of `(tmdb_id, media_type)` -> `jellyfin_item_id`.
-    pub async fn fetch_library_tmdb_index(&self) -> AppResult<HashMap<(i64, String), String>> {
+    /// Fetches all Movies & Series from Jellyfin along with subtitle stream audits
+    /// (aggregating episode subtitle tracks for Series).
+    pub async fn fetch_library_catalog(&self) -> AppResult<Vec<SyncedJellyfinItem>> {
         let base = self.base_url()?;
         let resp = self
             .http
@@ -84,7 +124,10 @@ impl JellyfinClient {
             .query(&[
                 ("Recursive", "true"),
                 ("IncludeItemTypes", "Movie,Series"),
-                ("Fields", "ProviderIds"),
+                (
+                    "Fields",
+                    "ProviderIds,Path,MediaStreams,Overview,OriginalTitle,Genres",
+                ),
             ])
             .send()
             .await?;
@@ -96,23 +139,100 @@ impl JellyfinClient {
             )));
         }
 
-        let body: ItemsResponse = resp.json().await?;
-        let mut index = HashMap::new();
+        let catalog: ItemsResponse = resp.json().await?;
 
-        for item in body.items {
+        // Fetch episodes to inspect subtitle coverage per series
+        let ep_resp = self
+            .http
+            .get(format!("{base}/Items"))
+            .header("X-Emby-Token", &self.settings.api_key)
+            .query(&[
+                ("Recursive", "true"),
+                ("IncludeItemTypes", "Episode"),
+                ("Fields", "MediaStreams,Path"),
+            ])
+            .send()
+            .await;
+
+        let mut series_ep_stats: HashMap<String, SeriesSubStats> = HashMap::new();
+        if let Ok(r) = ep_resp {
+            if r.status().is_success() {
+                if let Ok(ep_body) = r.json::<ItemsResponse>().await {
+                    for ep in ep_body.items {
+                        if let Some(series_id) = ep.series_id {
+                            let (status, _) = analyze_subtitle_streams(&ep.media_streams);
+                            let entry = series_ep_stats.entry(series_id).or_default();
+                            entry.total += 1;
+                            match status.as_str() {
+                                "embedded" => entry.embedded += 1,
+                                "external" => entry.external += 1,
+                                "llm" => entry.llm += 1,
+                                _ => entry.missing += 1,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for item in catalog.items {
             let media_type = match item.item_type.as_str() {
                 "Movie" => "movie",
                 "Series" => "tv",
                 _ => continue,
             };
-            if let Some(tmdb_str) = item.provider_ids.get("Tmdb") {
-                if let Ok(tmdb_id) = tmdb_str.parse::<i64>() {
-                    index.insert((tmdb_id, media_type.to_string()), item.id);
-                }
-            }
+
+            let Some(tmdb_id) = item
+                .provider_ids
+                .get("Tmdb")
+                .and_then(|s| s.parse::<i64>().ok())
+            else {
+                // Skip items without a TMDB ID for now (could be surfaced in unmatched later)
+                continue;
+            };
+
+            let is_anime = item.genres.iter().any(|g| {
+                let gl = g.to_lowercase();
+                gl == "anime" || gl == "animation" || g.contains("动画") || g.contains("动漫")
+            }) && item
+                .path
+                .as_deref()
+                .map(|p| {
+                    let pl = p.to_lowercase();
+                    pl.contains("anime")
+                        || p.contains("番")
+                        || p.contains("动漫")
+                        || has_japanese_chars(item.original_title.as_deref().unwrap_or(""))
+                })
+                .unwrap_or_else(|| {
+                    has_japanese_chars(item.original_title.as_deref().unwrap_or(""))
+                });
+
+            let (subtitle_status, subtitle_summary) = if media_type == "movie" {
+                analyze_subtitle_streams(&item.media_streams)
+            } else if let Some(stats) = series_ep_stats.get(&item.id) {
+                stats.summarize()
+            } else {
+                ("unknown".to_string(), "未检测到剧集媒体流".to_string())
+            };
+
+            out.push(SyncedJellyfinItem {
+                jellyfin_id: item.id,
+                tmdb_id,
+                media_type: media_type.to_string(),
+                title: item.name,
+                original_title: item.original_title,
+                year: item.production_year,
+                overview: item.overview,
+                library_path: item.path,
+                is_anime,
+                subtitle_status,
+                subtitle_summary,
+            });
         }
 
-        Ok(index)
+        Ok(out)
     }
 
     pub async fn refresh_library(&self) -> AppResult<()> {
@@ -132,4 +252,137 @@ impl JellyfinClient {
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct SeriesSubStats {
+    total: usize,
+    embedded: usize,
+    external: usize,
+    llm: usize,
+    missing: usize,
+}
+
+impl SeriesSubStats {
+    fn summarize(&self) -> (String, String) {
+        if self.total == 0 {
+            return ("unknown".to_string(), "无剧集".to_string());
+        }
+        let covered = self.embedded + self.external + self.llm;
+        if self.missing > 0 {
+            (
+                "missing".to_string(),
+                format!("缺中字 {}/{} 集（已覆盖 {} 集）", self.missing, self.total, covered),
+            )
+        } else if self.llm > 0 && self.embedded == 0 && self.external == 0 {
+            ("llm".to_string(), format!("LLM 双语 {}/{} 集", self.llm, self.total))
+        } else if self.external >= self.embedded {
+            (
+                "external".to_string(),
+                format!(
+                    "已覆盖 {}/{} 集（外挂 {} / 内封 {}）",
+                    covered, self.total, self.external, self.embedded
+                ),
+            )
+        } else {
+            (
+                "embedded".to_string(),
+                format!(
+                    "已覆盖 {}/{} 集（内封 {} / 外挂 {}）",
+                    covered, self.total, self.embedded, self.external
+                ),
+            )
+        }
+    }
+}
+
+fn is_chinese_stream(s: &JellyfinMediaStream) -> bool {
+    let lang = s.language.as_deref().unwrap_or("").to_lowercase();
+    let title = s.display_title.as_deref().unwrap_or("").to_lowercase();
+    let path = s.path.as_deref().unwrap_or("").to_lowercase();
+
+    matches!(
+        lang.as_str(),
+        "chi" | "zho" | "zh" | "zh-cn" | "zh-tw" | "zh-hans" | "zh-hant" | "chs" | "cht"
+    ) || title.contains("chinese")
+        || title.contains("中")
+        || title.contains("简")
+        || title.contains("繁")
+        || title.contains("chs")
+        || title.contains("cht")
+        || path.contains(".zh")
+        || path.contains(".chs")
+        || path.contains(".cht")
+}
+
+fn analyze_subtitle_streams(streams: &[JellyfinMediaStream]) -> (String, String) {
+    let subs: Vec<_> = streams
+        .iter()
+        .filter(|s| s.stream_type.eq_ignore_ascii_case("Subtitle"))
+        .collect();
+
+    if subs.is_empty() {
+        return ("missing".to_string(), "无任何字幕轨道".to_string());
+    }
+
+    let mut has_embedded_zh = false;
+    let mut has_external_zh = false;
+    let mut has_llm_zh = false;
+    let mut other_text_langs: Vec<String> = Vec::new();
+
+    for s in &subs {
+        if is_chinese_stream(s) {
+            let is_llm = s
+                .path
+                .as_deref()
+                .map(|p| p.to_lowercase().contains(".llm."))
+                .unwrap_or(false);
+            if is_llm {
+                has_llm_zh = true;
+            } else if s.is_external {
+                has_external_zh = true;
+            } else {
+                has_embedded_zh = true;
+            }
+        } else {
+            let codec = s.codec.as_deref().unwrap_or("").to_lowercase();
+            let is_text = matches!(codec.as_str(), "ass" | "ssa" | "subrip" | "srt" | "webvtt");
+            if is_text {
+                let lang = s
+                    .language
+                    .clone()
+                    .unwrap_or_else(|| "und".to_string())
+                    .to_uppercase();
+                if !other_text_langs.contains(&lang) {
+                    other_text_langs.push(lang);
+                }
+            }
+        }
+    }
+
+    if has_external_zh {
+        ("external".to_string(), "已有外挂中文字幕".to_string())
+    } else if has_embedded_zh {
+        ("embedded".to_string(), "已有内封中文字幕".to_string())
+    } else if has_llm_zh {
+        ("llm".to_string(), "已有 LLM 双语中字（可被人工字幕升级）".to_string())
+    } else if !other_text_langs.is_empty() {
+        (
+            "missing".to_string(),
+            format!(
+                "缺中字（含 {} 软字幕，可直接 LLM 翻译）",
+                other_text_langs.join("/")
+            ),
+        )
+    } else {
+        (
+            "missing".to_string(),
+            format!("缺中字（共 {} 条非中文/图形字幕）", subs.len()),
+        )
+    }
+}
+
+fn has_japanese_chars(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c))
 }

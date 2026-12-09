@@ -25,6 +25,9 @@ pub struct TmdbSummary {
     pub release_date: Option<String>,
     pub vote_average: f64,
     pub is_anime: bool,
+    #[serde(default)]
+    pub in_library: bool,
+    pub library_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -242,6 +245,8 @@ impl TmdbClient {
             release_date: raw.release_date.or(raw.first_air_date),
             vote_average: raw.vote_average.unwrap_or(0.0),
             is_anime: is_animation && is_jp,
+            in_library: false,
+            library_status: None,
         };
 
         Ok(TmdbDetail {
@@ -287,5 +292,7 @@ fn map_raw_item(raw: RawItem, forced_type: Option<&str>) -> Option<TmdbSummary> 
         release_date: raw.release_date.or(raw.first_air_date),
         vote_average: raw.vote_average.unwrap_or(0.0),
         is_anime: is_animation && is_jp,
+        in_library: false,
+        library_status: None,
     })
 }

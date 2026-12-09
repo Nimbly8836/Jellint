@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -14,6 +18,7 @@ use crate::domain::{
     AppSettings, CreateIndexerInput, DownloadTask, Indexer, MediaItem, MediaRequest, Profile,
     ProfileRules, ReleaseCandidate, Season, UnmatchedFile,
 };
+use crate::engine::organizer::audit_existing_naming;
 use crate::engine::scorer::score_candidate;
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
@@ -136,6 +141,41 @@ pub struct SubtitleSearchParams {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct JellyfinSyncResponse {
+    pub total_synced: usize,
+    pub movies: usize,
+    pub series: usize,
+    pub missing_subtitles: usize,
+    pub needs_rename: usize,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RenameMediaInput {
+    #[serde(default = "default_true_bool")]
+    pub dry_run: bool,
+    pub target_path: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RenameMoveItem {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RenameMediaResponse {
+    pub dry_run: bool,
+    pub executed: bool,
+    pub source_exists: bool,
+    pub moves: Vec<RenameMoveItem>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct DownloadsOverview {
     pub tasks: Vec<DownloadTask>,
     pub live_torrents: Vec<TorrentInfo>,
@@ -159,6 +199,8 @@ pub struct DownloadsOverview {
         list_media,
         list_seasons,
         upsert_season,
+        rename_media,
+        sync_jellyfin_library,
         list_requests,
         create_request,
         list_downloads,
@@ -176,6 +218,10 @@ pub struct DownloadsOverview {
         ProfileRules,
         MediaItem,
         Season,
+        JellyfinSyncResponse,
+        RenameMediaInput,
+        RenameMoveItem,
+        RenameMediaResponse,
         MediaRequest,
         CreateMediaRequestInput,
         UpdateSeasonConfigInput,
@@ -214,6 +260,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profiles", get(list_profiles))
         .route("/media", get(list_media))
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
+        .route("/media/{id}/rename", post(rename_media))
+        .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
         .route("/downloads", get(list_downloads))
         .route("/downloads/grab", post(grab_release))
@@ -265,12 +313,17 @@ async fn save_settings(
     Ok(Json(payload))
 }
 
-#[utoipa::path(post, path = "/api/settings/test/{service}", responses((status = 200, body = ConnectionTestResponse)))]
+#[utoipa::path(post, path = "/api/settings/test/{service}", request_body(content = Option<AppSettings>), responses((status = 200, body = ConnectionTestResponse)))]
 async fn test_connection(
     State(state): State<AppState>,
     Path(service): Path<String>,
+    body: Bytes,
 ) -> AppResult<Json<ConnectionTestResponse>> {
-    let settings = state.db.get_app_settings(&state.config).await?;
+    let settings = if body.iter().any(|b| !b.is_ascii_whitespace()) {
+        serde_json::from_slice::<AppSettings>(&body)?
+    } else {
+        state.db.get_app_settings(&state.config).await?
+    };
 
     let result = match service.as_str() {
         "tmdb" => TmdbClient::new(state.http.clone(), settings.tmdb)
@@ -308,7 +361,8 @@ async fn discover_trending(
 ) -> AppResult<Json<Vec<TmdbSummary>>> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let client = TmdbClient::new(state.http.clone(), settings.tmdb);
-    let items = client.trending(&query.media_type, query.page).await?;
+    let mut items = client.trending(&query.media_type, query.page).await?;
+    enrich_discover_with_library(&state.db, &mut items).await;
     Ok(Json(items))
 }
 
@@ -319,8 +373,26 @@ async fn discover_search(
 ) -> AppResult<Json<Vec<TmdbSummary>>> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let client = TmdbClient::new(state.http.clone(), settings.tmdb);
-    let items = client.search_multi(&query.q, query.page).await?;
+    let mut items = client.search_multi(&query.q, query.page).await?;
+    enrich_discover_with_library(&state.db, &mut items).await;
     Ok(Json(items))
+}
+
+async fn enrich_discover_with_library(db: &Database, items: &mut [TmdbSummary]) {
+    let Ok(existing) = db.list_media().await else {
+        return;
+    };
+    let map: HashMap<(i64, String), String> = existing
+        .into_iter()
+        .map(|m| ((m.tmdb_id, m.media_type), m.status))
+        .collect();
+
+    for item in items {
+        if let Some(status) = map.get(&(item.tmdb_id, item.media_type.clone())) {
+            item.in_library = status == "available" || status == "partial";
+            item.library_status = Some(status.clone());
+        }
+    }
 }
 
 #[utoipa::path(get, path = "/api/discover/{media_type}/{tmdb_id}", responses((status = 200, body = TmdbDetail)))]
@@ -526,6 +598,197 @@ async fn grab_release(
 #[utoipa::path(get, path = "/api/unmatched", responses((status = 200, body = [UnmatchedFile])))]
 async fn list_unmatched(State(state): State<AppState>) -> AppResult<Json<Vec<UnmatchedFile>>> {
     Ok(Json(state.db.list_unmatched().await?))
+}
+
+#[utoipa::path(post, path = "/api/jellyfin/sync", responses((status = 200, body = JellyfinSyncResponse)))]
+async fn sync_jellyfin_library(
+    State(state): State<AppState>,
+) -> AppResult<Json<JellyfinSyncResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+    let items = jf.fetch_library_catalog().await?;
+
+    let mut movies = 0usize;
+    let mut series = 0usize;
+    let mut missing_subtitles = 0usize;
+    let mut needs_rename = 0usize;
+
+    for item in &items {
+        let (compliant, suggested) = audit_existing_naming(
+            &settings.organizer,
+            item.tmdb_id,
+            &item.media_type,
+            &item.title,
+            item.year,
+            item.is_anime,
+            item.library_path.as_deref(),
+        );
+
+        state
+            .db
+            .upsert_jellyfin_media(
+                item.tmdb_id,
+                &item.media_type,
+                &item.title,
+                item.original_title.as_deref(),
+                item.year,
+                item.overview.as_deref(),
+                item.is_anime,
+                &item.jellyfin_id,
+                item.library_path.as_deref(),
+                &item.subtitle_status,
+                Some(&item.subtitle_summary),
+                compliant,
+                suggested.as_deref(),
+            )
+            .await?;
+
+        if item.media_type == "movie" {
+            movies += 1;
+        } else {
+            series += 1;
+        }
+        if item.subtitle_status == "missing" {
+            missing_subtitles += 1;
+        }
+        if !compliant {
+            needs_rename += 1;
+        }
+    }
+
+    Ok(Json(JellyfinSyncResponse {
+        total_synced: items.len(),
+        movies,
+        series,
+        missing_subtitles,
+        needs_rename,
+    }))
+}
+
+#[utoipa::path(post, path = "/api/media/{id}/rename", request_body = RenameMediaInput, responses((status = 200, body = RenameMediaResponse)))]
+async fn rename_media(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<RenameMediaInput>,
+) -> AppResult<Json<RenameMediaResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+
+    let source_str = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("media item has no library_path recorded".into()))?;
+
+    let target_str = input
+        .target_path
+        .or(media.suggested_path.clone())
+        .ok_or_else(|| AppError::BadRequest("no target_path available".into()))?;
+
+    let src = PathBuf::from(source_str);
+    let dst = PathBuf::from(&target_str);
+    let source_exists = src.exists();
+
+    let mut moves = vec![RenameMoveItem {
+        from: src.to_string_lossy().into_owned(),
+        to: dst.to_string_lossy().into_owned(),
+    }];
+
+    // For movies, also plan moving sibling subtitle files sharing the same filename stem
+    if media.media_type == "movie" && source_exists {
+        if let (Some(src_parent), Some(src_stem), Some(dst_parent), Some(dst_stem)) = (
+            src.parent(),
+            src.file_stem().and_then(|s| s.to_str()),
+            dst.parent(),
+            dst.file_stem().and_then(|s| s.to_str()),
+        ) {
+            if let Ok(entries) = std::fs::read_dir(src_parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p == src || !p.is_file() {
+                        continue;
+                    }
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    let lower = fname.to_lowercase();
+                    let is_sub = [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
+                        .iter()
+                        .any(|ext| lower.ends_with(ext));
+                    if is_sub && fname.starts_with(src_stem) {
+                        let suffix = &fname[src_stem.len()..];
+                        let sub_dst = dst_parent.join(format!("{dst_stem}{suffix}"));
+                        moves.push(RenameMoveItem {
+                            from: p.to_string_lossy().into_owned(),
+                            to: sub_dst.to_string_lossy().into_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if input.dry_run {
+        let message = if source_exists {
+            format!("预览完成：将移动 {} 个文件/目录（尚未修改磁盘）", moves.len())
+        } else {
+            format!(
+                "当前主机找不到源路径 `{source_str}`（Jellyfin 可能运行在容器内路径，请在执行前确认路径映射）"
+            )
+        };
+        return Ok(Json(RenameMediaResponse {
+            dry_run: true,
+            executed: false,
+            source_exists,
+            moves,
+            message,
+        }));
+    }
+
+    if !source_exists {
+        return Err(AppError::BadRequest(format!(
+            "源路径不存在，无法重命名：{source_str}"
+        )));
+    }
+
+    for mv in &moves {
+        let from_p = PathBuf::from(&mv.from);
+        let to_p = PathBuf::from(&mv.to);
+        if from_p == to_p {
+            continue;
+        }
+        if let Some(parent) = to_p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Err(_rename_err) = std::fs::rename(&from_p, &to_p) {
+            if from_p.is_file() {
+                std::fs::copy(&from_p, &to_p)?;
+                std::fs::remove_file(&from_p)?;
+            } else {
+                return Err(AppError::Internal(format!(
+                    "跨文件系统移动目录失败：{} -> {}",
+                    mv.from, mv.to
+                )));
+            }
+        }
+    }
+
+    state.db.mark_media_renamed(id, &target_str).await?;
+
+    let settings = state.db.get_app_settings(&state.config).await?;
+    if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(RenameMediaResponse {
+        dry_run: false,
+        executed: true,
+        source_exists: true,
+        moves,
+        message: "重命名整理完成，并已通知 Jellyfin 刷新媒体库".to_string(),
+    }))
 }
 
 #[utoipa::path(get, path = "/api/subtitles/search", responses((status = 200, body = [SubtitleCandidate])))]

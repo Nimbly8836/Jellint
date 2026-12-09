@@ -35,6 +35,52 @@ pub fn sanitize_filename(input: &str) -> String {
         .join(" ")
 }
 
+/// Evaluates whether an existing Jellyfin library path already follows `[tmdbid-xxx]` naming,
+/// and computes the ideal target path (file path for Movie, folder path for Series).
+pub fn audit_existing_naming(
+    settings: &OrganizerSettings,
+    tmdb_id: i64,
+    media_type: &str,
+    title: &str,
+    year: Option<i64>,
+    is_anime: bool,
+    existing_path: Option<&str>,
+) -> (bool, Option<String>) {
+    let tag = format!("[tmdbid-{tmdb_id}]");
+    let safe_title = sanitize_filename(title);
+    let year_part = year.map(|y| format!(" ({y})")).unwrap_or_default();
+    let folder_name = format!("{safe_title}{year_part} {tag}");
+
+    let compliant = existing_path
+        .map(|p| p.contains(&tag))
+        .unwrap_or(false);
+
+    let suggested = if media_type == "movie" {
+        let ext = existing_path
+            .and_then(|p| Path::new(p).extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("mkv");
+        let filename = format!("{safe_title}{year_part} {tag}.{ext}");
+        PathBuf::from(&settings.movies_dir)
+            .join(folder_name)
+            .join(filename)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        let root = if is_anime && !settings.anime_dir.trim().is_empty() {
+            &settings.anime_dir
+        } else {
+            &settings.series_dir
+        };
+        PathBuf::from(root)
+            .join(folder_name)
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    (compliant, Some(suggested))
+}
+
 /// Computes the Jellyfin-compliant destination path for a movie or episode.
 /// Including `[tmdbid-xxx]` allows Jellyfin to match accurately without NFO files.
 pub fn build_destination_path(
@@ -138,6 +184,10 @@ mod tests {
             search_aliases_json: "[]".to_string(),
             profile_id: None,
             library_path: None,
+            subtitle_status: "unknown".to_string(),
+            subtitle_summary: None,
+            naming_compliant: false,
+            suggested_path: None,
             created_at: String::new(),
             updated_at: String::new(),
         }

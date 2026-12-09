@@ -77,7 +77,7 @@ export function SettingsPage() {
 
   const testMutation = useMutation({
     mutationFn: (service: "tmdb" | "jellyfin" | "transmission" | "llm") =>
-      api.testConnection(service),
+      api.testConnection(service, form ?? undefined),
     onSuccess: (res) => setStatusMsg({ ok: res.ok, text: res.message }),
     onError: (err) => setStatusMsg({ ok: false, text: err.message }),
   })
