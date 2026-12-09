@@ -369,30 +369,6 @@ pub struct AssrtProvider {
     token: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct AssrtSearchResponse {
-    sub: Option<AssrtSubWrapper>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssrtSubWrapper {
-    #[serde(default)]
-    subs: Vec<AssrtSubItem>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssrtSubItem {
-    url: Option<String>,
-    #[serde(default)]
-    filelist: Vec<AssrtFileItem>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssrtFileItem {
-    url: String,
-    f: Option<String>,
-}
-
 impl AssrtProvider {
     pub fn new(http: Client, token: String) -> Self {
         Self { http, token }
@@ -489,48 +465,126 @@ impl SubtitleProvider for AssrtProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
-        // Resolve the actual subtitle file URL via Assrt detail JSON API
-        let detail_resp = self.http.get(&candidate.download_url).send().await?;
+        // Resolve the actual subtitle file URL via Assrt detail JSON API using resilient Value parsing
+        let detail_resp = self
+            .http
+            .get(&candidate.download_url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?;
         if !detail_resp.status().is_success() {
             return Err(AppError::Upstream(format!(
-                "Assrt detail failed with HTTP {}",
+                "Assrt 详情接口返回 HTTP {}",
                 detail_resp.status()
             )));
         }
 
-        let detail: AssrtSearchResponse = detail_resp.json().await?;
-        let sub = detail
-            .sub
-            .and_then(|w| w.subs.into_iter().next())
-            .ok_or_else(|| AppError::Upstream("Assrt detail returned empty subtitle".into()))?;
+        let raw_text = detail_resp.text().await?;
+        let detail: Value = serde_json::from_str(&raw_text).map_err(|e| {
+            let preview: String = raw_text.chars().take(120).collect();
+            AppError::Upstream(format!("Assrt 详情 JSON 解析失败: {e} (响应片段: {preview})"))
+        })?;
 
-        // Prefer a direct Chinese .ass/.srt inside filelist, else fall back to archive url
-        let file_url = sub
-            .filelist
-            .iter()
-            .find(|f| {
-                let lower = f.f.as_deref().unwrap_or("").to_lowercase();
-                (lower.ends_with(".ass") || lower.ends_with(".srt"))
-                    && (lower.contains("chs") || lower.contains("简") || lower.contains("zh"))
-            })
-            .or_else(|| {
-                sub.filelist.iter().find(|f| {
-                    let lower = f.f.as_deref().unwrap_or("").to_lowercase();
-                    lower.ends_with(".ass") || lower.ends_with(".srt")
-                })
-            })
-            .map(|f| f.url.clone())
-            .or(sub.url)
-            .ok_or_else(|| AppError::Upstream("Assrt detail contained no download URL".into()))?;
-
-        let file_resp = self.http.get(&file_url).send().await?;
-        if !file_resp.status().is_success() {
+        let status = detail.get("status").and_then(Value::as_i64).unwrap_or(0);
+        if status != 0 {
+            let msg = detail
+                .get("errmsg")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误");
             return Err(AppError::Upstream(format!(
-                "Assrt file download failed with HTTP {}",
-                file_resp.status()
+                "Assrt 返回错误 (status={status}): {msg}"
             )));
         }
-        Ok(file_resp.bytes().await?.to_vec())
+
+        let sub = detail
+            .get("sub")
+            .and_then(|s| s.get("subs"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| AppError::Upstream("Assrt 详情未返回字幕记录".into()))?;
+
+        // Build prioritized candidate URLs:
+        // 1. Best Chinese .ass/.srt from filelist
+        // 2. Any .ass/.srt from filelist
+        // 3. Archive fallback url (`sub.url`) — handles Assrt 493 errors on individual files
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(filelist) = sub.get("filelist").and_then(Value::as_array) {
+            let mut scored_files: Vec<(i32, String)> = filelist
+                .iter()
+                .filter_map(|f| {
+                    let url = f.get("url").and_then(Value::as_str)?.trim();
+                    if url.is_empty() {
+                        return None;
+                    }
+                    let fname = f
+                        .get("f")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let mut score = 0;
+                    if fname.ends_with(".ass") {
+                        score += 30;
+                    } else if fname.ends_with(".srt") {
+                        score += 20;
+                    } else if fname.ends_with(".ssa") || fname.ends_with(".vtt") {
+                        score += 10;
+                    } else {
+                        score -= 50;
+                    }
+                    if fname.contains("chs") || fname.contains("简") || fname.contains(".sc.") {
+                        score += 40;
+                    } else if fname.contains("cht") || fname.contains("繁") || fname.contains("zh") {
+                        score += 25;
+                    }
+                    Some((score, url.to_string()))
+                })
+                .collect();
+            scored_files.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, u) in scored_files {
+                if !urls.contains(&u) {
+                    urls.push(u);
+                }
+            }
+        }
+        if let Some(archive_url) = sub.get("url").and_then(Value::as_str).map(str::trim) {
+            if !archive_url.is_empty() && !urls.contains(&archive_url.to_string()) {
+                urls.push(archive_url.to_string());
+            }
+        }
+
+        if urls.is_empty() {
+            return Err(AppError::Upstream("Assrt 详情中未包含可用下载链接".into()));
+        }
+
+        let mut last_err = String::new();
+        for url in urls {
+            match self
+                .http
+                .get(&url)
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let bytes = resp.bytes().await?.to_vec();
+                    if !bytes.is_empty() {
+                        return Ok(bytes);
+                    }
+                    last_err = "下载内容为空".to_string();
+                }
+                Ok(resp) => {
+                    last_err = format!("HTTP {}", resp.status());
+                    tracing::warn!(url = %url, status = %resp.status(), "Assrt download candidate failed, trying fallback");
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+
+        Err(AppError::Upstream(format!(
+            "Assrt 字幕文件下载失败：{last_err}"
+        )))
     }
 }
 
