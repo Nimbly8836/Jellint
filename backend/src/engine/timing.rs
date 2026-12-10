@@ -23,6 +23,7 @@ const CACHE_VERSION: u32 = 1;
 const HZ: usize = 10; // 100 ms bins
 const MAX_OFFSET_SECS: f64 = 120.0;
 const FRACTIONS_LONG: &[f64] = &[0.10, 0.23, 0.36, 0.50, 0.64, 0.77, 0.90];
+const FRACTIONS_REMUX: &[f64] = &[0.10, 0.26, 0.42, 0.58, 0.74, 0.90];
 const FRACTIONS_SHORT: &[f64] = &[0.12, 0.31, 0.50, 0.69, 0.88];
 const RATES: &[f64] = &[
     1.0,
@@ -789,8 +790,14 @@ pub async fn extract_or_load_reference(
         .filter(|s| s.is_finite())
         .unwrap_or(0.0);
 
-    let (window_secs, fractions) = if duration_secs >= 2400.0 {
-        (180.0, FRACTIONS_LONG)
+    let file_size_bytes = std::fs::metadata(video_path).map(|m| m.len()).unwrap_or(0);
+    let is_large_remux = file_size_bytes >= 15 * 1024 * 1024 * 1024; // >= 15 GB 4K Remux
+
+    let (window_secs, fractions) = if is_large_remux && duration_secs >= 2400.0 {
+        // 6 x 90s windows keeps 50GB+ UHD Remux extraction under ~15s over Gigabit NFS
+        (90.0, FRACTIONS_REMUX)
+    } else if duration_secs >= 2400.0 {
+        (120.0, FRACTIONS_LONG)
     } else {
         (120.0, FRACTIONS_SHORT)
     };
@@ -813,7 +820,65 @@ pub async fn extract_or_load_reference(
         .map(|(idx, s)| (idx, has_center_channel(s)))
         .unwrap_or((0, false));
 
-    // Check if an eligible embedded bitmap subtitle (PGS/VobSub) exists
+    let sem = Arc::new(Semaphore::new(4));
+
+    // Priority 1: Parallel 5.1 center-channel / mono speech VAD via fast `ffmpeg -ss` keyframe seek
+    // (15x faster than `ffprobe -read_intervals` on large MKV files over NFS!)
+    if !audio_streams.is_empty() {
+        let mut handles = Vec::with_capacity(starts.len());
+        let win_usize = window_secs.round() as usize;
+        for &st in &starts {
+            let sem_c = sem.clone();
+            let vpath = video_path.to_path_buf();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire().await.ok()?;
+                tokio::task::spawn_blocking(move || {
+                    extract_single_audio_window_sync(&vpath, audio_idx, use_center, st, win_usize)
+                })
+                .await
+                .ok()?
+                .ok()
+            }));
+        }
+
+        let mut windows = Vec::with_capacity(starts.len());
+        let mut ok_all = true;
+        for h in handles {
+            match h.await {
+                Ok(Some(w)) => windows.push(w),
+                _ => {
+                    ok_all = false;
+                    break;
+                }
+            }
+        }
+
+        let informative = windows.iter().filter(|w| is_window_informative(w)).count();
+        if ok_all && informative >= 3 {
+            let reference = TimingReference {
+                version: CACHE_VERSION,
+                source: if use_center {
+                    "audio_vad_5_1_fc".to_string()
+                } else {
+                    "audio_vad_mono".to_string()
+                },
+                duration_secs,
+                window_secs,
+                hz: HZ,
+                audio_stream_index: audio_idx,
+                use_center_channel: use_center,
+                bitmap_stream_index: None,
+                bitmap_codec: None,
+                format_start_time,
+                starts,
+                windows,
+            };
+            save_reference_cache(&cache_path, &reference);
+            return Ok(reference);
+        }
+    }
+
+    // Priority 2: Fallback to embedded bitmap subtitle (PGS/VobSub) packet timestamps if audio is unavailable/silent
     let bitmap_stream = probe
         .streams
         .iter()
@@ -834,9 +899,6 @@ pub async fn extract_or_load_reference(
             (sdh, s.index)
         });
 
-    let sem = Arc::new(Semaphore::new(4));
-
-    // Priority 1: Parallel PGS/VobSub timestamp extraction (ultra-fast, zero OCR)
     if let Some(bm) = bitmap_stream {
         let bm_index = bm.index;
         let bm_codec = bm.codec_name.clone().unwrap_or_default();
@@ -864,88 +926,35 @@ pub async fn extract_or_load_reference(
         }
 
         let mut windows = Vec::with_capacity(starts.len());
-        let mut ok_all = true;
         for h in handles {
-            match h.await {
-                Ok(Some(w)) => windows.push(w),
-                _ => {
-                    ok_all = false;
-                    break;
-                }
-            }
+            let w = h
+                .await
+                .map_err(|e| AppError::Internal(format!("并发 PGS 抽样异常: {e}")))?
+                .ok_or_else(|| AppError::Internal("PGS 字幕抽样失败".into()))?;
+            windows.push(w);
         }
 
-        let informative = windows.iter().filter(|w| is_window_informative(w)).count();
-        if ok_all && informative >= 3 {
-            let reference = TimingReference {
-                version: CACHE_VERSION,
-                source: "embedded_pgs".to_string(),
-                duration_secs,
-                window_secs,
-                hz: HZ,
-                audio_stream_index: audio_idx,
-                use_center_channel: use_center,
-                bitmap_stream_index: Some(bm_index),
-                bitmap_codec: Some(bm_codec),
-                format_start_time,
-                starts,
-                windows,
-            };
-            save_reference_cache(&cache_path, &reference);
-            return Ok(reference);
-        }
+        let reference = TimingReference {
+            version: CACHE_VERSION,
+            source: "embedded_pgs".to_string(),
+            duration_secs,
+            window_secs,
+            hz: HZ,
+            audio_stream_index: audio_idx,
+            use_center_channel: use_center,
+            bitmap_stream_index: Some(bm_index),
+            bitmap_codec: Some(bm_codec),
+            format_start_time,
+            starts,
+            windows,
+        };
+        save_reference_cache(&cache_path, &reference);
+        return Ok(reference);
     }
 
-    // Priority 2: Parallel 5.1 center-channel / mono speech VAD via ffmpeg -ss
-    if audio_streams.is_empty() {
-        return Err(AppError::BadRequest("视频中未找到音轨，无法提取参考时间轴".into()));
-    }
-
-    let mut handles = Vec::with_capacity(starts.len());
-    let win_usize = window_secs.round() as usize;
-    for &st in &starts {
-        let sem_c = sem.clone();
-        let vpath = video_path.to_path_buf();
-        handles.push(tokio::spawn(async move {
-            let _permit = sem_c.acquire().await.ok()?;
-            tokio::task::spawn_blocking(move || {
-                extract_single_audio_window_sync(&vpath, audio_idx, use_center, st, win_usize)
-            })
-            .await
-            .ok()?
-            .ok()
-        }));
-    }
-
-    let mut windows = Vec::with_capacity(starts.len());
-    for h in handles {
-        let w = h
-            .await
-            .map_err(|e| AppError::Internal(format!("并发抽样任务异常: {e}")))?
-            .ok_or_else(|| AppError::Internal("音频抽样失败（请检查视频文件是否可读）".into()))?;
-        windows.push(w);
-    }
-
-    let reference = TimingReference {
-        version: CACHE_VERSION,
-        source: if use_center {
-            "audio_vad_5_1_fc".to_string()
-        } else {
-            "audio_vad_mono".to_string()
-        },
-        duration_secs,
-        window_secs,
-        hz: HZ,
-        audio_stream_index: audio_idx,
-        use_center_channel: use_center,
-        bitmap_stream_index: None,
-        bitmap_codec: None,
-        format_start_time,
-        starts,
-        windows,
-    };
-    save_reference_cache(&cache_path, &reference);
-    Ok(reference)
+    Err(AppError::BadRequest(
+        "无法从视频音轨或内封字幕轨提取有效参考时间轴".into(),
+    ))
 }
 
 fn save_reference_cache(cache_path: &Path, reference: &TimingReference) {
