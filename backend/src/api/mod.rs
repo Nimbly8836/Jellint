@@ -33,9 +33,10 @@ use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClie
 use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
-    extract_best_subtitle, extract_embedded_text_cues, normalize_lang_tag, score_title_relevance,
-    AnimeToshoProvider, AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate,
-    SubtitleProvider, SubtitleSearchQuery,
+    extract_best_subtitle, extract_embedded_text_cues, load_cached_cues, normalize_lang_tag,
+    save_cached_cues, score_title_relevance, subtitle_cache_path, AnimeToshoProvider,
+    AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate, SubtitleProvider,
+    SubtitleSearchQuery,
 };
 use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbSummary};
 use crate::providers::torznab::search_torznab;
@@ -3430,41 +3431,89 @@ async fn translate_subtitle(
     let media_id = media.id;
     let saved_str_bg = saved_str.clone();
     tokio::spawn(async move {
-        if let Some(jid) = job_id {
-            let _ = state_bg
-                .db
-                .update_job_step(
-                    jid,
-                    0.08,
-                    "正在用 ffmpeg 提取并清洗内封文本字幕...",
-                    &format!("开始处理视频：{}", video_path.display()),
-                )
-                .await;
-        }
+        let cache_dir = state_bg.config.subtitle_cache_dir();
+        let cache_path = subtitle_cache_path(&cache_dir, media_id, &video_path);
 
-        let mut cues = match tokio::task::spawn_blocking(move || extract_embedded_text_cues(&video_path)).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(err)) => {
-                if let Some(jid) = job_id {
-                    let _ = state_bg
-                        .db
-                        .finish_job(jid, "failed", None, Some(&err.to_string()))
-                        .await;
-                }
-                return;
+        let mut cues = if let Some(cached) = load_cached_cues(&cache_path) {
+            let already_done = cached
+                .iter()
+                .filter(|c| c.translated_text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+                .count();
+            if let Some(jid) = job_id {
+                let _ = state_bg
+                    .db
+                    .update_job_step(
+                        jid,
+                        0.16,
+                        &format!("命中本地字幕缓存（{already_done}/{} 条已翻译）", cached.len()),
+                        &format!(
+                            "命中项目缓存：{}（共 {} 条，已续传 {} 条，跳过 ffmpeg 全盘扫描）",
+                            cache_path.display(),
+                            cached.len(),
+                            already_done
+                        ),
+                    )
+                    .await;
             }
-            Err(err) => {
-                if let Some(jid) = job_id {
-                    let _ = state_bg
-                        .db
-                        .finish_job(jid, "failed", None, Some(&format!("提取任务异常：{err}")))
-                        .await;
-                }
-                return;
+            cached
+        } else {
+            if let Some(jid) = job_id {
+                let _ = state_bg
+                    .db
+                    .update_job_step(
+                        jid,
+                        0.08,
+                        "正在用 ffmpeg 提取并清洗内封文本字幕（首次将缓存到项目目录）...",
+                        &format!("开始处理视频：{}", video_path.display()),
+                    )
+                    .await;
             }
+
+            let video_for_extract = video_path.clone();
+            let extracted = match tokio::task::spawn_blocking(move || {
+                extract_embedded_text_cues(&video_for_extract)
+            })
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(err)) => {
+                    if let Some(jid) = job_id {
+                        let _ = state_bg
+                            .db
+                            .finish_job(jid, "failed", None, Some(&err.to_string()))
+                            .await;
+                    }
+                    return;
+                }
+                Err(err) => {
+                    if let Some(jid) = job_id {
+                        let _ = state_bg
+                            .db
+                            .finish_job(jid, "failed", None, Some(&format!("提取任务异常：{err}")))
+                            .await;
+                    }
+                    return;
+                }
+            };
+
+            if let Err(err) = save_cached_cues(&cache_path, &extracted) {
+                tracing::warn!(path = %cache_path.display(), error = %err, "failed to write subtitle cue cache");
+            } else if let Some(jid) = job_id {
+                let _ = state_bg
+                    .db
+                    .update_job_step(
+                        jid,
+                        0.16,
+                        &format!("字幕提取完成并已缓存（{} 条对白）", extracted.len()),
+                        &format!("已缓存源字幕至：{}", cache_path.display()),
+                    )
+                    .await;
+            }
+            extracted
         };
 
-        let total_batches = cues.len().div_ceil(40).max(1);
+        const BATCH_SIZE: usize = 15;
+        let total_batches = cues.len().div_ceil(BATCH_SIZE).max(1);
         if let Some(jid) = job_id {
             let _ = state_bg
                 .db
@@ -3473,8 +3522,9 @@ async fn translate_subtitle(
                     0.18,
                     &format!("清洗出 {} 条有效对白，分 {} 批 LLM 翻译...", cues.len(), total_batches),
                     &format!(
-                        "ASS 清洗完成：共 {} 条对白，分 {} 批调用 {}",
+                        "准备翻译：共 {} 条对白，每批 {} 条，共 {} 批，模型 {}",
                         cues.len(),
+                        BATCH_SIZE,
                         total_batches,
                         settings.subtitles.llm_model
                     ),
@@ -3483,7 +3533,32 @@ async fn translate_subtitle(
         }
 
         let translator = OpenAiSubtitleTranslator::new(state_bg.http.clone(), settings.subtitles.clone());
-        for (batch_idx, chunk) in cues.chunks_mut(40).enumerate() {
+        let total_cues = cues.len();
+        for batch_idx in 0..total_batches {
+            let start = batch_idx * BATCH_SIZE;
+            let end = (start + BATCH_SIZE).min(total_cues);
+            let chunk = &mut cues[start..end];
+
+            // Breakpoint resume: skip batches that were already translated & saved to cache
+            let already_translated = chunk
+                .iter()
+                .all(|c| c.translated_text.as_deref().is_some_and(|t| !t.trim().is_empty()));
+            if already_translated {
+                if let Some(jid) = job_id {
+                    let pct = 0.18 + 0.77 * ((batch_idx + 1) as f64 / total_batches as f64);
+                    let _ = state_bg
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct,
+                            &format!("跳过已缓存的第 {}/{total_batches} 批...", batch_idx + 1),
+                            &format!("第 {}/{total_batches} 批已从缓存断点恢复", batch_idx + 1),
+                        )
+                        .await;
+                }
+                continue;
+            }
+
             if let Some(jid) = job_id {
                 let pct = 0.18 + 0.77 * ((batch_idx + 1) as f64 / total_batches as f64);
                 let _ = state_bg
@@ -3496,15 +3571,25 @@ async fn translate_subtitle(
                     )
                     .await;
             }
+
             if let Err(err) = translator.translate_batch(&media_title, chunk).await {
+                let _ = save_cached_cues(&cache_path, &cues);
                 if let Some(jid) = job_id {
                     let _ = state_bg
                         .db
-                        .finish_job(jid, "failed", None, Some(&err.to_string()))
+                        .finish_job(
+                            jid,
+                            "failed",
+                            None,
+                            Some(&format!("{err}（已保存当前翻译断点，重试可秒级续翻）")),
+                        )
                         .await;
                 }
                 return;
             }
+
+            // Persist translation progress after every batch for instant resume
+            let _ = save_cached_cues(&cache_path, &cues);
         }
 
         let ass_output = render_bilingual_ass(

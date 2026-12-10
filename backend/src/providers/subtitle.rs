@@ -914,6 +914,42 @@ struct FfprobeStream {
     tags: std::collections::HashMap<String, String>,
 }
 
+/// Computes a deterministic cache path inside the project's data cache folder,
+/// keyed by `media_id`, video byte size, and mtime so replaced video files auto-invalidate.
+pub fn subtitle_cache_path(cache_dir: &Path, media_id: i64, video_path: &Path) -> PathBuf {
+    let (size, mtime) = std::fs::metadata(video_path)
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), secs)
+        })
+        .unwrap_or((0, 0));
+    cache_dir.join(format!("media_{media_id}_{size}_{mtime}.cues.json"))
+}
+
+/// Loads previously extracted (and possibly partially translated) cues from local cache.
+pub fn load_cached_cues(cache_path: &Path) -> Option<Vec<DialogueCue>> {
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let cues: Vec<DialogueCue> = serde_json::from_str(&raw).ok()?;
+    (!cues.is_empty()).then_some(cues)
+}
+
+/// Atomically persists extracted cues and incremental translation progress to local cache.
+pub fn save_cached_cues(cache_path: &Path, cues: &[DialogueCue]) -> AppResult<()> {
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = cache_path.with_extension("json.tmp");
+    let json = serde_json::to_string(cues)?;
+    std::fs::write(&tmp_path, json)?;
+    std::fs::rename(&tmp_path, cache_path)?;
+    Ok(())
+}
+
 /// Extracts the best embedded text subtitle track (preferring English/Japanese) as ASS via ffmpeg,
 /// then cleans anime signs/karaoke/vector drawings ready for LLM translation.
 pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCue>> {
@@ -972,7 +1008,7 @@ pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCu
     let extract = Command::new("ffmpeg")
         .args(["-v", "quiet", "-i"])
         .arg(video_path)
-        .args(["-map", &map_arg, "-f", "ass", "pipe:1"])
+        .args(["-vn", "-an", "-dn", "-map", &map_arg, "-f", "ass", "pipe:1"])
         .output()
         .map_err(|e| AppError::Internal(format!("failed to invoke ffmpeg: {e}")))?;
 
@@ -1053,15 +1089,64 @@ impl OpenAiSubtitleTranslator {
     }
 
     /// Translates a batch of cleaned dialogue cues into Simplified Chinese with optional cultural notes.
-    pub async fn translate_batch(
+    /// Includes automatic retries (for 502/503/504/429/timeouts) and recursive batch-splitting fallback
+    /// so flaky or slow upstream LLM routers do not abort long movie translations.
+    pub fn translate_batch<'a>(
+        &'a self,
+        media_title: &'a str,
+        cues: &'a mut [DialogueCue],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if cues.is_empty() {
+                return Ok(());
+            }
+
+            let mut last_err: Option<AppError> = None;
+            for attempt in 0..3u32 {
+                match self.translate_batch_once(media_title, cues).await {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            batch_len = cues.len(),
+                            error = %err,
+                            "LLM subtitle batch failed, will retry"
+                        );
+                        last_err = Some(err);
+                        if attempt < 2 {
+                            let delay_ms = 1500 * u64::from(attempt + 1);
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                    }
+                }
+            }
+
+            // If retries failed and batch can still be halved, split and translate each half independently
+            if cues.len() > 4 {
+                let mid = cues.len() / 2;
+                tracing::warn!(
+                    batch_len = cues.len(),
+                    left = mid,
+                    right = cues.len() - mid,
+                    "splitting slow/failing LLM subtitle batch in half"
+                );
+                let (left, right) = cues.split_at_mut(mid);
+                self.translate_batch(media_title, left).await?;
+                self.translate_batch(media_title, right).await?;
+                return Ok(());
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                AppError::Upstream("LLM translation failed after retries".to_string())
+            }))
+        })
+    }
+
+    async fn translate_batch_once(
         &self,
         media_title: &str,
         cues: &mut [DialogueCue],
     ) -> AppResult<()> {
-        if cues.is_empty() {
-            return Ok(());
-        }
-
         let base = self.settings.llm_base_url.trim().trim_end_matches('/');
         let notes_instruction = if self.settings.llm_cultural_notes {
             "If a cue contains an untranslatable pun, slang, or cultural reference, include a concise Chinese `note` (<=25 chars) for top-of-screen display; otherwise set `note` to null."
@@ -1093,7 +1178,7 @@ impl OpenAiSubtitleTranslator {
         let mut req = self
             .http
             .post(format!("{base}/chat/completions"))
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(45))
             .json(&body);
         if !self.settings.llm_api_key.trim().is_empty() {
             req = req.bearer_auth(self.settings.llm_api_key.trim());
@@ -1120,11 +1205,20 @@ impl OpenAiSubtitleTranslator {
             .unwrap_or(raw_content);
 
         let items: Vec<TranslatedBatchItem> = serde_json::from_str(json_slice)?;
+        let mut applied = 0usize;
         for item in items {
             if let Some(cue) = cues.iter_mut().find(|c| c.index == item.index) {
-                cue.translated_text = Some(item.text);
-                cue.cultural_note = item.note.filter(|n| !n.trim().is_empty());
+                if !item.text.trim().is_empty() {
+                    cue.translated_text = Some(item.text);
+                    cue.cultural_note = item.note.filter(|n| !n.trim().is_empty());
+                    applied += 1;
+                }
             }
+        }
+        if applied == 0 {
+            return Err(AppError::Upstream(
+                "LLM 返回了空翻译结果（未匹配到任何对白编号）".to_string(),
+            ));
         }
 
         Ok(())
@@ -1166,5 +1260,30 @@ mod tests {
         let (ext, content) = extract_best_subtitle(&raw, "sub.7z", None).unwrap();
         assert_eq!(ext, "ass");
         assert!(String::from_utf8_lossy(&content).contains("Title: Demo"));
+    }
+
+    #[test]
+    fn saves_and_loads_subtitle_cue_cache_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_video = dir.path().join("movie.mkv");
+        std::fs::write(&fake_video, b"fake video bytes").unwrap();
+
+        let cache_dir = dir.path().join("cache").join("subtitles");
+        let cache_path = subtitle_cache_path(&cache_dir, 42, &fake_video);
+        assert!(load_cached_cues(&cache_path).is_none());
+
+        let cues = vec![DialogueCue {
+            index: 1,
+            start: "0:00:01.00".to_string(),
+            end: "0:00:03.00".to_string(),
+            style: "Default".to_string(),
+            original_text: "Hello world".to_string(),
+            translated_text: Some("你好世界".to_string()),
+            cultural_note: None,
+        }];
+        save_cached_cues(&cache_path, &cues).unwrap();
+
+        let loaded = load_cached_cues(&cache_path).unwrap();
+        assert_eq!(loaded, cues);
     }
 }
