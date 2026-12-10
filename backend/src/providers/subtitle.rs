@@ -1,5 +1,5 @@
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -53,8 +53,161 @@ pub trait SubtitleProvider: Send + Sync {
 // Smart Archive & Subtitle Normalization Helpers
 // ---------------------------------------------------------------------------
 
-/// If `raw` is a ZIP archive, extracts the highest-scoring Chinese/matching `.ass`/`.srt` file.
-/// Otherwise returns the raw subtitle bytes along with its detected extension.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn score_subtitle_entry(name: &str, preferred_episode: Option<i32>) -> Option<(i32, &'static str)> {
+    let lower = name.to_lowercase();
+    let ext = if lower.ends_with(".ass") {
+        "ass"
+    } else if lower.ends_with(".ssa") {
+        "ssa"
+    } else if lower.ends_with(".srt") {
+        "srt"
+    } else if lower.ends_with(".vtt") {
+        "vtt"
+    } else {
+        return None;
+    };
+
+    let mut score = 0i32;
+    if ext == "ass" {
+        score += 20;
+    }
+    if lower.contains("chs")
+        || lower.contains("zh-hans")
+        || lower.contains(".sc.")
+        || lower.contains("简")
+    {
+        score += 50;
+    } else if lower.contains("cht")
+        || lower.contains("zh-hant")
+        || lower.contains(".tc.")
+        || lower.contains("繁")
+    {
+        score += 35;
+    } else if lower.contains("zh") || lower.contains("chi") || lower.contains("中") {
+        score += 30;
+    }
+    if lower.contains("双语") || lower.contains("bilingual") || lower.contains("简英") {
+        score += 15;
+    }
+    if let Some(ep) = preferred_episode {
+        let ep2 = format!("{ep:02}");
+        if lower.contains(&format!("e{ep2}"))
+            || lower.contains(&format!("[{ep2}]"))
+            || lower.contains(&format!(" {ep2} "))
+        {
+            score += 80;
+        }
+    }
+    Some((score, ext))
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn extract_external_archive(
+    raw: &[u8],
+    archive_ext: &str,
+    preferred_episode: Option<i32>,
+) -> AppResult<(String, Vec<u8>)> {
+    let work_dir = std::env::temp_dir().join(format!("jellint-sub-{}", uuid::Uuid::new_v4()));
+    let out_dir = work_dir.join("out");
+    std::fs::create_dir_all(&out_dir)?;
+    let _guard = TempDirGuard(work_dir.clone());
+
+    let archive_path = work_dir.join(format!("archive.{archive_ext}"));
+    std::fs::write(&archive_path, raw)?;
+
+    // Try 7z first (best RAR4/RAR5/7z/gzip support), fall back to bsdtar
+    let extracted = Command::new("7z")
+        .arg("x")
+        .arg("-y")
+        .arg("-bd")
+        .arg(format!("-o{}", out_dir.display()))
+        .arg(&archive_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        || Command::new("bsdtar")
+            .arg("-xf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&out_dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+    if !extracted {
+        return Err(AppError::Upstream(format!(
+            "无法解压 .{archive_ext} 字幕压缩包（请确认本机已安装 7z 或 bsdtar）"
+        )));
+    }
+
+    let mut files = Vec::new();
+    collect_files_recursive(&out_dir, &mut files);
+
+    let mut best: Option<(i32, String, Vec<u8>)> = None;
+    for path in &files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let Some((score, ext)) = score_subtitle_entry(name, preferred_episode) else {
+            continue;
+        };
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                let replace = best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true);
+                if replace {
+                    best = Some((score, ext.to_string(), bytes));
+                }
+            }
+        }
+    }
+
+    if let Some((_, ext, bytes)) = best {
+        return Ok((ext, bytes));
+    }
+
+    // Handle single-file gzip (e.g. `.ass.gz`) where extracted filename lacks extension
+    if files.len() == 1 {
+        if let Ok(bytes) = std::fs::read(&files[0]) {
+            if let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(512)]) {
+                if text.contains("[Script Info]") {
+                    return Ok(("ass".to_string(), bytes));
+                }
+                if text.contains("-->") {
+                    return Ok(("srt".to_string(), bytes));
+                }
+            }
+        }
+    }
+
+    Err(AppError::Upstream(format!(
+        ".{archive_ext} 压缩包中未找到 .ass / .srt 字幕文件"
+    )))
+}
+
+/// If `raw` is a ZIP / RAR / 7z / GZIP archive, extracts the highest-scoring Chinese/matching
+/// `.ass`/`.srt` file. Otherwise returns the raw subtitle bytes along with its detected extension.
 pub fn extract_best_subtitle(
     raw: &[u8],
     fallback_filename: &str,
@@ -76,50 +229,9 @@ pub fn extract_best_subtitle(
                 continue;
             }
             let name = entry.name().to_string();
-            let lower = name.to_lowercase();
-            let ext = if lower.ends_with(".ass") {
-                "ass"
-            } else if lower.ends_with(".ssa") {
-                "ssa"
-            } else if lower.ends_with(".srt") {
-                "srt"
-            } else if lower.ends_with(".vtt") {
-                "vtt"
-            } else {
+            let Some((score, ext)) = score_subtitle_entry(&name, preferred_episode) else {
                 continue;
             };
-
-            let mut score = 0i32;
-            if ext == "ass" {
-                score += 20;
-            }
-            if lower.contains("chs")
-                || lower.contains("zh-hans")
-                || lower.contains(".sc.")
-                || lower.contains("简")
-            {
-                score += 50;
-            } else if lower.contains("cht")
-                || lower.contains("zh-hant")
-                || lower.contains(".tc.")
-                || lower.contains("繁")
-            {
-                score += 35;
-            } else if lower.contains("zh") || lower.contains("chi") || lower.contains("中") {
-                score += 30;
-            }
-            if lower.contains("双语") || lower.contains("bilingual") || lower.contains("简英") {
-                score += 15;
-            }
-            if let Some(ep) = preferred_episode {
-                let ep2 = format!("{ep:02}");
-                if lower.contains(&format!("e{ep2}"))
-                    || lower.contains(&format!("[{ep2}]"))
-                    || lower.contains(&format!(" {ep2} "))
-                {
-                    score += 80;
-                }
-            }
 
             let mut buf = Vec::new();
             if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
@@ -136,6 +248,21 @@ pub fn extract_best_subtitle(
         return Err(AppError::Upstream(
             "ZIP 压缩包中未找到 .ass / .srt 字幕文件".to_string(),
         ));
+    }
+
+    // RAR4 / RAR5 magic header: "Rar!\x1a\x07"
+    if raw.len() >= 6 && &raw[..6] == b"Rar!\x1a\x07" {
+        return extract_external_archive(raw, "rar", preferred_episode);
+    }
+
+    // 7z magic header: 37 7A BC AF 27 1C
+    if raw.len() >= 6 && &raw[..6] == b"7z\xbc\xaf\x27\x1c" {
+        return extract_external_archive(raw, "7z", preferred_episode);
+    }
+
+    // GZIP magic header: 1F 8B (e.g. .ass.gz / .srt.gz / .tar.gz)
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        return extract_external_archive(raw, "gz", preferred_episode);
     }
 
     let lower = fallback_filename.to_lowercase();
@@ -555,10 +682,15 @@ impl SubtitleProvider for AssrtProvider {
             .ok_or_else(|| AppError::Upstream("Assrt 详情未返回字幕记录".into()))?;
 
         // Build prioritized candidate URLs:
-        // 1. Best Chinese .ass/.srt from filelist
-        // 2. Any .ass/.srt from filelist
-        // 3. Archive fallback url (`sub.url`) — handles Assrt 493 errors on individual files
+        // 1. Archive URL (`sub.url`) FIRST — Assrt's per-file `filelist` CDN links frequently
+        //    return custom HTTP 493 / 402 anti-hotlink errors, whereas the archive URL returns 200.
+        // 2. Top-scoring Chinese `.ass`/`.srt` from `filelist` as fallback.
         let mut urls: Vec<String> = Vec::new();
+        if let Some(archive_url) = sub.get("url").and_then(Value::as_str).map(str::trim) {
+            if !archive_url.is_empty() {
+                urls.push(archive_url.to_string());
+            }
+        }
         if let Some(filelist) = sub.get("filelist").and_then(Value::as_array) {
             let mut scored_files: Vec<(i32, String)> = filelist
                 .iter()
@@ -597,23 +729,18 @@ impl SubtitleProvider for AssrtProvider {
                 }
             }
         }
-        if let Some(archive_url) = sub.get("url").and_then(Value::as_str).map(str::trim) {
-            if !archive_url.is_empty() && !urls.contains(&archive_url.to_string()) {
-                urls.push(archive_url.to_string());
-            }
-        }
 
         if urls.is_empty() {
             return Err(AppError::Upstream("Assrt 详情中未包含可用下载链接".into()));
         }
 
         let mut last_err = String::new();
-        // Cap fallback attempts to top 3 URLs with 8s timeout each so a slow/493 host never stalls a job
+        // Cap fallback attempts to top 3 URLs (archive + up to 2 direct files) with 12s timeout each
         for url in urls.into_iter().take(3) {
             match self
                 .http
                 .get(&url)
-                .timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(12))
                 .send()
                 .await
             {
@@ -1001,5 +1128,43 @@ impl OpenAiSubtitleTranslator {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scores_chinese_ass_and_preferred_episode_highest() {
+        let ep1_en = score_subtitle_entry("Show.S01E01.eng.srt", Some(2)).unwrap().0;
+        let ep2_zh = score_subtitle_entry("Show.S01E02.chs.ass", Some(2)).unwrap().0;
+        let ep1_zh = score_subtitle_entry("Show.S01E01.chs.ass", Some(2)).unwrap().0;
+        assert!(ep2_zh > ep1_zh);
+        assert!(ep1_zh > ep1_en);
+    }
+
+    #[test]
+    fn extracts_7z_subtitle_archive_when_7z_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_path = dir.path().join("demo.chs.ass");
+        std::fs::write(&sub_path, "[Script Info]\nTitle: Demo\n").unwrap();
+        let archive_path = dir.path().join("sub.7z");
+
+        let ok = Command::new("7z")
+            .args(["a", "-y"])
+            .arg(&archive_path)
+            .arg(&sub_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+
+        let raw = std::fs::read(&archive_path).unwrap();
+        let (ext, content) = extract_best_subtitle(&raw, "sub.7z", None).unwrap();
+        assert_eq!(ext, "ass");
+        assert!(String::from_utf8_lossy(&content).contains("Title: Demo"));
     }
 }
