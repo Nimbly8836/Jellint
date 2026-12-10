@@ -1023,13 +1023,20 @@ export function SettingsPage() {
                 </Field>
               </FieldGroup>
             </CardContent>
-            <CardFooter>
+            <CardFooter className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
                 onClick={() => testMutation.mutate("llm")}
               >
                 <Plug data-icon="inline-start" />
                 测试 LLM 接口
+              </Button>
+              <Button
+                disabled={saveMutation.isPending}
+                onClick={() => saveMutation.mutate(form)}
+              >
+                <Save data-icon="inline-start" />
+                保存设置
               </Button>
             </CardFooter>
           </Card>

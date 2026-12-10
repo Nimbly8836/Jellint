@@ -204,6 +204,7 @@ pub struct TranslateSubtitleInput {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TranslateSubtitleResponse {
+    pub job_id: Option<i64>,
     pub saved_path: String,
     pub cue_count: usize,
     pub message: String,
@@ -2386,9 +2387,11 @@ async fn translate_subtitle(
         .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
     let settings = state.db.get_app_settings(&state.config).await?;
 
-    if !settings.subtitles.llm_enabled {
+    if settings.subtitles.llm_base_url.trim().is_empty()
+        || settings.subtitles.llm_model.trim().is_empty()
+    {
         return Err(AppError::BadRequest(
-            "请先在「设置 → 内置字幕 & LLM」中开启并配置 LLM 翻译".into(),
+            "请先在「设置 → 字幕 & LLM」中填写 LLM Base URL 和模型名称".into(),
         ));
     }
 
@@ -2411,120 +2414,149 @@ async fn translate_subtitle(
         })?
     };
 
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("movie");
+    let dest = video_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(llm_subtitle_filename(stem, "zh-Hans"));
+    let saved_str = dest.to_string_lossy().into_owned();
+
     let job_id = state
         .db
         .start_job("subtitle", &format!("LLM 双语翻译：{}", media.title))
         .await
         .ok();
 
-    if let Some(jid) = job_id {
-        let _ = state
-            .db
-            .update_job_step(
-                jid,
-                0.1,
-                "正在用 ffmpeg 提取并清洗内封文本字幕...",
-                &format!("开始处理视频：{}", video_path.display()),
-            )
-            .await;
-    }
-
-    let mut cues = match extract_embedded_text_cues(&video_path) {
-        Ok(c) => c,
-        Err(err) => {
-            if let Some(jid) = job_id {
-                let _ = state
-                    .db
-                    .finish_job(jid, "failed", None, Some(&err.to_string()))
-                    .await;
-            }
-            return Err(err);
-        }
-    };
-    let total_batches = cues.len().div_ceil(40).max(1);
-    if let Some(jid) = job_id {
-        let _ = state
-            .db
-            .update_job_step(
-                jid,
-                0.2,
-                &format!("清洗出 {} 条有效对白，分 {} 批 LLM 翻译...", cues.len(), total_batches),
-                &format!("ASS 清洗完成：共 {} 条对白，分 {} 批调用 {}", cues.len(), total_batches, settings.subtitles.llm_model),
-            )
-            .await;
-    }
-    let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone());
-
-    for (batch_idx, chunk) in cues.chunks_mut(40).enumerate() {
+    let state_bg = state.clone();
+    let media_title = media.title.clone();
+    let media_id = media.id;
+    let saved_str_bg = saved_str.clone();
+    tokio::spawn(async move {
         if let Some(jid) = job_id {
-            let pct = 0.2 + 0.75 * ((batch_idx + 1) as f64 / total_batches as f64);
-            let _ = state
+            let _ = state_bg
                 .db
                 .update_job_step(
                     jid,
-                    pct,
-                    &format!("正在 LLM 翻译第 {}/{total_batches} 批...", batch_idx + 1),
-                    &format!("翻译第 {}/{total_batches} 批 ({} 条对白)", batch_idx + 1, chunk.len()),
+                    0.08,
+                    "正在用 ffmpeg 提取并清洗内封文本字幕...",
+                    &format!("开始处理视频：{}", video_path.display()),
                 )
                 .await;
         }
-        if let Err(err) = translator.translate_batch(&media.title, chunk).await {
+
+        let mut cues = match tokio::task::spawn_blocking(move || extract_embedded_text_cues(&video_path)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "failed", None, Some(&err.to_string()))
+                        .await;
+                }
+                return;
+            }
+            Err(err) => {
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "failed", None, Some(&format!("提取任务异常：{err}")))
+                        .await;
+                }
+                return;
+            }
+        };
+
+        let total_batches = cues.len().div_ceil(40).max(1);
+        if let Some(jid) = job_id {
+            let _ = state_bg
+                .db
+                .update_job_step(
+                    jid,
+                    0.18,
+                    &format!("清洗出 {} 条有效对白，分 {} 批 LLM 翻译...", cues.len(), total_batches),
+                    &format!(
+                        "ASS 清洗完成：共 {} 条对白，分 {} 批调用 {}",
+                        cues.len(),
+                        total_batches,
+                        settings.subtitles.llm_model
+                    ),
+                )
+                .await;
+        }
+
+        let translator = OpenAiSubtitleTranslator::new(state_bg.http.clone(), settings.subtitles.clone());
+        for (batch_idx, chunk) in cues.chunks_mut(40).enumerate() {
             if let Some(jid) = job_id {
-                let _ = state
+                let pct = 0.18 + 0.77 * ((batch_idx + 1) as f64 / total_batches as f64);
+                let _ = state_bg
                     .db
-                    .finish_job(jid, "failed", None, Some(&err.to_string()))
+                    .update_job_step(
+                        jid,
+                        pct,
+                        &format!("正在 LLM 翻译第 {}/{total_batches} 批...", batch_idx + 1),
+                        &format!("翻译第 {}/{total_batches} 批（{} 条对白）", batch_idx + 1, chunk.len()),
+                    )
                     .await;
             }
-            return Err(err);
+            if let Err(err) = translator.translate_batch(&media_title, chunk).await {
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "failed", None, Some(&err.to_string()))
+                        .await;
+                }
+                return;
+            }
         }
-    }
 
-    let ass_output = render_bilingual_ass(
-        &media.title,
-        &cues,
-        settings.subtitles.llm_bilingual_ass,
-    );
+        let ass_output = render_bilingual_ass(
+            &media_title,
+            &cues,
+            settings.subtitles.llm_bilingual_ass,
+        );
+        if let Err(err) = std::fs::write(&dest, ass_output.as_bytes()) {
+            if let Some(jid) = job_id {
+                let _ = state_bg
+                    .db
+                    .finish_job(jid, "failed", None, Some(&format!("写入 ASS 失败：{err}")))
+                    .await;
+            }
+            return;
+        }
 
-    let stem = video_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("movie");
-    let filename = llm_subtitle_filename(stem, "zh-Hans");
-    let dest = video_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(filename);
-    std::fs::write(&dest, ass_output.as_bytes())?;
+        let _ = sqlx::query(
+            "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(media_id)
+        .execute(state_bg.db.pool())
+        .await;
 
-    let saved_str = dest.to_string_lossy().into_owned();
-    let _ = sqlx::query(
-        "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(media.id)
-    .execute(state.db.pool())
-    .await;
+        if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+            let jf = JellyfinClient::new(state_bg.http.clone(), settings.jellyfin);
+            let _ = jf.refresh_library().await;
+        }
 
-    if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
-        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
-        let _ = jf.refresh_library().await;
-    }
-
-    if let Some(jid) = job_id {
-        let _ = state
-            .db
-            .finish_job(
-                jid,
-                "completed",
-                Some(&format!("翻译 {} 条对白 → {saved_str}", cues.len())),
-                None,
-            )
-            .await;
-    }
+        if let Some(jid) = job_id {
+            let _ = state_bg
+                .db
+                .finish_job(
+                    jid,
+                    "completed",
+                    Some(&format!("翻译 {} 条对白 → {saved_str_bg}", cues.len())),
+                    None,
+                )
+                .await;
+        }
+    });
 
     Ok(Json(TranslateSubtitleResponse {
-        saved_path: saved_str.clone(),
-        cue_count: cues.len(),
-        message: format!("已完成 {} 条对白翻译，保存至 {saved_str}", cues.len()),
+        job_id,
+        saved_path: saved_str,
+        cue_count: 0,
+        message: "已启动后台 LLM 双语翻译任务，可到「任务中心」查看实时批次进度。".to_string(),
     }))
 }
 

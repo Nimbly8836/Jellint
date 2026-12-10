@@ -963,7 +963,11 @@ impl OpenAiSubtitleTranslator {
             ]
         });
 
-        let mut req = self.http.post(format!("{base}/chat/completions")).json(&body);
+        let mut req = self
+            .http
+            .post(format!("{base}/chat/completions"))
+            .timeout(Duration::from_secs(90))
+            .json(&body);
         if !self.settings.llm_api_key.trim().is_empty() {
             req = req.bearer_auth(self.settings.llm_api_key.trim());
         }
