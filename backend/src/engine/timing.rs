@@ -1152,8 +1152,8 @@ fn evaluate_rate(
         let far_z = (far_max - far_mean) / far_std;
 
         let strict_ok = w_score >= 0.15 && (local_offset - best_offset).abs() <= 1.5;
-        let strong_at_global = w_score >= 0.25 && near_z >= 2.8;
-        let local_peak_ok = w_score >= 0.18 && near_z >= 3.0 && near_score >= far_max - 0.08;
+        let strong_at_global = w_score >= 0.25 && near_z >= 1.8;
+        let local_peak_ok = w_score >= 0.18 && near_z >= 2.5 && near_score >= far_max - 0.08;
         let ok = strict_ok || strong_at_global || local_peak_ok;
         supported.push(ok);
         conflicting.push(!ok && far_max >= 0.35 && far_z >= 4.5);
