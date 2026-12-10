@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  FolderOpen,
   FolderSync,
   Layers,
   RefreshCw,
@@ -108,7 +109,14 @@ export function LibraryPage() {
   const [renamePreview, setRenamePreview] = useState<RenameMediaResponse | null>(null)
   const [batchPreview, setBatchPreview] = useState<BatchRenameMediaResponse | null>(null)
   const [autoGrabResult, setAutoGrabResult] = useState<AutoGrabSubtitlesResponse | null>(null)
+  const [inspectMediaId, setInspectMediaId] = useState<number | null>(null)
   const queryClient = useQueryClient()
+
+  const inspectFilesQuery = useQuery({
+    queryKey: ["media-files", inspectMediaId],
+    queryFn: () => api.getMediaFiles(inspectMediaId!),
+    enabled: inspectMediaId !== null,
+  })
 
   const mediaQuery = useQuery({
     queryKey: ["media"],
@@ -553,6 +561,16 @@ export function LibraryPage() {
                         </div>
 
                         <div className="flex flex-wrap gap-2 pl-6">
+                          {m.library_path && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setInspectMediaId(m.id)}
+                            >
+                              <FolderOpen data-icon="inline-start" />
+                              查看文件
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="outline"
@@ -611,16 +629,23 @@ export function LibraryPage() {
                               />
                             </TableCell>
                             <TableCell className="max-w-sm">
-                              <div className="flex flex-col gap-0.5">
+                              <button
+                                type="button"
+                                className="flex max-w-full flex-col gap-0.5 text-left hover:underline"
+                                onClick={() => setInspectMediaId(m.id)}
+                              >
                                 <span className="truncate font-medium">
                                   {m.title} {m.year ? `(${m.year})` : ""}
                                 </span>
                                 {m.library_path && (
-                                  <span className="truncate font-mono text-xs text-muted-foreground">
+                                  <span
+                                    title={m.library_path}
+                                    className="truncate font-mono text-xs text-muted-foreground"
+                                  >
                                     {m.library_path}
                                   </span>
                                 )}
-                              </div>
+                              </button>
                             </TableCell>
                             <TableCell>
                               <div className="flex gap-1">
@@ -651,6 +676,16 @@ export function LibraryPage() {
                             </TableCell>
                             <TableCell className="text-right">
                               <div className="flex justify-end gap-1.5">
+                                {m.library_path && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => setInspectMediaId(m.id)}
+                                  >
+                                    <FolderOpen data-icon="inline-start" />
+                                    文件
+                                  </Button>
+                                )}
                                 <Button
                                   size="sm"
                                   variant="outline"
@@ -1122,6 +1157,128 @@ export function LibraryPage() {
               </DialogFooter>
             </>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Disk Files & Embedded Subtitles Inspector Dialog */}
+      <Dialog
+        open={inspectMediaId !== null}
+        onOpenChange={(open) => {
+          if (!open) setInspectMediaId(null)
+        }}
+      >
+        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>
+              实际磁盘文件与字幕轨：{inspectFilesQuery.data?.title ?? "加载中..."}
+            </DialogTitle>
+            <DialogDescription>
+              查看该条目实际指向的完整路径、目录下全部文件及视频内封字幕轨道。
+            </DialogDescription>
+          </DialogHeader>
+
+          {inspectFilesQuery.isLoading ? (
+            <p className="text-sm text-muted-foreground">正在扫描磁盘目录与媒体轨道...</p>
+          ) : inspectFilesQuery.isError ? (
+            <Alert variant="destructive">
+              <AlertTitle>读取失败</AlertTitle>
+              <AlertDescription>{inspectFilesQuery.error.message}</AlertDescription>
+            </Alert>
+          ) : inspectFilesQuery.data ? (
+            <div className="flex flex-col gap-4">
+              <div className="flex flex-col gap-1.5 rounded-lg border bg-muted/40 p-3 font-mono text-xs">
+                <div>
+                  <span className="font-sans font-medium text-muted-foreground">
+                    当前指向路径：
+                  </span>
+                  <span className="break-all">{inspectFilesQuery.data.local_path || "-"}</span>
+                </div>
+                <div>
+                  <span className="font-sans font-medium text-muted-foreground">
+                    所在检查目录：
+                  </span>
+                  <span className="break-all">{inspectFilesQuery.data.inspect_dir || "-"}</span>
+                </div>
+                {inspectFilesQuery.data.suggested_path && (
+                  <div>
+                    <span className="font-sans font-medium text-muted-foreground">
+                      建议规范路径：
+                    </span>
+                    <span className="break-all">
+                      {inspectFilesQuery.data.suggested_path}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {inspectFilesQuery.data.embedded_subtitles.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    视频内封字幕轨道 ({inspectFilesQuery.data.embedded_subtitles.length})
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {inspectFilesQuery.data.embedded_subtitles.map((s) => (
+                      <Badge key={s.index} variant="outline">
+                        #{s.index} · {s.language ?? "und"} · {s.codec}
+                        {s.title ? ` (${s.title})` : ""}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-medium text-muted-foreground">
+                  目录下实际文件 ({inspectFilesQuery.data.files.length})
+                </span>
+                <ScrollArea className="max-h-72 rounded-lg border p-2.5">
+                  {inspectFilesQuery.data.files.length > 0 ? (
+                    <div className="flex flex-col gap-2">
+                      {inspectFilesQuery.data.files.map((f) => (
+                        <div
+                          key={f.relative_path}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2 text-xs"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <Badge
+                              variant={
+                                f.kind === "video"
+                                  ? "secondary"
+                                  : f.kind === "subtitle"
+                                    ? "outline"
+                                    : "ghost"
+                              }
+                            >
+                              {f.kind === "video"
+                                ? "视频"
+                                : f.kind === "subtitle"
+                                  ? "字幕"
+                                  : "文件"}
+                            </Badge>
+                            {f.is_primary && <Badge>当前指向</Badge>}
+                            <span className="break-all font-mono">{f.relative_path}</span>
+                          </div>
+                          <span className="shrink-0 text-muted-foreground">
+                            {formatBytes(f.size_bytes)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="p-2 text-xs text-muted-foreground">
+                      {inspectFilesQuery.data.exists
+                        ? "目录下暂无文件。"
+                        : "本机找不到该路径（请检查挂载或路径前缀映射）。"}
+                    </p>
+                  )}
+                </ScrollArea>
+              </div>
+            </div>
+          ) : null}
+
+          <DialogFooter>
+            <Button onClick={() => setInspectMediaId(null)}>关闭</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

@@ -231,6 +231,35 @@ fn default_true_bool() -> bool {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct DiskFileEntry {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub kind: String, // "video" | "subtitle" | "other"
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EmbeddedSubtitleStream {
+    pub index: usize,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MediaFilesResponse {
+    pub media_id: i64,
+    pub title: String,
+    pub media_type: String,
+    pub local_path: String,
+    pub inspect_dir: String,
+    pub exists: bool,
+    pub suggested_path: Option<String>,
+    pub files: Vec<DiskFileEntry>,
+    pub embedded_subtitles: Vec<EmbeddedSubtitleStream>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct RenameMoveItem {
     pub from: String,
     pub to: String,
@@ -302,6 +331,7 @@ pub struct TasksOverview {
         search_releases,
         list_profiles,
         list_media,
+        get_media_files,
         list_seasons,
         upsert_season,
         rename_media,
@@ -330,6 +360,9 @@ pub struct TasksOverview {
         Profile,
         ProfileRules,
         MediaItem,
+        DiskFileEntry,
+        EmbeddedSubtitleStream,
+        MediaFilesResponse,
         Season,
         JellyfinLibrary,
         JellyfinSyncResponse,
@@ -385,6 +418,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/search/releases", get(search_releases))
         .route("/profiles", get(list_profiles))
         .route("/media", get(list_media))
+        .route("/media/{id}/files", get(get_media_files))
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
         .route("/media/{id}/rename", post(rename_media))
         .route("/media/batch-rename", post(batch_rename_media))
@@ -650,6 +684,167 @@ async fn list_profiles(State(state): State<AppState>) -> AppResult<Json<Vec<Prof
 #[utoipa::path(get, path = "/api/media", responses((status = 200, body = [MediaItem])))]
 async fn list_media(State(state): State<AppState>) -> AppResult<Json<Vec<MediaItem>>> {
     Ok(Json(state.db.list_media().await?))
+}
+
+#[utoipa::path(get, path = "/api/media/{id}/files", responses((status = 200, body = MediaFilesResponse)))]
+async fn get_media_files(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<MediaFilesResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+
+    let raw_path = media.library_path.clone().unwrap_or_default();
+    let local_str = map_jellyfin_path_to_local(
+        &raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    );
+    let local_path = PathBuf::from(&local_str);
+    let exists = !local_str.trim().is_empty() && local_path.exists();
+
+    let inspect_dir = if local_path.is_file() {
+        local_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| local_path.clone())
+    } else {
+        local_path.clone()
+    };
+
+    let primary_clone = local_path.clone();
+    let inspect_dir_clone = inspect_dir.clone();
+
+    let (files, embedded_subtitles) = tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        if inspect_dir_clone.is_dir() {
+            let mut stack = vec![inspect_dir_clone.clone()];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&cur) else {
+                    continue;
+                };
+                for item in rd.flatten() {
+                    let p = item.path();
+                    if p.is_dir() {
+                        // For movies, only list direct files inside the movie's own folder
+                        // For TV series, recurse into Season folders (up to 300 files cap)
+                        if !primary_clone.is_file() && entries.len() < 300 {
+                            stack.push(p);
+                        }
+                    } else if p.is_file() {
+                        let rel = p
+                            .strip_prefix(&inspect_dir_clone)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .into_owned();
+                        let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
+                        let lower = rel.to_lowercase();
+                        let kind = if is_video_file(&p) {
+                            "video"
+                        } else if [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
+                            .iter()
+                            .any(|ext| lower.ends_with(ext))
+                        {
+                            "subtitle"
+                        } else {
+                            "other"
+                        };
+                        entries.push(DiskFileEntry {
+                            relative_path: rel,
+                            size_bytes,
+                            kind: kind.to_string(),
+                            is_primary: p == primary_clone,
+                        });
+                    }
+                }
+            }
+            entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        }
+
+        let probe_target = if primary_clone.is_file() {
+            Some(primary_clone)
+        } else {
+            None
+        };
+        let embedded = probe_target
+            .as_deref()
+            .map(probe_embedded_subtitle_streams)
+            .unwrap_or_default();
+
+        (entries, embedded)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("file inspection task failed: {e}")))?;
+
+    Ok(Json(MediaFilesResponse {
+        media_id: media.id,
+        title: media.title,
+        media_type: media.media_type,
+        local_path: local_str,
+        inspect_dir: inspect_dir.to_string_lossy().into_owned(),
+        exists,
+        suggested_path: media.suggested_path,
+        files,
+        embedded_subtitles,
+    }))
+}
+
+fn probe_embedded_subtitle_streams(video_path: &std::path::Path) -> Vec<EmbeddedSubtitleStream> {
+    let Ok(output) = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-select_streams",
+            "s",
+        ])
+        .arg(video_path)
+        .output()
+    else {
+        return vec![];
+    };
+    if !output.status.success() {
+        return vec![];
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return vec![];
+    };
+    val.get("streams")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let index = s.get("index").and_then(serde_json::Value::as_u64)? as usize;
+                    let codec = s
+                        .get("codec_name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let tags = s.get("tags");
+                    let language = tags
+                        .and_then(|t| t.get("language"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToString::to_string);
+                    let title = tags
+                        .and_then(|t| t.get("title"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToString::to_string);
+                    Some(EmbeddedSubtitleStream {
+                        index,
+                        codec,
+                        language,
+                        title,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[utoipa::path(get, path = "/api/media/{id}/seasons", responses((status = 200, body = [Season])))]

@@ -166,6 +166,32 @@ export interface JellyfinSyncResponse {
   needs_rename: number
 }
 
+export interface DiskFileEntry {
+  relative_path: string
+  size_bytes: number
+  kind: "video" | "subtitle" | "other" | string
+  is_primary: boolean
+}
+
+export interface EmbeddedSubtitleStream {
+  index: number
+  codec: string
+  language: string | null
+  title: string | null
+}
+
+export interface MediaFilesResponse {
+  media_id: number
+  title: string
+  media_type: string
+  local_path: string
+  inspect_dir: string
+  exists: boolean
+  suggested_path: string | null
+  files: DiskFileEntry[]
+  embedded_subtitles: EmbeddedSubtitleStream[]
+}
+
 export interface RenameMoveItem {
   from: string
   to: string
@@ -367,6 +393,7 @@ export const api = {
   searchReleases: (q: string) =>
     request<ReleaseCandidate[]>(`/api/search/releases?q=${encodeURIComponent(q)}`),
   listMedia: () => request<MediaItem[]>("/api/media"),
+  getMediaFiles: (id: number) => request<MediaFilesResponse>(`/api/media/${id}/files`),
   listJellyfinLibraries: () => request<JellyfinLibrary[]>("/api/jellyfin/libraries"),
   syncJellyfin: () =>
     request<JellyfinSyncResponse>("/api/jellyfin/sync", {
