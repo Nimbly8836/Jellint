@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,6 +11,11 @@ use utoipa::ToSchema;
 use crate::domain::{MediaItem, ReleaseCandidate, SubtitleSettings};
 use crate::error::{AppError, AppResult};
 use crate::providers::subtitle::SubtitleCandidate;
+
+fn re_numbered_dup_file() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(.+?)\.(\d+)\.(ass|srt|ssa|vtt|webvtt|sub|idx)$").unwrap())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct LlmReviewVerdict {
@@ -22,6 +30,9 @@ pub struct LlmReviewVerdict {
     /// Relative paths inside `inspect_dir` suggested for safe cleanup (e.g. duplicate subtitles)
     #[serde(default)]
     pub cleanup_paths: Vec<String>,
+    /// Internal group IDs returned by LLM when approving pre-grouped redundant files
+    #[serde(default, skip_serializing)]
+    pub cleanup_groups: Vec<String>,
 }
 
 /// Three-zone routing decision for deterministic score vs gray-zone LLM escalation.
@@ -79,7 +90,7 @@ impl LlmReviewer {
         let mut req = self
             .http
             .post(format!("{base}/chat/completions"))
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(60))
             .json(&body);
         if !self.settings.llm_api_key.trim().is_empty() {
             req = req.bearer_auth(self.settings.llm_api_key.trim());
@@ -193,27 +204,62 @@ impl LlmReviewer {
 
     /// Audits actual disk files inside a media folder to flag duplicate subtitles, misclassified extras/SPs,
     /// wrong episode offsets, or collection directory risks.
+    /// Pre-groups repetitive numbered subtitle spam in Rust so the LLM only needs ~100 output tokens!
     pub async fn review_media_files(
         &self,
         media: &MediaItem,
         inspect_dir: &str,
         files: &[(String, u64, String, bool)],
     ) -> AppResult<LlmReviewVerdict> {
-        let system = "You are a Jellyfin/Emby media library auditor. Inspect the actual disk files under a movie or series directory and flag anomalies: duplicate/spam subtitles (e.g. .chi.0.ass ... .chi.100.ass — keep the cleanest 1-2 subtitles like .chi.ass/.chi.srt and list redundant numbered copies in cleanup_paths), misplaced SP/OVA/extra videos, anime episode offset issues, or mixed collection folders. NEVER put the primary video file in cleanup_paths! Only put exact relative_path strings from the provided file list into cleanup_paths. Return ONLY valid JSON: {\"verdict\":\"approve|warn|reject\",\"selected_index\":null,\"summary\":\"简短中文体检结论\",\"issues\":[\"...\"],\"cleanup_paths\":[\"exact_relative_path\"]}.";
+        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut regular_files: Vec<Value> = Vec::new();
 
-        // Send up to 160 file entries (keeping prompt compact while covering huge subtitle spam dirs)
-        let compact_files: Vec<_> = files
-            .iter()
-            .take(160)
-            .map(|(rel, sz, kind, primary)| {
-                json!({
+        for (rel, sz, kind, primary) in files {
+            if !primary && kind != "video" {
+                if let Some(caps) = re_numbered_dup_file().captures(rel) {
+                    let pattern = format!("{}.<N>.{}", &caps[1], &caps[3]);
+                    grouped.entry(pattern).or_default().push(rel.clone());
+                    continue;
+                }
+            }
+            if regular_files.len() < 40 {
+                regular_files.push(json!({
                     "relative_path": rel,
                     "size_bytes": sz,
                     "kind": kind,
                     "is_primary": primary,
-                })
-            })
-            .collect();
+                }));
+            }
+        }
+
+        // Convert groups with >= 2 numbered files into compact group IDs; singletons stay in regular_files
+        let mut group_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut compact_groups: Vec<Value> = Vec::new();
+        let mut group_counter = 0usize;
+
+        for (pattern, paths) in grouped {
+            if paths.len() >= 2 {
+                group_counter += 1;
+                let gid = format!("dup_{group_counter}");
+                compact_groups.push(json!({
+                    "group_id": gid,
+                    "pattern": pattern,
+                    "count": paths.len(),
+                    "examples": paths.iter().take(3).collect::<Vec<_>>(),
+                }));
+                group_map.insert(gid, paths);
+            } else if let Some(only) = paths.into_iter().next() {
+                if regular_files.len() < 40 {
+                    regular_files.push(json!({
+                        "relative_path": only,
+                        "kind": "subtitle",
+                        "is_primary": false,
+                    }));
+                }
+            }
+        }
+
+        let system = "You are a Jellyfin/Emby media library auditor. Inspect the compact file summary and numbered duplicate groups under a movie/series directory. Flag issues (duplicate numbered subtitle spam, misplaced SP/OVA, episode offset hints, collection risks). To recommend cleaning a duplicate group, put its `group_id` into `cleanup_groups` (do NOT list hundreds of filenames manually!). To recommend cleaning individual non-video files, put exact `relative_path` into `cleanup_paths`. NEVER suggest deleting any video file. Return ONLY valid JSON: {\"verdict\":\"approve|warn|reject\",\"selected_index\":null,\"summary\":\"简短中文体检结论\",\"issues\":[\"...\"],\"cleanup_groups\":[\"dup_1\"],\"cleanup_paths\":[]}.";
 
         let payload = serde_json::to_string(&json!({
             "media": {
@@ -225,10 +271,24 @@ impl LlmReviewer {
                 "inspect_dir": inspect_dir,
                 "total_files": files.len(),
             },
-            "files": compact_files,
+            "duplicate_groups": compact_groups,
+            "files": regular_files,
         }))?;
 
-        self.call_json_review(system, &payload).await
+        let mut verdict = self.call_json_review(system, &payload).await?;
+
+        // Expand any approved `cleanup_groups` back into exact disk relative_paths in Rust
+        for gid in &verdict.cleanup_groups {
+            if let Some(paths) = group_map.get(gid) {
+                for p in paths {
+                    if !verdict.cleanup_paths.contains(p) {
+                        verdict.cleanup_paths.push(p.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(verdict)
     }
 }
 
