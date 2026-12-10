@@ -1044,6 +1044,39 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-timing-check">
+                    下载前离线时间轴对比校验（5.1 中置人声 / PGS 并发赛马）
+                  </FieldLabel>
+                  <Switch
+                    id="sub-timing-check"
+                    checked={form.subtitles.timing_validation_enabled ?? true}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          timing_validation_enabled: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-timing-shift">
+                    自动纠偏（全局平移 / 帧率缩放 / 剪辑跳变分段对齐）
+                  </FieldLabel>
+                  <Switch
+                    id="sub-timing-shift"
+                    checked={form.subtitles.timing_auto_shift ?? true}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, timing_auto_shift: checked },
+                      })
+                    }
+                  />
+                </Field>
                 <Field>
                   <FieldLabel htmlFor="sub-min-score">自动抓取最低分数阈值</FieldLabel>
                   <Input

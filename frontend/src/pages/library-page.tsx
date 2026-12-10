@@ -75,6 +75,7 @@ import {
   type LlmReviewVerdict,
   type MediaItem,
   type RenameMediaResponse,
+  type VerifySubtitleTimingResponse,
 } from "@/lib/api"
 
 type LibraryFilter =
@@ -103,9 +104,13 @@ function subtitleBadge(status: string) {
 function CategorizedFilesList({
   files,
   exists,
+  verifyingPath,
+  onVerifySubtitle,
 }: {
   files: DiskFileEntry[]
   exists: boolean
+  verifyingPath?: string | null
+  onVerifySubtitle?: (relativePath: string) => void
 }) {
   const groups = useMemo(() => {
     const videos = files.filter((f) => f.kind === "video")
@@ -191,9 +196,24 @@ function CategorizedFilesList({
                           {f.relative_path}
                         </span>
                       </div>
-                      <span className="shrink-0 text-muted-foreground">
-                        {formatBytes(f.size_bytes)}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {group.key === "subtitle" &&
+                          onVerifySubtitle &&
+                          /\.(ass|ssa|srt)$/i.test(f.relative_path) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={verifyingPath !== null && verifyingPath !== undefined}
+                              onClick={() => onVerifySubtitle(f.relative_path)}
+                            >
+                              <Wand2 data-icon="inline-start" />
+                              {verifyingPath === f.relative_path ? "验轴中..." : "验轴"}
+                            </Button>
+                          )}
+                        <span className="text-muted-foreground">
+                          {formatBytes(f.size_bytes)}
+                        </span>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -224,6 +244,8 @@ export function LibraryPage() {
   const [autoGrabResult, setAutoGrabResult] = useState<AutoGrabSubtitlesResponse | null>(null)
   const [inspectMediaId, setInspectMediaId] = useState<number | null>(null)
   const [fileReview, setFileReview] = useState<LlmReviewVerdict | null>(null)
+  const [timingCheck, setTimingCheck] = useState<VerifySubtitleTimingResponse | null>(null)
+  const [verifyingSubPath, setVerifyingSubPath] = useState<string | null>(null)
   const [submittedTranslateIds, setSubmittedTranslateIds] = useState<number[]>([])
   const queryClient = useQueryClient()
 
@@ -265,6 +287,29 @@ export function LibraryPage() {
       setBanner({ ok: true, text: res.message })
     },
     onError: (err) => setBanner({ ok: false, text: `清理文件失败：${err.message}` }),
+  })
+
+  const verifyTimingMutation = useMutation({
+    mutationFn: ({
+      id,
+      relativePath,
+      apply,
+    }: {
+      id: number
+      relativePath: string
+      apply: boolean
+    }) => {
+      setVerifyingSubPath(relativePath)
+      return api.verifySubtitleTiming(id, relativePath, apply)
+    },
+    onSuccess: (res) => {
+      setTimingCheck(res)
+      if (res.applied) {
+        setBanner({ ok: true, text: res.message })
+      }
+    },
+    onError: (err) => setBanner({ ok: false, text: `时间轴校验失败：${err.message}` }),
+    onSettled: () => setVerifyingSubPath(null),
   })
 
   const mediaQuery = useQuery({
@@ -1342,6 +1387,7 @@ export function LibraryPage() {
           if (!open) {
             setInspectMediaId(null)
             setFileReview(null)
+            setTimingCheck(null)
           }
         }}
       >
@@ -1477,6 +1523,69 @@ export function LibraryPage() {
                 </Card>
               )}
 
+              {timingCheck && inspectMediaId !== null && (
+                <Card className="border-primary/40 bg-muted/30">
+                  <CardHeader className="pb-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <CardTitle className="flex items-center gap-1.5 text-sm">
+                        <Wand2 className="size-4" />
+                        字幕时间轴对比：{timingCheck.relative_path}
+                      </CardTitle>
+                      <Badge
+                        variant={
+                          timingCheck.verdict.accepted ? "default" : "destructive"
+                        }
+                      >
+                        {timingCheck.applied
+                          ? "已写回对齐"
+                          : timingCheck.verdict.accepted
+                            ? timingCheck.verdict.corrected
+                              ? "可自动对齐"
+                              : "已精准对齐"
+                            : "时间轴不匹配"}
+                      </Badge>
+                    </div>
+                    <CardDescription>{timingCheck.message}</CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-2 text-xs">
+                    <div className="flex flex-wrap gap-2 text-muted-foreground">
+                      <span>参考源：{timingCheck.verdict.method}</span>
+                      <span>相关性：{timingCheck.verdict.score.toFixed(2)}</span>
+                      <span>Z-score：{timingCheck.verdict.peak_z.toFixed(1)}</span>
+                      {timingCheck.verdict.window_offsets.length > 0 && (
+                        <span className="font-mono">
+                          各窗偏移(s)：[
+                          {timingCheck.verdict.window_offsets
+                            .map((v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}`)
+                            .join(", ")}
+                          ]
+                        </span>
+                      )}
+                    </div>
+                    {timingCheck.verdict.accepted &&
+                      timingCheck.verdict.corrected &&
+                      !timingCheck.applied && (
+                        <div>
+                          <Button
+                            size="sm"
+                            disabled={verifyTimingMutation.isPending}
+                            onClick={() =>
+                              verifyTimingMutation.mutate({
+                                id: inspectMediaId,
+                                relativePath: timingCheck.relative_path,
+                                apply: true,
+                              })
+                            }
+                          >
+                            <Wand2 data-icon="inline-start" />
+                            应用时间轴纠偏并写回文件
+                          </Button>
+                        </div>
+                      )}
+                  </CardContent>
+                </Card>
+              )}
+
               <div className="flex flex-col gap-2">
                 <span className="text-xs font-medium text-muted-foreground">
                   目录下实际文件（共 {inspectFilesQuery.data.files.length} 个，按类型折叠）
@@ -1484,6 +1593,17 @@ export function LibraryPage() {
                 <CategorizedFilesList
                   files={inspectFilesQuery.data.files}
                   exists={inspectFilesQuery.data.exists}
+                  verifyingPath={verifyingSubPath}
+                  onVerifySubtitle={
+                    inspectMediaId !== null
+                      ? (relPath) =>
+                          verifyTimingMutation.mutate({
+                            id: inspectMediaId,
+                            relativePath: relPath,
+                            apply: false,
+                          })
+                      : undefined
+                  }
                 />
               </div>
             </div>

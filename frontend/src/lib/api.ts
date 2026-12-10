@@ -69,6 +69,8 @@ export interface SubtitleSettings {
   llm_review_enabled: boolean
   llm_auto_accept_score: number
   llm_review_min_score: number
+  timing_validation_enabled: boolean
+  timing_auto_shift: boolean
 }
 
 export interface AutopilotSettings {
@@ -335,10 +337,41 @@ export interface SubtitleCandidate {
   score: number
 }
 
+export interface TimingSegment {
+  start_secs: number
+  end_secs: number
+  rate: number
+  offset_secs: number
+}
+
+export interface TimingVerdict {
+  accepted: boolean
+  method: string
+  score: number
+  peak_z: number
+  offset_secs: number
+  rate: number
+  segmented: boolean
+  cut_point_secs: number | null
+  corrected: boolean
+  segments: TimingSegment[]
+  window_offsets: number[]
+  window_scores: number[]
+  summary: string
+}
+
+export interface VerifySubtitleTimingResponse {
+  relative_path: string
+  applied: boolean
+  verdict: TimingVerdict
+  message: string
+}
+
 export interface DownloadSubtitleResponse {
   saved_path: string
   bytes: number
   message: string
+  timing?: TimingVerdict | null
 }
 
 export interface AutoGrabItemResult {
@@ -431,6 +464,11 @@ export const api = {
     request<CleanupFilesResponse>(`/api/media/${id}/cleanup`, {
       method: "POST",
       body: JSON.stringify({ relative_paths }),
+    }),
+  verifySubtitleTiming: (id: number, relative_path: string, apply = false) =>
+    request<VerifySubtitleTimingResponse>(`/api/media/${id}/subtitles/verify`, {
+      method: "POST",
+      body: JSON.stringify({ relative_path, apply }),
     }),
   listJellyfinLibraries: () => request<JellyfinLibrary[]>("/api/jellyfin/libraries"),
   syncJellyfin: () =>

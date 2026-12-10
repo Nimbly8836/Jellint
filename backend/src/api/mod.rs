@@ -29,6 +29,9 @@ use crate::engine::organizer::{
 use crate::engine::parser::parse_release_title;
 use crate::engine::reviewer::{classify_score_zone, LlmReviewVerdict, LlmReviewer, ScoreZone};
 use crate::engine::scorer::score_candidate;
+use crate::engine::timing::{
+    extract_or_load_reference, validate_and_align_subtitle, TimingSegment, TimingVerdict,
+};
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
 use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClient, TorrentInfo};
@@ -224,12 +227,30 @@ pub struct DownloadSubtitleInput {
     pub filename: String,
     pub language: String,
     pub episode: Option<i32>,
+    #[serde(default)]
+    pub skip_timing_check: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DownloadSubtitleResponse {
     pub saved_path: String,
     pub bytes: usize,
+    pub message: String,
+    pub timing: Option<TimingVerdict>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct VerifySubtitleTimingInput {
+    pub relative_path: String,
+    #[serde(default)]
+    pub apply: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct VerifySubtitleTimingResponse {
+    pub relative_path: String,
+    pub applied: bool,
+    pub verdict: TimingVerdict,
     pub message: String,
 }
 
@@ -420,6 +441,7 @@ pub struct TasksOverview {
         get_media_files,
         review_media_files,
         cleanup_media_files,
+        verify_media_subtitle_timing,
         list_seasons,
         upsert_season,
         rename_media,
@@ -485,6 +507,10 @@ pub struct TasksOverview {
         SubtitleCandidate,
         DownloadSubtitleInput,
         DownloadSubtitleResponse,
+        VerifySubtitleTimingInput,
+        VerifySubtitleTimingResponse,
+        TimingSegment,
+        TimingVerdict,
         AutoGrabSubtitlesInput,
         AutoGrabItemResult,
         AutoGrabSubtitlesResponse,
@@ -520,6 +546,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/{id}/files", get(get_media_files))
         .route("/media/{id}/review", post(review_media_files))
         .route("/media/{id}/cleanup", post(cleanup_media_files))
+        .route(
+            "/media/{id}/subtitles/verify",
+            post(verify_media_subtitle_timing),
+        )
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
         .route("/media/{id}/rename", post(rename_media))
         .route("/media/batch-rename", post(batch_rename_media))
@@ -3111,37 +3141,88 @@ async fn download_subtitle(
         }
     };
 
-    let (ext, sub_bytes) = extract_best_subtitle(&raw_bytes, &input.filename, input.episode)?;
+    let (ext, mut sub_bytes) = extract_best_subtitle(&raw_bytes, &input.filename, input.episode)?;
     let lang_tag = normalize_lang_tag(&input.language);
 
-    let target_path = if local_media_path.is_file() {
-        let stem = local_media_path
+    let video_file = if local_media_path.is_file() {
+        Some(local_media_path.clone())
+    } else {
+        find_video_in_dir(&local_media_path, input.episode)
+    };
+
+    let target_path = if let Some(ref vf) = video_file {
+        let stem = vf
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("subtitle");
-        let parent = local_media_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let parent = vf.parent().unwrap_or(&local_media_path);
         parent.join(format!("{stem}.{lang_tag}.{ext}"))
     } else {
-        // Directory (TV series): try matching episode video file or save cleanly in folder
-        if let Some(ep_video) = find_video_in_dir(&local_media_path, input.episode) {
-            let stem = ep_video
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("subtitle");
-            ep_video
-                .parent()
-                .unwrap_or(&local_media_path)
-                .join(format!("{stem}.{lang_tag}.{ext}"))
-        } else {
-            let clean = sanitize_filename(&input.filename);
-            local_media_path.join(format!("{clean}.{lang_tag}.{ext}"))
-        }
+        let clean = sanitize_filename(&input.filename);
+        local_media_path.join(format!("{clean}.{lang_tag}.{ext}"))
     };
+
+    let mut timing_verdict: Option<TimingVerdict> = None;
+    if settings.subtitles.timing_validation_enabled && !input.skip_timing_check {
+        if let Some(ref vf) = video_file {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        0.55,
+                        "正在并发抽样视频参考轴并校验字幕时间轴...",
+                        &format!("启用离线时间轴校验：{}", vf.display()),
+                    )
+                    .await;
+            }
+            match extract_or_load_reference(vf, &state.config.timing_cache_dir()).await {
+                Ok(reference) => {
+                    let sub_text = String::from_utf8_lossy(&sub_bytes).into_owned();
+                    let (verdict, aligned) = validate_and_align_subtitle(
+                        &reference,
+                        &sub_text,
+                        settings.subtitles.timing_auto_shift,
+                        Some(vf.as_path()),
+                    )
+                    .await;
+                    if !verdict.accepted {
+                        let err_msg = format!(
+                            "时间轴校验未通过（已拒绝保存）：{}",
+                            verdict.summary
+                        );
+                        if let Some(jid) = job_id {
+                            let _ = state
+                                .db
+                                .finish_job(jid, "failed", None, Some(&err_msg))
+                                .await;
+                        }
+                        return Err(AppError::BadRequest(err_msg));
+                    }
+                    if let Some(fixed) = aligned {
+                        sub_bytes = fixed.into_bytes();
+                    }
+                    timing_verdict = Some(verdict);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        video = %vf.display(),
+                        error = %err,
+                        "timing reference unavailable, saving subtitle without timing gate"
+                    );
+                }
+            }
+        }
+    }
 
     std::fs::write(&target_path, &sub_bytes)?;
 
     let saved_str = target_path.to_string_lossy().into_owned();
-    let summary = format!("已下载外挂字幕 ({})", input.provider);
+    let timing_note = timing_verdict
+        .as_ref()
+        .map(|v| format!(" · {}", v.summary))
+        .unwrap_or_default();
+    let summary = format!("已下载外挂字幕 ({}){timing_note}", input.provider);
     let _ = sqlx::query(
         "UPDATE media_items SET subtitle_status = 'external', subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
     )
@@ -3158,14 +3239,105 @@ async fn download_subtitle(
     if let Some(jid) = job_id {
         let _ = state
             .db
-            .finish_job(jid, "completed", Some(&format!("已保存：{saved_str}")), None)
+            .finish_job(
+                jid,
+                "completed",
+                Some(&format!("已保存：{saved_str}{timing_note}")),
+                None,
+            )
             .await;
     }
 
     Ok(Json(DownloadSubtitleResponse {
         saved_path: saved_str.clone(),
         bytes: sub_bytes.len(),
-        message: format!("字幕已保存到 {saved_str} 并通知 Jellyfin 刷新"),
+        message: format!("字幕已保存到 {saved_str}{timing_note} 并通知 Jellyfin 刷新"),
+        timing: timing_verdict,
+    }))
+}
+
+/// Offline-verifies (and optionally auto-aligns) an existing external `.srt`/`.ass` subtitle file
+/// inside a media item's directory against the video's PGS / 5.1 center-channel speech reference.
+#[utoipa::path(
+    post,
+    path = "/api/media/{id}/subtitles/verify",
+    params(("id" = i64, Path, description = "Media item ID")),
+    request_body = VerifySubtitleTimingInput,
+    responses((status = 200, body = VerifySubtitleTimingResponse))
+)]
+async fn verify_media_subtitle_timing(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<VerifySubtitleTimingInput>,
+) -> AppResult<Json<VerifySubtitleTimingResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let raw_media_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体没有已记录的本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_media_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    let inspect_dir = if local_path.is_file() {
+        local_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| local_path.clone())
+    } else {
+        local_path.clone()
+    };
+    let canonical_root = std::fs::canonicalize(&inspect_dir)?;
+    let sub_path = std::fs::canonicalize(inspect_dir.join(&input.relative_path))
+        .map_err(|_| AppError::NotFound(format!("未找到字幕文件：{}", input.relative_path)))?;
+    if !sub_path.starts_with(&canonical_root) || !sub_path.is_file() {
+        return Err(AppError::BadRequest("非法字幕路径".into()));
+    }
+
+    let video_path = if local_path.is_file() {
+        local_path
+    } else {
+        find_video_in_dir(&inspect_dir, None).ok_or_else(|| {
+            AppError::BadRequest(format!("目录中未找到对应视频文件：{}", inspect_dir.display()))
+        })?
+    };
+
+    let sub_bytes = std::fs::read(&sub_path)?;
+    let sub_text = String::from_utf8_lossy(&sub_bytes).into_owned();
+    let reference = extract_or_load_reference(&video_path, &state.config.timing_cache_dir()).await?;
+    let (verdict, aligned) =
+        validate_and_align_subtitle(&reference, &sub_text, true, Some(&video_path)).await;
+
+    let mut applied = false;
+    if input.apply && verdict.accepted {
+        if let Some(fixed) = aligned {
+            std::fs::write(&sub_path, fixed.as_bytes())?;
+            applied = true;
+            if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+                let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+                let _ = jf.refresh_library().await;
+            }
+        }
+    }
+
+    let message = if applied {
+        format!("已写回对齐后的字幕（{}）：{}", input.relative_path, verdict.summary)
+    } else {
+        verdict.summary.clone()
+    };
+
+    Ok(Json(VerifySubtitleTimingResponse {
+        relative_path: input.relative_path,
+        applied,
+        verdict,
+        message,
     }))
 }
 
@@ -3371,10 +3543,20 @@ async fn execute_auto_grab_subtitles(
         let min_review = settings.subtitles.llm_review_min_score;
 
         let mut skip_reason: Option<String> = None;
-        let best = match top_score {
+        let race_pool: Vec<SubtitleCandidate> = match top_score {
             Some(s) if s >= auto_accept => {
-                // High confidence: accept directly with 0 LLM calls
-                candidates.into_iter().next()
+                // High confidence: race up to top 4 strong candidates in parallel when timing check is on
+                let pool: Vec<_> = candidates
+                    .iter()
+                    .filter(|c| c.score >= min_score.min(auto_accept))
+                    .take(4)
+                    .cloned()
+                    .collect();
+                if pool.is_empty() {
+                    candidates.into_iter().take(1).collect()
+                } else {
+                    pool
+                }
             }
             Some(s) if s >= min_review => {
                 // Ambiguous gray zone: escalate Top 5 to LLM reviewer when enabled
@@ -3411,39 +3593,56 @@ async fn execute_auto_grab_subtitles(
                                     .await;
                             }
                             if verdict.verdict == "approve" {
-                                verdict
+                                let mut pool = Vec::new();
+                                if let Some(chosen) = verdict
                                     .selected_index
                                     .and_then(|i| candidates.get(i).cloned())
+                                {
+                                    pool.push(chosen);
+                                }
+                                for c in candidates.iter().filter(|c| c.score >= min_review) {
+                                    if pool.len() >= 3 {
+                                        break;
+                                    }
+                                    if !pool.iter().any(|p| p.id == c.id && p.provider == c.provider) {
+                                        pool.push(c.clone());
+                                    }
+                                }
+                                pool
                             } else {
                                 skip_reason = Some(format!("LLM 审核拦截：{}", verdict.summary));
-                                None
+                                vec![]
                             }
                         }
                         Err(err) => {
                             skip_reason = Some(format!("灰区 LLM 审核失败：{err}"));
-                            None
+                            vec![]
                         }
                     }
                 } else if s >= min_score {
-                    candidates.into_iter().next()
+                    candidates
+                        .into_iter()
+                        .filter(|c| c.score >= min_score)
+                        .take(4)
+                        .collect()
                 } else {
                     skip_reason = Some(format!("最高 {s} 分，低于阈值 {min_score}"));
-                    None
+                    vec![]
                 }
             }
             Some(s) => {
                 skip_reason = Some(format!("最高仅 {s} 分，低于送审门槛 {min_review}，代码直接淘汰"));
-                None
+                vec![]
             }
             None => {
                 skip_reason = Some("各字幕源均未搜到候选".to_string());
-                None
+                vec![]
             }
         };
 
-        let Some(candidate) = best else {
+        if race_pool.is_empty() {
             skipped += 1;
-            let msg = skip_reason.unwrap_or_else(|| format!("未找到满足条件的候选字幕"));
+            let msg = skip_reason.unwrap_or_else(|| "未找到满足条件的候选字幕".to_string());
             if let Some(jid) = job_id {
                 let _ = state
                     .db
@@ -3465,35 +3664,212 @@ async fn execute_auto_grab_subtitles(
                 message: msg,
             });
             continue;
-        };
-
-        if let Some(jid) = job_id {
-            let _ = state
-                .db
-                .update_job_step(
-                    jid,
-                    ((idx as f64) + 0.65) / (total_targets.max(1) as f64),
-                    &format!(
-                        "({step_num}/{total_targets}) 命中 [{} · {}分]，正在下载《{}》字幕...",
-                        candidate.provider, candidate.score, media.title
-                    ),
-                    &format!(
-                        "({step_num}/{total_targets}) 命中 {} ({}分)：{}，开始下载",
-                        candidate.provider, candidate.score, candidate.filename
-                    ),
-                )
-                .await;
         }
 
-        let dl_res = match candidate.provider.as_str() {
-            "assrt" => assrt.download(&candidate).await,
-            "subdl" => subdl.download(&candidate).await,
-            "animetosho" => tosho.download(&candidate).await,
-            _ => continue,
+        let video_file = if local_path.is_file() {
+            Some(local_path.clone())
+        } else {
+            find_video_in_dir(&local_path, None)
         };
 
-        match dl_res.and_then(|bytes| extract_best_subtitle(&bytes, &candidate.filename, None)) {
-            Ok((ext, sub_bytes)) => {
+        // Parallel candidate racing with offline timing validation when enabled!
+        let mut chosen_download: Option<(SubtitleCandidate, String, Vec<u8>, Option<TimingVerdict>)> =
+            None;
+        let mut timing_reject_notes: Vec<String> = Vec::new();
+        let mut last_dl_err: Option<String> = None;
+
+        let shared_ref = if settings.subtitles.timing_validation_enabled {
+            if let Some(ref vf) = video_file {
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            ((idx as f64) + 0.65) / (total_targets.max(1) as f64),
+                            &format!(
+                                "({step_num}/{total_targets}) 并发验轴赛马（{} 个候选）：《{}》...",
+                                race_pool.len(),
+                                media.title
+                            ),
+                            &format!(
+                                "({step_num}/{total_targets}) 提取/加载参考轴并并发比对 {} 个字幕候选",
+                                race_pool.len()
+                            ),
+                        )
+                        .await;
+                }
+                extract_or_load_reference(vf, &state.config.timing_cache_dir())
+                    .await
+                    .ok()
+                    .map(Arc::new)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(reference) = shared_ref {
+            let mut join_set = tokio::task::JoinSet::new();
+            let auto_shift = settings.subtitles.timing_auto_shift;
+            for (rank, cand) in race_pool.iter().cloned().enumerate() {
+                let assrt_c = assrt.clone();
+                let subdl_c = subdl.clone();
+                let tosho_c = tosho.clone();
+                let ref_c = reference.clone();
+                let vf_c = video_file.clone();
+                join_set.spawn(async move {
+                    let dl_res = match cand.provider.as_str() {
+                        "assrt" => assrt_c.download(&cand).await,
+                        "subdl" => subdl_c.download(&cand).await,
+                        "animetosho" => tosho_c.download(&cand).await,
+                        other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),
+                    };
+                    let (ext, mut sub_bytes) =
+                        match dl_res.and_then(|b| extract_best_subtitle(&b, &cand.filename, None)) {
+                            Ok(pair) => pair,
+                            Err(err) => return (rank, cand, Err(err.to_string())),
+                        };
+                    let sub_text = String::from_utf8_lossy(&sub_bytes).into_owned();
+                    let (verdict, aligned) =
+                        validate_and_align_subtitle(&ref_c, &sub_text, auto_shift, vf_c.as_deref())
+                            .await;
+                    if let Some(fixed) = aligned {
+                        sub_bytes = fixed.into_bytes();
+                    }
+                    (rank, cand, Ok((ext, sub_bytes, verdict)))
+                });
+            }
+
+            let mut winners: Vec<(f64, usize, SubtitleCandidate, String, Vec<u8>, TimingVerdict)> =
+                Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                let Ok((rank, cand, res)) = joined else {
+                    continue;
+                };
+                match res {
+                    Ok((ext, bytes, verdict)) => {
+                        if verdict.accepted {
+                            // Rank score: exact alignment bonus + timing correlation + provider score
+                            let exact_bonus = if !verdict.corrected { 0.08 } else { 0.0 };
+                            let seg_penalty = if verdict.segmented { -0.02 } else { 0.0 };
+                            let composite = verdict.score
+                                + exact_bonus
+                                + seg_penalty
+                                + (cand.score as f64) * 0.001;
+                            winners.push((composite, rank, cand, ext, bytes, verdict));
+                        } else {
+                            timing_reject_notes
+                                .push(format!("[{}] {}", cand.provider, verdict.summary));
+                        }
+                    }
+                    Err(err) => {
+                        last_dl_err = Some(err);
+                    }
+                }
+            }
+            winners.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            if let Some((_, _, cand, ext, bytes, verdict)) = winners.into_iter().next() {
+                chosen_download = Some((cand, ext, bytes, Some(verdict)));
+            }
+        } else {
+            // Timing validation disabled or video reference unavailable -> download top candidate directly
+            let candidate = race_pool.into_iter().next().unwrap();
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        ((idx as f64) + 0.65) / (total_targets.max(1) as f64),
+                        &format!(
+                            "({step_num}/{total_targets}) 命中 [{} · {}分]，正在下载《{}》字幕...",
+                            candidate.provider, candidate.score, media.title
+                        ),
+                        &format!(
+                            "({step_num}/{total_targets}) 命中 {} ({}分)：{}，开始下载",
+                            candidate.provider, candidate.score, candidate.filename
+                        ),
+                    )
+                    .await;
+            }
+            let dl_res = match candidate.provider.as_str() {
+                "assrt" => assrt.download(&candidate).await,
+                "subdl" => subdl.download(&candidate).await,
+                "animetosho" => tosho.download(&candidate).await,
+                other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),
+            };
+            match dl_res.and_then(|bytes| extract_best_subtitle(&bytes, &candidate.filename, None)) {
+                Ok((ext, sub_bytes)) => {
+                    chosen_download = Some((candidate, ext, sub_bytes, None));
+                }
+                Err(err) => {
+                    last_dl_err = Some(err.to_string());
+                }
+            }
+        }
+
+        let Some((candidate, ext, sub_bytes, timing_verdict)) = chosen_download else {
+            if !timing_reject_notes.is_empty() {
+                skipped += 1;
+                let msg = format!(
+                    "全部 {} 个候选均未通过时间轴校验（已拦截错版本）：{}",
+                    timing_reject_notes.len(),
+                    timing_reject_notes[0]
+                );
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct,
+                            &format!("({step_num}/{total_targets}) 验轴拦截《{}》", media.title),
+                            &format!("({step_num}/{total_targets}) ✗ {msg}"),
+                        )
+                        .await;
+                }
+                items.push(AutoGrabItemResult {
+                    media_id: media.id,
+                    title: media.title,
+                    status: "skipped".into(),
+                    provider: None,
+                    score: top_score,
+                    saved_path: None,
+                    message: msg,
+                });
+            } else {
+                failed += 1;
+                let err_msg = last_dl_err.unwrap_or_else(|| "下载字幕失败".to_string());
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct,
+                            &format!("({step_num}/{total_targets}) 下载失败：{}", media.title),
+                            &format!("({step_num}/{total_targets}) ✗ 下载失败：{err_msg}"),
+                        )
+                        .await;
+                }
+                items.push(AutoGrabItemResult {
+                    media_id: media.id,
+                    title: media.title,
+                    status: "failed".into(),
+                    provider: None,
+                    score: top_score,
+                    saved_path: None,
+                    message: format!("下载失败：{err_msg}"),
+                });
+            }
+            continue;
+        };
+
+        let timing_suffix = timing_verdict
+            .as_ref()
+            .map(|v| format!(" · {}", v.summary))
+            .unwrap_or_default();
+
+        {
+            {
                 let lang_tag = normalize_lang_tag(&candidate.language);
                 let target_path = if local_path.is_file() {
                     let stem = local_path
@@ -3545,7 +3921,7 @@ async fn execute_auto_grab_subtitles(
 
                 let saved_str = target_path.to_string_lossy().into_owned();
                 let summary = format!(
-                    "自动抓取外挂字幕 ({} · {}分)",
+                    "自动抓取外挂字幕 ({} · {}分){timing_suffix}",
                     candidate.provider, candidate.score
                 );
                 let _ = sqlx::query(
@@ -3564,7 +3940,7 @@ async fn execute_auto_grab_subtitles(
                             jid,
                             pct,
                             &format!("({step_num}/{total_targets}) 已下载《{}》字幕", media.title),
-                            &format!("({step_num}/{total_targets}) ✓ 已保存：{saved_str}"),
+                            &format!("({step_num}/{total_targets}) ✓ 已保存：{saved_str}{timing_suffix}"),
                         )
                         .await;
                 }
@@ -3575,30 +3951,7 @@ async fn execute_auto_grab_subtitles(
                     provider: Some(candidate.provider),
                     score: Some(candidate.score),
                     saved_path: Some(saved_str),
-                    message: format!("已自动下载（{}分）", candidate.score),
-                });
-            }
-            Err(err) => {
-                failed += 1;
-                if let Some(jid) = job_id {
-                    let _ = state
-                        .db
-                        .update_job_step(
-                            jid,
-                            pct,
-                            &format!("({step_num}/{total_targets}) 下载失败：{}", media.title),
-                            &format!("({step_num}/{total_targets}) ✗ 《{}》下载失败：{err}", media.title),
-                        )
-                        .await;
-                }
-                items.push(AutoGrabItemResult {
-                    media_id: media.id,
-                    title: media.title,
-                    status: "failed".into(),
-                    provider: Some(candidate.provider),
-                    score: Some(candidate.score),
-                    saved_path: None,
-                    message: err.to_string(),
+                    message: format!("已自动下载（{}分）{timing_suffix}", candidate.score),
                 });
             }
         }

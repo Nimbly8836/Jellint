@@ -164,6 +164,12 @@ pub struct SubtitleSettings {
     pub llm_auto_accept_score: i32,
     #[serde(default = "default_llm_review_min_score")]
     pub llm_review_min_score: i32,
+    /// Enable offline audio/PGS timeline validation before saving downloaded subtitles.
+    #[serde(default = "default_true")]
+    pub timing_validation_enabled: bool,
+    /// Automatically shift/stretch or piecewise-align subtitles when a stable offset/FPS/cut jump is confirmed.
+    #[serde(default = "default_true")]
+    pub timing_auto_shift: bool,
 }
 
 fn default_sub_languages() -> Vec<String> {
@@ -209,6 +215,8 @@ impl Default for SubtitleSettings {
             llm_review_enabled: true,
             llm_auto_accept_score: default_llm_auto_accept_score(),
             llm_review_min_score: default_llm_review_min_score(),
+            timing_validation_enabled: true,
+            timing_auto_shift: true,
         }
     }
 }

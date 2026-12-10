@@ -67,4 +67,15 @@ impl AppConfig {
             .join("cache")
             .join("subtitles")
     }
+
+    /// Local cache directory inside the project data folder (e.g. `./data/cache/timing`)
+    /// for sampled audio VAD / embedded PGS reference timing timelines.
+    pub fn timing_cache_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("./data"))
+            .join("cache")
+            .join("timing")
+    }
 }
