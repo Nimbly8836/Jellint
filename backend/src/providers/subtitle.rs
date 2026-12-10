@@ -182,10 +182,18 @@ pub fn normalize_lang_tag(lang: &str) -> &'static str {
 }
 
 pub fn score_title_relevance(candidate_name: &str, query_title: &str) -> i32 {
+    const STOPWORDS: &[&str] = &[
+        "the", "a", "an", "of", "in", "on", "to", "and", "or", "for", "is", "at", "by", "with",
+        "from", "part", "season", "episode",
+    ];
     let normalize = |s: &str| -> String {
         s.to_lowercase()
             .chars()
-            .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c) || ('\u{3040}'..='\u{30FF}').contains(c))
+            .filter(|c| {
+                c.is_alphanumeric()
+                    || ('\u{4E00}'..='\u{9FFF}').contains(c)
+                    || ('\u{3040}'..='\u{30FF}').contains(c)
+            })
             .collect()
     };
 
@@ -200,26 +208,25 @@ pub fn score_title_relevance(candidate_name: &str, query_title: &str) -> i32 {
         return 90;
     }
 
-    // Word-level token overlap for multi-word English/Latin titles
+    // Word-level token overlap ignoring common English stopwords
     let tokens: Vec<String> = query_title
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2)
+        .filter(|w| w.len() >= 2 && !STOPWORDS.contains(w))
         .map(ToString::to_string)
         .collect();
 
-    if tokens.len() >= 2 {
-        let matched = tokens.iter().filter(|t| cand_norm.contains(t.as_str())).count();
+    if !tokens.is_empty() {
+        let matched = tokens
+            .iter()
+            .filter(|t| cand_norm.contains(t.as_str()))
+            .count();
         let ratio = (matched * 100) / tokens.len();
-        if ratio >= 75 {
+        if ratio >= 80 {
             return 85;
-        }
-        if ratio >= 50 {
-            return 55;
         }
     }
 
-    // No meaningful title match -> prevents Assrt fuzzy garbage (e.g. Naruto/Code Geass) from passing!
     15
 }
 

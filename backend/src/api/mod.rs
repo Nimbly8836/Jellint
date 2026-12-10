@@ -836,7 +836,7 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
                             .map(|qt| score_title_relevance(&item.title, qt))
                             .max()
                             .unwrap_or(0);
-                        if rel < 50 {
+                        if rel < 80 {
                             item.score = -999;
                         } else {
                             item.score = score_candidate(item, &rules);
