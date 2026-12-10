@@ -911,6 +911,8 @@ struct FfprobeStream {
     index: usize,
     codec_name: Option<String>,
     #[serde(default)]
+    disposition: std::collections::HashMap<String, i64>,
+    #[serde(default)]
     tags: std::collections::HashMap<String, String>,
 }
 
@@ -993,13 +995,26 @@ pub fn extract_embedded_text_cues_with_pid(
                 .get("language")
                 .map(|v| v.to_lowercase())
                 .unwrap_or_default();
-            if lang == "eng" || lang == "en" {
-                30
+            let lang_score = if lang == "eng" || lang == "en" {
+                30i64
             } else if lang == "jpn" || lang == "ja" {
                 25
             } else {
                 10
-            }
+            };
+            let is_default = s.disposition.get("default").copied().unwrap_or(0);
+            let title = s
+                .tags
+                .get("title")
+                .map(|v| v.to_lowercase())
+                .unwrap_or_default();
+            let blu_bonus = if title.contains("blu") || title.contains("bd") {
+                2i64
+            } else {
+                0
+            };
+            // Prefer language match, then default track, then Blu-ray, then earlier stream index
+            (lang_score, is_default, blu_bonus, -(s.index as i64))
         })
         .ok_or_else(|| {
             AppError::BadRequest(

@@ -443,13 +443,13 @@ pub fn pcm_to_speech_activity(raw_s16le: &[u8], expected_secs: usize) -> Vec<f32
         frame_zcr.push(zcr);
     }
 
-    // Adaptive noise floor & speech peak for this 3-minute window
+    // Adaptive noise floor & speech peak for this window (robust against background music)
     let mut sorted_db: Vec<f64> = frame_db.iter().copied().filter(|d| *d > -90.0).collect();
     let threshold_db = if sorted_db.len() >= 20 {
         sorted_db.sort_by(|a, b| a.total_cmp(b));
-        let p20 = sorted_db[sorted_db.len() * 20 / 100];
-        let p88 = sorted_db[sorted_db.len() * 88 / 100];
-        (p20 + 6.0).max(p88 - 18.0).max(-48.0)
+        let p25 = sorted_db[sorted_db.len() * 25 / 100];
+        let p90 = sorted_db[sorted_db.len() * 90 / 100];
+        (p25 + 7.0).max(p90 - 16.0).max(-46.0)
     } else {
         -42.0
     };
@@ -1152,10 +1152,11 @@ fn evaluate_rate(
         let far_z = (far_max - far_mean) / far_std;
 
         let strict_ok = w_score >= 0.15 && (local_offset - best_offset).abs() <= 1.5;
-        let local_peak_ok = w_score >= 0.18 && near_z >= 3.0 && near_score >= far_max - 0.05;
-        let ok = strict_ok || local_peak_ok;
+        let strong_at_global = w_score >= 0.25 && near_z >= 2.8;
+        let local_peak_ok = w_score >= 0.18 && near_z >= 3.0 && near_score >= far_max - 0.08;
+        let ok = strict_ok || strong_at_global || local_peak_ok;
         supported.push(ok);
-        conflicting.push(!ok && far_max >= 0.30 && far_z >= 4.0);
+        conflicting.push(!ok && far_max >= 0.35 && far_z >= 4.5);
 
         window_offsets.push((local_offset * 10.0).round() / 10.0);
         window_scores.push((w_score * 1000.0).round() / 1000.0);
