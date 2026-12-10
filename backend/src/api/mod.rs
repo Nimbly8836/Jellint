@@ -844,7 +844,8 @@ async fn review_media_files(
         .await
     {
         Ok(mut verdict) => {
-            // Hard safety filter: NEVER allow LLM to suggest deleting the primary video file or traversing paths
+            // Hard safety filter: NEVER allow LLM to suggest deleting any video file,
+            // traversing paths, or wiping the last clean unnumbered subtitle file.
             let primary_rels: HashSet<&str> = files_info
                 .files
                 .iter()
@@ -856,10 +857,32 @@ async fn review_media_files(
                 .iter()
                 .map(|f| f.relative_path.as_str())
                 .collect();
+            let keep_subtitle: Option<&str> = files_info
+                .files
+                .iter()
+                .filter(|f| f.kind == "subtitle")
+                .find(|f| {
+                    let l = f.relative_path.to_lowercase();
+                    l.ends_with(".chi.ass")
+                        || l.ends_with(".zh-hans.ass")
+                        || l.ends_with(".zh.ass")
+                })
+                .or_else(|| {
+                    files_info.files.iter().find(|f| {
+                        let l = f.relative_path.to_lowercase();
+                        f.kind == "subtitle"
+                            && (l.ends_with(".chi.srt")
+                                || l.ends_with(".zh-hans.srt")
+                                || l.ends_with(".zh.srt"))
+                    })
+                })
+                .map(|f| f.relative_path.as_str());
+
             verdict.cleanup_paths.retain(|p| {
                 !p.contains("..")
                     && valid_rels.contains(p.as_str())
                     && !primary_rels.contains(p.as_str())
+                    && keep_subtitle.map(|k| k != p.as_str()).unwrap_or(true)
             });
 
             if let Some(jid) = job_id {
