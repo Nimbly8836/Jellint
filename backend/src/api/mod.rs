@@ -3420,11 +3420,25 @@ async fn translate_subtitle(
         .join(llm_subtitle_filename(stem, "zh-Hans"));
     let saved_str = dest.to_string_lossy().into_owned();
 
-    let job_id = state
-        .db
-        .start_job("subtitle", &format!("LLM 双语翻译：{}", media.title))
-        .await
-        .ok();
+    let job_title = format!("LLM 双语翻译：{}", media.title);
+    if let Ok(jobs) = state.db.list_jobs(30).await {
+        if let Some(existing) = jobs
+            .into_iter()
+            .find(|j| j.status == "running" && j.title == job_title)
+        {
+            return Ok(Json(TranslateSubtitleResponse {
+                job_id: Some(existing.id),
+                saved_path: saved_str,
+                cue_count: 0,
+                message: format!(
+                    "《{}》已在后台翻译中（任务 #{}），无需重复点击，可前往「任务中心」查看实时进度。",
+                    media.title, existing.id
+                ),
+            }));
+        }
+    }
+
+    let job_id = state.db.start_job("subtitle", &job_title).await.ok();
 
     let state_bg = state.clone();
     let media_title = media.title.clone();

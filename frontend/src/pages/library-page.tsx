@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Link } from "react-router-dom"
 import {
+  Activity,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -222,7 +224,24 @@ export function LibraryPage() {
   const [autoGrabResult, setAutoGrabResult] = useState<AutoGrabSubtitlesResponse | null>(null)
   const [inspectMediaId, setInspectMediaId] = useState<number | null>(null)
   const [fileReview, setFileReview] = useState<LlmReviewVerdict | null>(null)
+  const [submittedTranslateIds, setSubmittedTranslateIds] = useState<number[]>([])
   const queryClient = useQueryClient()
+
+  const runningTasksQuery = useQuery({
+    queryKey: ["tasks-running"],
+    queryFn: api.getTasks,
+    refetchInterval: 5_000,
+  })
+
+  const runningTranslateTitles = useMemo(() => {
+    const set = new Set<string>()
+    for (const job of runningTasksQuery.data?.jobs ?? []) {
+      if (job.status === "running" && job.title.startsWith("LLM 双语翻译：")) {
+        set.add(job.title.replace("LLM 双语翻译：", ""))
+      }
+    }
+    return set
+  }, [runningTasksQuery.data?.jobs])
 
   const inspectFilesQuery = useQuery({
     queryKey: ["media-files", inspectMediaId],
@@ -280,8 +299,13 @@ export function LibraryPage() {
 
   const translateSubMutation = useMutation({
     mutationFn: (mediaId: number) => api.translateSubtitle(mediaId),
-    onSuccess: (res) => {
+    onSuccess: (res, mediaId) => {
+      setSubmittedTranslateIds((prev) =>
+        prev.includes(mediaId) ? prev : [...prev, mediaId]
+      )
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks"] })
       setBanner({ ok: true, text: res.message })
     },
     onError: (err) => setBanner({ ok: false, text: `LLM 翻译失败：${err.message}` }),
@@ -950,17 +974,38 @@ export function LibraryPage() {
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={translateSubMutation.isPending}
-                    onClick={() => translateSubMutation.mutate(subTarget.id)}
-                  >
-                    <Sparkles data-icon="inline-start" />
-                    {translateSubMutation.isPending
-                      ? "正在提取并 LLM 翻译..."
-                      : "LLM 翻译内封字幕 (.llm.zh-Hans.ass)"}
-                  </Button>
+                  {(() => {
+                    const isRunning =
+                      runningTranslateTitles.has(subTarget.title) ||
+                      submittedTranslateIds.includes(subTarget.id)
+                    return (
+                      <>
+                        <Button
+                          size="sm"
+                          variant={isRunning ? "outline" : "secondary"}
+                          disabled={translateSubMutation.isPending || isRunning}
+                          onClick={() => translateSubMutation.mutate(subTarget.id)}
+                        >
+                          <Sparkles data-icon="inline-start" />
+                          {translateSubMutation.isPending
+                            ? "正在提交翻译任务..."
+                            : isRunning
+                              ? "后台翻译进行中..."
+                              : "LLM 翻译内封字幕 (.llm.zh-Hans.ass)"}
+                        </Button>
+                        {isRunning && (
+                          <Button
+                            size="sm"
+                            variant="default"
+                            render={<Link to="/tasks" />}
+                          >
+                            <Activity data-icon="inline-start" />
+                            查看任务进度
+                          </Button>
+                        )}
+                      </>
+                    )
+                  })()}
                   <Button
                     size="sm"
                     variant="ghost"
@@ -1466,6 +1511,43 @@ export function LibraryPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {banner && (
+        <div className="fixed right-4 bottom-20 z-50 w-[min(26rem,calc(100vw-2rem))] md:bottom-4">
+          <Alert
+            variant={banner.ok ? "default" : "destructive"}
+            className="bg-popover shadow-lg ring-1 ring-foreground/10"
+          >
+            <CheckCircle2 className="size-4" />
+            <AlertTitle className="flex items-center justify-between gap-2">
+              <span>{banner.ok ? "操作已提交" : "操作提示"}</span>
+              <button
+                type="button"
+                aria-label="关闭提示"
+                className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                onClick={() => setBanner(null)}
+              >
+                <X className="size-3.5" />
+              </button>
+            </AlertTitle>
+            <AlertDescription className="flex flex-col gap-2">
+              <span>{banner.text}</span>
+              {banner.ok &&
+                (banner.text.includes("任务中心") || banner.text.includes("后台")) && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-fit"
+                    render={<Link to="/tasks" />}
+                  >
+                    <Activity data-icon="inline-start" />
+                    前往任务中心查看进度
+                  </Button>
+                )}
+            </AlertDescription>
+          </Alert>
+        </div>
+      )}
     </div>
   )
 }
