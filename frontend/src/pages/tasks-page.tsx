@@ -7,6 +7,8 @@ import {
   ChevronRight,
   Download,
   RefreshCw,
+  RotateCcw,
+  Square,
   Subtitles,
   Trash2,
 } from "lucide-react"
@@ -66,6 +68,8 @@ function jobStatusBadge(status: string) {
       return <Badge variant="secondary">已完成</Badge>
     case "failed":
       return <Badge variant="destructive">失败</Badge>
+    case "cancelled":
+      return <Badge variant="outline">已取消</Badge>
     default:
       return <Badge variant="outline">{status}</Badge>
   }
@@ -74,13 +78,22 @@ function jobStatusBadge(status: string) {
 function JobLogCard({
   job,
   expanded,
+  busy,
   onToggle,
+  onCancel,
+  onRetry,
+  onDelete,
 }: {
   job: ActivityJob
   expanded: boolean
+  busy: boolean
   onToggle: () => void
+  onCancel: () => void
+  onRetry: () => void
+  onDelete: () => void
 }) {
   const pct = Math.round((job.progress ?? 0) * 100)
+  const canRetry = job.status === "failed" || job.status === "cancelled"
   return (
     <div className="flex flex-col gap-2 rounded-lg border p-3">
       <div
@@ -97,7 +110,45 @@ function JobLogCard({
           <span className="truncate text-sm font-medium">{job.title}</span>
           {jobStatusBadge(job.status)}
         </div>
-        <span className="text-xs text-muted-foreground">{job.updated_at}</span>
+        <div
+          className="flex items-center gap-1.5"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span className="hidden text-xs text-muted-foreground sm:inline">
+            {job.updated_at}
+          </span>
+          {job.status === "running" && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={onCancel}
+            >
+              <Square data-icon="inline-start" />
+              取消
+            </Button>
+          )}
+          {canRetry && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={onRetry}
+            >
+              <RotateCcw data-icon="inline-start" />
+              重试
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            aria-label="删除任务"
+            onClick={onDelete}
+          >
+            <Trash2 className="size-3.5 text-muted-foreground" />
+          </Button>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2 sm:gap-3 sm:pl-6">
@@ -123,6 +174,7 @@ export function TasksPage() {
   const [kindFilter, setKindFilter] = useState<JobKindFilter>("all")
   const [showExternalTorrents, setShowExternalTorrents] = useState(false)
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({})
+  const [busyJobId, setBusyJobId] = useState<number | null>(null)
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const queryClient = useQueryClient()
 
@@ -141,6 +193,48 @@ export function TasksPage() {
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
       setNotice({ ok: true, text: `已清理 ${count} 条已完成/失败的任务历史记录。` })
     },
+  })
+
+  const cancelJobMutation = useMutation({
+    mutationFn: (id: number) => {
+      setBusyJobId(id)
+      return api.cancelJob(id)
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["tasks"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
+      setNotice({ ok: true, text: res.message })
+    },
+    onError: (err) => setNotice({ ok: false, text: `取消任务失败：${err.message}` }),
+    onSettled: () => setBusyJobId(null),
+  })
+
+  const deleteJobMutation = useMutation({
+    mutationFn: (id: number) => {
+      setBusyJobId(id)
+      return api.deleteJob(id)
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["tasks"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
+      setNotice({ ok: true, text: res.message })
+    },
+    onError: (err) => setNotice({ ok: false, text: `删除任务失败：${err.message}` }),
+    onSettled: () => setBusyJobId(null),
+  })
+
+  const retryJobMutation = useMutation({
+    mutationFn: (id: number) => {
+      setBusyJobId(id)
+      return api.retryJob(id)
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["tasks"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
+      setNotice({ ok: true, text: res.message })
+    },
+    onError: (err) => setNotice({ ok: false, text: `重试任务失败：${err.message}` }),
+    onSettled: () => setBusyJobId(null),
   })
 
   const autopilotMutation = useMutation({
@@ -325,7 +419,11 @@ export function TasksPage() {
                       key={job.id}
                       job={job}
                       expanded={exp}
+                      busy={busyJobId === job.id}
                       onToggle={() => toggleJob(job.id, exp)}
+                      onCancel={() => cancelJobMutation.mutate(job.id)}
+                      onRetry={() => retryJobMutation.mutate(job.id)}
+                      onDelete={() => deleteJobMutation.mutate(job.id)}
                     />
                   )
                 })
@@ -495,7 +593,11 @@ export function TasksPage() {
                       key={job.id}
                       job={job}
                       expanded={exp}
+                      busy={busyJobId === job.id}
                       onToggle={() => toggleJob(job.id, exp)}
+                      onCancel={() => cancelJobMutation.mutate(job.id)}
+                      onRetry={() => retryJobMutation.mutate(job.id)}
+                      onDelete={() => deleteJobMutation.mutate(job.id)}
                     />
                   )
                 })

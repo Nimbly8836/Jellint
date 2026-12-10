@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -33,19 +35,83 @@ use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClie
 use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
-    extract_best_subtitle, extract_embedded_text_cues, load_cached_cues, normalize_lang_tag,
-    save_cached_cues, score_title_relevance, subtitle_cache_path, AnimeToshoProvider,
-    AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate, SubtitleProvider,
-    SubtitleSearchQuery,
+    extract_best_subtitle, extract_embedded_text_cues_with_pid, load_cached_cues,
+    normalize_lang_tag, save_cached_cues, score_title_relevance, subtitle_cache_path,
+    AnimeToshoProvider, AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate,
+    SubtitleProvider, SubtitleSearchQuery,
 };
 use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbSummary};
 use crate::providers::torznab::search_torznab;
+
+struct RunningJobControl {
+    abort_handle: tokio::task::AbortHandle,
+    child_pid: Arc<AtomicU32>,
+}
+
+/// Tracks active background jobs so users can cancel them (aborting Tokio task + killing child ffmpeg).
+#[derive(Clone, Default)]
+pub struct JobControlRegistry {
+    inner: Arc<Mutex<HashMap<i64, RunningJobControl>>>,
+}
+
+impl JobControlRegistry {
+    pub fn register(
+        &self,
+        job_id: i64,
+        abort_handle: tokio::task::AbortHandle,
+        child_pid: Arc<AtomicU32>,
+    ) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.insert(
+                job_id,
+                RunningJobControl {
+                    abort_handle,
+                    child_pid,
+                },
+            );
+        }
+    }
+
+    pub fn unregister(&self, job_id: i64) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.remove(&job_id);
+        }
+    }
+
+    /// Aborts the background Tokio task and kills any tracked child process (e.g. `ffmpeg`).
+    pub fn cancel(&self, job_id: i64) -> bool {
+        let entry = self.inner.lock().ok().and_then(|mut m| m.remove(&job_id));
+        let Some(ctrl) = entry else {
+            return false;
+        };
+        ctrl.abort_handle.abort();
+        let pid = ctrl.child_pid.swap(0, Ordering::SeqCst);
+        if pid > 0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        true
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
     pub db: Database,
     pub http: Client,
+    pub jobs: JobControlRegistry,
+}
+
+impl AppState {
+    pub fn new(config: AppConfig, db: Database, http: Client) -> Self {
+        Self {
+            config,
+            db,
+            http,
+            jobs: JobControlRegistry::default(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -368,6 +434,9 @@ pub struct TasksOverview {
         grab_release,
         list_tasks,
         clear_finished_jobs,
+        cancel_job,
+        delete_job,
+        retry_job,
         run_autopilot,
         list_unmatched,
         search_subtitles,
@@ -408,6 +477,7 @@ pub struct TasksOverview {
         OrganizeDownloadResponse,
         TasksOverview,
         ActivityJob,
+        JobActionResponse,
         GrabReleaseInput,
         GrabReleaseResponse,
         UnmatchedFile,
@@ -462,6 +532,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/downloads/grab", post(grab_release))
         .route("/tasks", get(list_tasks))
         .route("/tasks/jobs", delete(clear_finished_jobs))
+        .route("/tasks/jobs/{id}", delete(delete_job))
+        .route("/tasks/jobs/{id}/cancel", post(cancel_job))
+        .route("/tasks/jobs/{id}/retry", post(retry_job))
         .route("/autopilot/run", post(run_autopilot))
         .route("/subtitles/search", get(search_subtitles))
         .route("/subtitles/download", post(download_subtitle))
@@ -1608,10 +1681,191 @@ async fn list_tasks(State(state): State<AppState>) -> AppResult<Json<TasksOvervi
     }))
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobActionResponse {
+    pub ok: bool,
+    pub job_id: Option<i64>,
+    pub message: String,
+}
+
 #[utoipa::path(delete, path = "/api/tasks/jobs", responses((status = 200)))]
 async fn clear_finished_jobs(State(state): State<AppState>) -> AppResult<Json<u64>> {
     let deleted = state.db.clear_finished_jobs().await?;
     Ok(Json(deleted))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/tasks/jobs/{id}/cancel",
+    params(("id" = i64, Path, description = "Activity job ID")),
+    responses((status = 200, body = JobActionResponse))
+)]
+async fn cancel_job(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<JobActionResponse>> {
+    let job = state
+        .db
+        .get_job(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("未找到任务 #{id}")))?;
+    if job.status != "running" {
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: Some(id),
+            message: format!("任务 #{id} 当前状态为 {}，无需取消。", job.status),
+        }));
+    }
+
+    let aborted = state.jobs.cancel(id);
+    state.db.cancel_job(id).await?;
+    Ok(Json(JobActionResponse {
+        ok: true,
+        job_id: Some(id),
+        message: if aborted {
+            format!("已立即中止任务 #{id}（{}）。", job.title)
+        } else {
+            format!("已将任务 #{id}（{}）标记为已取消。", job.title)
+        },
+    }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/tasks/jobs/{id}",
+    params(("id" = i64, Path, description = "Activity job ID")),
+    responses((status = 200, body = JobActionResponse))
+)]
+async fn delete_job(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<JobActionResponse>> {
+    if let Some(job) = state.db.get_job(id).await? {
+        if job.status == "running" {
+            state.jobs.cancel(id);
+        }
+    }
+    let deleted = state.db.delete_job(id).await?;
+    if !deleted {
+        return Err(AppError::NotFound(format!("未找到任务 #{id}")));
+    }
+    Ok(Json(JobActionResponse {
+        ok: true,
+        job_id: Some(id),
+        message: format!("已删除任务 #{id}。"),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/tasks/jobs/{id}/retry",
+    params(("id" = i64, Path, description = "Activity job ID")),
+    responses((status = 200, body = JobActionResponse))
+)]
+async fn retry_job(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<JobActionResponse>> {
+    let job = state
+        .db
+        .get_job(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("未找到任务 #{id}")))?;
+    if job.status == "running" {
+        return Err(AppError::BadRequest(format!("任务 #{id} 正在运行中，无需重试")));
+    }
+
+    // 1. LLM bilingual subtitle translation
+    if let Some(media_title) = job.title.strip_prefix("LLM 双语翻译：") {
+        let all_media = state.db.list_media().await?;
+        let media = all_media
+            .into_iter()
+            .find(|m| m.title == media_title.trim())
+            .ok_or_else(|| AppError::NotFound(format!("媒体库中未找到《{media_title}》")))?;
+        let Json(res) = translate_subtitle(
+            State(state),
+            Json(TranslateSubtitleInput { media_id: media.id }),
+        )
+        .await?;
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: res.job_id,
+            message: format!("已重新启动：{}", res.message),
+        }));
+    }
+
+    // 2. Autopilot full cycle
+    if job.title.contains("全自动巡检") {
+        let Json(res) = run_autopilot(State(state)).await?;
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: res.job_id,
+            message: res.message,
+        }));
+    }
+
+    // 3. Auto-grab missing subtitles
+    if job.title.contains("自动抓取") || job.title.contains("自动抓字幕") {
+        let Json(res) = auto_grab_subtitles(
+            State(state),
+            Json(AutoGrabSubtitlesInput {
+                ids: None,
+                min_score: None,
+                limit: Some(15),
+                background: true,
+            }),
+        )
+        .await?;
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: res.job_id,
+            message: format!("已重新启动后台自动抓字幕任务（阈值 ≥{} 分）。", res.min_score),
+        }));
+    }
+
+    // 4. Single-media subtitle download failure -> re-trigger auto-grab for that media
+    if let Some(rest) = job.title.strip_prefix("下载字幕：") {
+        let media_title = rest
+            .rsplit_once(" (")
+            .map(|(t, _)| t)
+            .unwrap_or(rest)
+            .trim();
+        let all_media = state.db.list_media().await?;
+        let media = all_media
+            .into_iter()
+            .find(|m| m.title == media_title)
+            .ok_or_else(|| AppError::NotFound(format!("媒体库中未找到《{media_title}》")))?;
+        let Json(res) = auto_grab_subtitles(
+            State(state),
+            Json(AutoGrabSubtitlesInput {
+                ids: Some(vec![media.id]),
+                min_score: Some(50),
+                limit: Some(1),
+                background: true,
+            }),
+        )
+        .await?;
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: res.job_id,
+            message: format!("已重新为《{media_title}》发起后台抓字幕任务。"),
+        }));
+    }
+
+    // 5. Jellyfin sync
+    if job.title.starts_with("同步 Jellyfin") {
+        let Json(res) = sync_jellyfin_library(State(state)).await?;
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: None,
+            message: format!("已重新同步 Jellyfin（共 {} 部媒体）。", res.total_synced),
+        }));
+    }
+
+    Err(AppError::BadRequest(format!(
+        "任务「{}」暂不支持一键重试，请前往对应页面重新触发。",
+        job.title
+    )))
 }
 
 /// Runs a full hands-free Autopilot cycle in the background:
@@ -1627,9 +1881,16 @@ async fn run_autopilot(State(state): State<AppState>) -> AppResult<Json<Autopilo
         .ok();
 
     let state_bg = state.clone();
-    tokio::spawn(async move {
-        execute_autopilot_cycle(state_bg, job_id).await;
+    let child_pid = Arc::new(AtomicU32::new(0));
+    let handle = tokio::spawn(async move {
+        execute_autopilot_cycle(state_bg.clone(), job_id).await;
+        if let Some(jid) = job_id {
+            state_bg.jobs.unregister(jid);
+        }
     });
+    if let Some(jid) = job_id {
+        state.jobs.register(jid, handle.abort_handle(), child_pid);
+    }
 
     Ok(Json(AutopilotRunResponse {
         job_id,
@@ -2925,9 +3186,16 @@ async fn auto_grab_subtitles(
 
     if input.background {
         let state_bg = state.clone();
-        tokio::spawn(async move {
-            let _ = execute_auto_grab_subtitles(state_bg, input, job_id).await;
+        let child_pid = Arc::new(AtomicU32::new(0));
+        let handle = tokio::spawn(async move {
+            let _ = execute_auto_grab_subtitles(state_bg.clone(), input, job_id).await;
+            if let Some(jid) = job_id {
+                state_bg.jobs.unregister(jid);
+            }
         });
+        if let Some(jid) = job_id {
+            state.jobs.register(jid, handle.abort_handle(), child_pid);
+        }
         return Ok(Json(AutoGrabSubtitlesResponse {
             job_id,
             started_in_background: true,
@@ -3444,7 +3712,9 @@ async fn translate_subtitle(
     let media_title = media.title.clone();
     let media_id = media.id;
     let saved_str_bg = saved_str.clone();
-    tokio::spawn(async move {
+    let child_pid = Arc::new(AtomicU32::new(0));
+    let child_pid_bg = child_pid.clone();
+    let handle = tokio::spawn(async move {
         let cache_dir = state_bg.config.subtitle_cache_dir();
         let cache_path = subtitle_cache_path(&cache_dir, media_id, &video_path);
 
@@ -3484,8 +3754,9 @@ async fn translate_subtitle(
             }
 
             let video_for_extract = video_path.clone();
+            let pid_for_extract = child_pid_bg.clone();
             let extracted = match tokio::task::spawn_blocking(move || {
-                extract_embedded_text_cues(&video_for_extract)
+                extract_embedded_text_cues_with_pid(&video_for_extract, Some(&pid_for_extract))
             })
             .await
             {
@@ -3496,6 +3767,7 @@ async fn translate_subtitle(
                             .db
                             .finish_job(jid, "failed", None, Some(&err.to_string()))
                             .await;
+                        state_bg.jobs.unregister(jid);
                     }
                     return;
                 }
@@ -3505,6 +3777,7 @@ async fn translate_subtitle(
                             .db
                             .finish_job(jid, "failed", None, Some(&format!("提取任务异常：{err}")))
                             .await;
+                        state_bg.jobs.unregister(jid);
                     }
                     return;
                 }
@@ -3598,6 +3871,7 @@ async fn translate_subtitle(
                             Some(&format!("{err}（已保存当前翻译断点，重试可秒级续翻）")),
                         )
                         .await;
+                    state_bg.jobs.unregister(jid);
                 }
                 return;
             }
@@ -3617,6 +3891,7 @@ async fn translate_subtitle(
                     .db
                     .finish_job(jid, "failed", None, Some(&format!("写入 ASS 失败：{err}")))
                     .await;
+                state_bg.jobs.unregister(jid);
             }
             return;
         }
@@ -3643,8 +3918,13 @@ async fn translate_subtitle(
                     None,
                 )
                 .await;
+            state_bg.jobs.unregister(jid);
         }
     });
+
+    if let Some(jid) = job_id {
+        state.jobs.register(jid, handle.abort_handle(), child_pid);
+    }
 
     Ok(Json(TranslateSubtitleResponse {
         job_id,

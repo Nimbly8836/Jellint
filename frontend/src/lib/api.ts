@@ -482,6 +482,21 @@ export const api = {
   getTasks: () => request<TasksOverview>("/api/tasks"),
   clearFinishedJobs: () =>
     request<number>("/api/tasks/jobs", { method: "DELETE" }),
+  cancelJob: (id: number) =>
+    request<{ ok: boolean; job_id?: number | null; message: string }>(
+      `/api/tasks/jobs/${id}/cancel`,
+      { method: "POST" }
+    ),
+  deleteJob: (id: number) =>
+    request<{ ok: boolean; job_id?: number | null; message: string }>(
+      `/api/tasks/jobs/${id}`,
+      { method: "DELETE" }
+    ),
+  retryJob: (id: number) =>
+    request<{ ok: boolean; job_id?: number | null; message: string }>(
+      `/api/tasks/jobs/${id}/retry`,
+      { method: "POST" }
+    ),
   runAutopilot: () =>
     request<{ job_id?: number | null; message: string }>("/api/autopilot/run", {
       method: "POST",

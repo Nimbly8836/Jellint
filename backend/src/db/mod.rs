@@ -598,15 +598,18 @@ impl Database {
         let ts = chrono::Local::now().format("%H:%M:%S");
         let tail = match (status, summary, error_message) {
             ("failed", _, Some(err)) => format!("\n[{ts}] ✗ 任务失败：{err}"),
+            ("cancelled", _, _) => format!("\n[{ts}] ⏹ 任务已取消"),
             (_, Some(s), _) => format!("\n[{ts}] ✓ {s}"),
             _ => format!("\n[{ts}] 任务结束 ({status})"),
         };
         sqlx::query(
             "UPDATE activity_jobs
-             SET status = ?, progress = 1.0, summary = COALESCE(?, summary),
+             SET status = ?, progress = CASE WHEN ? = 'cancelled' THEN progress ELSE 1.0 END,
+                 summary = COALESCE(?, summary),
                  error_message = ?, logs = logs || ?, updated_at = datetime('now')
-             WHERE id = ?",
+             WHERE id = ? AND status = 'running'",
         )
+        .bind(status)
         .bind(status)
         .bind(summary)
         .bind(error_message)
@@ -615,6 +618,41 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn get_job(&self, id: i64) -> AppResult<Option<ActivityJob>> {
+        let row = sqlx::query_as::<_, ActivityJob>("SELECT * FROM activity_jobs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn cancel_job(&self, id: i64) -> AppResult<bool> {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let tail = format!("\n[{ts}] ⏹ 用户手动取消任务");
+        let res = sqlx::query(
+            "UPDATE activity_jobs
+             SET status = 'cancelled',
+                 summary = '已手动取消',
+                 error_message = NULL,
+                 logs = logs || ?,
+                 updated_at = datetime('now')
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(tail)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_job(&self, id: i64) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM activity_jobs WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn list_jobs(&self, limit: i64) -> AppResult<Vec<ActivityJob>> {

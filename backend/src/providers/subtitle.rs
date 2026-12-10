@@ -952,7 +952,11 @@ pub fn save_cached_cues(cache_path: &Path, cues: &[DialogueCue]) -> AppResult<()
 
 /// Extracts the best embedded text subtitle track (preferring English/Japanese) as ASS via ffmpeg,
 /// then cleans anime signs/karaoke/vector drawings ready for LLM translation.
-pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCue>> {
+/// Optionally records the spawned `ffmpeg` PID in `pid_slot` so job cancellation can kill it immediately.
+pub fn extract_embedded_text_cues_with_pid(
+    video_path: &Path,
+    pid_slot: Option<&std::sync::atomic::AtomicU32>,
+) -> AppResult<Vec<DialogueCue>> {
     let probe = Command::new("ffprobe")
         .args([
             "-v",
@@ -1005,12 +1009,28 @@ pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCu
         })?;
 
     let map_arg = format!("0:{}", text_stream.index);
-    let extract = Command::new("ffmpeg")
+    let child = Command::new("ffmpeg")
         .args(["-v", "quiet", "-i"])
         .arg(video_path)
         .args(["-vn", "-an", "-dn", "-map", &map_arg, "-f", "ass", "pipe:1"])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .map_err(|e| AppError::Internal(format!("failed to invoke ffmpeg: {e}")))?;
+
+    if let Some(slot) = pid_slot {
+        slot.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let extract = child
+        .wait_with_output()
+        .map_err(|e| AppError::Internal(format!("failed waiting for ffmpeg: {e}")));
+
+    if let Some(slot) = pid_slot {
+        slot.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let extract = extract?;
 
     if !extract.status.success() {
         return Err(AppError::Internal(
@@ -1026,6 +1046,10 @@ pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCu
         ));
     }
     Ok(cues)
+}
+
+pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCue>> {
+    extract_embedded_text_cues_with_pid(video_path, None)
 }
 
 #[derive(Clone)]

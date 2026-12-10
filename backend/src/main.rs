@@ -27,11 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     spawn_background_jobs(db.clone(), config.clone(), http.clone());
 
-    let state = AppState {
-        config: config.clone(),
-        db,
-        http,
-    };
+    let state = AppState::new(config.clone(), db, http);
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
