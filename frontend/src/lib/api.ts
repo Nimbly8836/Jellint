@@ -34,6 +34,8 @@ export interface TransmissionSettings {
   username: string
   password: string
   download_dir: string
+  remote_path_prefix: string
+  local_path_prefix: string
 }
 
 export interface OrganizerSettings {
@@ -467,6 +469,16 @@ export const api = {
       method: "POST",
     }),
   listDownloads: () => request<DownloadsOverview>("/api/downloads"),
+  retryOrganizeDownload: (id: number) =>
+    request<{
+      ok: boolean
+      state: string
+      organized_count: number
+      destination?: string | null
+      message: string
+    }>(`/api/downloads/${id}/organize`, {
+      method: "POST",
+    }),
   getTasks: () => request<TasksOverview>("/api/tasks"),
   clearFinishedJobs: () =>
     request<number>("/api/tasks/jobs", { method: "DELETE" }),

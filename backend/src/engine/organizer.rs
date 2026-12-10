@@ -77,6 +77,27 @@ pub fn sanitize_filename(input: &str) -> String {
         .to_string()
 }
 
+/// Maps a remote/container path (e.g. `/downloads/complete/foo.mkv` or `/media/Movie/foo.mkv`)
+/// to the local host path (e.g. `/mnt/NAS/download/tr/complete/foo.mkv`) when prefixes are configured.
+pub fn map_remote_path_to_local(
+    path: &str,
+    remote_prefix: &str,
+    local_prefix: &str,
+) -> String {
+    let remote = remote_prefix.trim().trim_end_matches('/');
+    let local = local_prefix.trim().trim_end_matches('/');
+    if remote.is_empty() || local.is_empty() {
+        return path.to_string();
+    }
+    if path == remote {
+        return local.to_string();
+    }
+    if let Some(rest) = path.strip_prefix(&format!("{remote}/")) {
+        return format!("{local}/{rest}");
+    }
+    path.to_string()
+}
+
 /// Maps a Jellyfin container path (e.g. `/media/Movie/foo.mkv`) to the local host path
 /// (e.g. `/mnt/NAS/media/Movie/foo.mkv`) when prefixes are configured.
 pub fn map_jellyfin_path_to_local(
@@ -84,18 +105,7 @@ pub fn map_jellyfin_path_to_local(
     jf_prefix: &str,
     local_prefix: &str,
 ) -> String {
-    let jf = jf_prefix.trim().trim_end_matches('/');
-    let local = local_prefix.trim().trim_end_matches('/');
-    if jf.is_empty() || local.is_empty() {
-        return path.to_string();
-    }
-    if path == jf {
-        return local.to_string();
-    }
-    if let Some(rest) = path.strip_prefix(&format!("{jf}/")) {
-        return format!("{local}/{rest}");
-    }
-    path.to_string()
+    map_remote_path_to_local(path, jf_prefix, local_prefix)
 }
 
 fn re_empty_parens() -> &'static Regex {

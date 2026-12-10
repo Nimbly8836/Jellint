@@ -469,6 +469,14 @@ impl Database {
         Ok(rows)
     }
 
+    pub async fn get_download(&self, id: i64) -> AppResult<Option<DownloadTask>> {
+        let row = sqlx::query_as::<_, DownloadTask>("SELECT * FROM download_tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
     pub async fn record_download(
         &self,
         torrent_hash: &str,

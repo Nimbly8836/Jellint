@@ -607,9 +607,10 @@ export function SettingsPage() {
                   />
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="tr-dir">默认下载目录</FieldLabel>
+                  <FieldLabel htmlFor="tr-dir">默认下载目录（Transmission 容器内路径）</FieldLabel>
                   <Input
                     id="tr-dir"
+                    placeholder="/downloads/complete/jellint"
                     value={form.transmission.download_dir}
                     onChange={(e) =>
                       setForm({
@@ -622,7 +623,44 @@ export function SettingsPage() {
                     }
                   />
                   <FieldDescription>
-                    请确保下载目录与媒体库目录位于同一文件系统，以便零空间开销硬链接保种。
+                    填写 Transmission 视角下的保存目录（如 Docker 容器内的 /downloads/complete/jellint）。
+                  </FieldDescription>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-remote-prefix">Transmission 路径前缀（容器内）</FieldLabel>
+                  <Input
+                    id="tr-remote-prefix"
+                    placeholder="/downloads"
+                    value={form.transmission.remote_path_prefix ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          remote_path_prefix: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-local-prefix">本机对应下载路径前缀</FieldLabel>
+                  <Input
+                    id="tr-local-prefix"
+                    placeholder="/mnt/NAS/download/tr"
+                    value={form.transmission.local_path_prefix ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          local_path_prefix: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    当 Transmission 运行在 Docker 或远程主机时，用于把 Transmission 报告的下载目录自动映射为本机挂载路径，以便完成后自动硬链接或复制入库。
                   </FieldDescription>
                 </Field>
               </FieldGroup>

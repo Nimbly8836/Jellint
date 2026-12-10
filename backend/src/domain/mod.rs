@@ -40,6 +40,12 @@ pub struct TransmissionSettings {
     pub password: String,
     #[serde(default)]
     pub download_dir: String,
+    /// Path prefix inside Transmission (e.g. `/downloads`), mapped to `local_path_prefix` on host.
+    #[serde(default)]
+    pub remote_path_prefix: String,
+    /// Local host mount path corresponding to `remote_path_prefix` (e.g. `/mnt/NAS/download/tr`).
+    #[serde(default)]
+    pub local_path_prefix: String,
 }
 
 impl Default for TransmissionSettings {
@@ -48,7 +54,9 @@ impl Default for TransmissionSettings {
             url: "http://127.0.0.1:9091/transmission/rpc".to_string(),
             username: String::new(),
             password: String::new(),
-            download_dir: "/downloads".to_string(),
+            download_dir: "/downloads/complete/jellint".to_string(),
+            remote_path_prefix: String::new(),
+            local_path_prefix: String::new(),
         }
     }
 }

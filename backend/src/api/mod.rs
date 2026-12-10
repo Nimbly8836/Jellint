@@ -363,6 +363,7 @@ pub struct TasksOverview {
         create_request,
         retry_request_search,
         list_downloads,
+        retry_organize_download,
         grab_release,
         list_tasks,
         clear_finished_jobs,
@@ -403,6 +404,7 @@ pub struct TasksOverview {
         UpdateSeasonConfigInput,
         DownloadTask,
         DownloadsOverview,
+        OrganizeDownloadResponse,
         TasksOverview,
         ActivityJob,
         GrabReleaseInput,
@@ -455,6 +457,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/requests", get(list_requests).post(create_request))
         .route("/requests/{id}/search", post(retry_request_search))
         .route("/downloads", get(list_downloads))
+        .route("/downloads/{id}/organize", post(retry_organize_download))
         .route("/downloads/grab", post(grab_release))
         .route("/tasks", get(list_tasks))
         .route("/tasks/jobs", delete(clear_finished_jobs))
@@ -1503,6 +1506,75 @@ async fn list_downloads(State(state): State<AppState>) -> AppResult<Json<Downloa
         tasks,
         live_torrents,
         transmission_error,
+    }))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OrganizeDownloadResponse {
+    pub ok: bool,
+    pub state: String,
+    pub organized_count: usize,
+    pub destination: Option<String>,
+    pub message: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/downloads/{id}/organize",
+    params(("id" = i64, Path, description = "Download task ID")),
+    responses((status = 200, body = OrganizeDownloadResponse))
+)]
+async fn retry_organize_download(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<OrganizeDownloadResponse>> {
+    let task = state
+        .db
+        .get_download(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("未找到下载任务 #{id}")))?;
+
+    let settings = state.db.get_app_settings(&state.config).await?;
+    if settings.transmission.url.trim().is_empty() {
+        return Err(AppError::BadRequest("尚未配置 Transmission RPC 地址".into()));
+    }
+
+    let client = TransmissionClient::new(state.http.clone(), settings.transmission.clone());
+    let torrents = client.list_torrents().await?;
+    let torrent = torrents
+        .iter()
+        .find(|t| t.hash == task.torrent_hash)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Transmission 中找不到该种子 ({})",
+                task.torrent_hash
+            ))
+        })?;
+
+    let outcome = crate::engine::scheduler::organize_download_task(
+        &state.db,
+        &state.config,
+        &state.http,
+        &settings,
+        &task,
+        torrent,
+    )
+    .await?;
+
+    if outcome.organized_count > 0
+        && settings.jellyfin.auto_refresh
+        && !settings.jellyfin.url.trim().is_empty()
+    {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(OrganizeDownloadResponse {
+        ok: outcome.state == "organized" || outcome.state == "completed",
+        state: outcome.state,
+        organized_count: outcome.organized_count,
+        destination: outcome.destination,
+        message: outcome.message,
     }))
 }
 

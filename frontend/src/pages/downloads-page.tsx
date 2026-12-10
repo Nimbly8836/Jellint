@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Download, RefreshCw, Search } from "lucide-react"
+import { Download, FolderSync, RefreshCw, Search } from "lucide-react"
 import { useSearchParams } from "react-router-dom"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -40,7 +40,8 @@ export function DownloadsPage() {
   const [queryInput, setQueryInput] = useState(initialQuery)
   const [submittedQuery, setSubmittedQuery] = useState(initialQuery)
   const [showExternal, setShowExternal] = useState(false)
-  const [grabMessage, setGrabMessage] = useState<string | null>(null)
+  const [grabMessage, setGrabMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const [organizingId, setOrganizingId] = useState<number | null>(null)
   const queryClient = useQueryClient()
 
   const downloadsQuery = useQuery({
@@ -77,12 +78,30 @@ export function DownloadsPage() {
         episode_number: c.parsed.episode ?? undefined,
       }),
     onSuccess: (_data, candidate) => {
-      setGrabMessage(`已推送至 Transmission：${candidate.title}`)
+      setGrabMessage({ ok: true, text: `已推送至 Transmission：${candidate.title}` })
       queryClient.invalidateQueries({ queryKey: ["downloads"] })
     },
     onError: (err) => {
-      setGrabMessage(`推送失败：${err.message}`)
+      setGrabMessage({ ok: false, text: `推送失败：${err.message}` })
     },
+  })
+
+  const retryOrganizeMutation = useMutation({
+    mutationFn: (id: number) => {
+      setOrganizingId(id)
+      return api.retryOrganizeDownload(id)
+    },
+    onSuccess: (res) => {
+      setGrabMessage({ ok: res.ok, text: res.message })
+      queryClient.invalidateQueries({ queryKey: ["downloads"] })
+      queryClient.invalidateQueries({ queryKey: ["requests"] })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks"] })
+    },
+    onError: (err) => {
+      setGrabMessage({ ok: false, text: `整理入库失败：${err.message}` })
+    },
+    onSettled: () => setOrganizingId(null),
   })
 
   function handleSearch(e: React.FormEvent) {
@@ -110,9 +129,9 @@ export function DownloadsPage() {
       </div>
 
       {grabMessage && (
-        <Alert>
-          <AlertTitle>下载任务通知</AlertTitle>
-          <AlertDescription>{grabMessage}</AlertDescription>
+        <Alert variant={grabMessage.ok ? "default" : "destructive"}>
+          <AlertTitle>{grabMessage.ok ? "下载任务通知" : "操作提示"}</AlertTitle>
+          <AlertDescription>{grabMessage.text}</AlertDescription>
         </Alert>
       )}
 
@@ -153,10 +172,11 @@ export function DownloadsPage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>名称</TableHead>
+                      <TableHead>名称与路径</TableHead>
                       <TableHead>状态</TableHead>
                       <TableHead>进度</TableHead>
                       <TableHead>体积 / 速度</TableHead>
+                      <TableHead className="text-right">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -165,18 +185,48 @@ export function DownloadsPage() {
                       const pct = Math.round(
                         (live ? live.percent_done : dt.progress) * 100
                       )
+                      const stateLabel =
+                        dt.state === "organized"
+                          ? "已入库"
+                          : dt.state === "needs_review"
+                            ? "待核查"
+                            : dt.state === "downloading"
+                              ? "下载中"
+                              : dt.state === "completed"
+                                ? "已下完"
+                                : dt.state
+                      const stateVariant =
+                        dt.state === "organized"
+                          ? "default"
+                          : dt.state === "needs_review"
+                            ? "destructive"
+                            : "outline"
+                      const canOrganize =
+                        dt.state !== "organized" && (live ? live.is_finished : pct >= 100)
                       return (
                         <TableRow key={dt.id}>
-                          <TableCell className="max-w-md truncate font-medium">
-                            {dt.raw_title}
+                          <TableCell className="max-w-md">
+                            <div className="flex flex-col gap-1">
+                              <span className="truncate font-medium">{dt.raw_title}</span>
+                              {live?.download_dir && (
+                                <span className="truncate font-mono text-[11px] text-muted-foreground">
+                                  {live.download_dir}
+                                </span>
+                              )}
+                              {dt.error_message && (
+                                <span className="whitespace-normal break-all text-xs text-destructive">
+                                  {dt.error_message}
+                                </span>
+                              )}
+                            </div>
                           </TableCell>
                           <TableCell>
-                            <div className="flex gap-1">
-                              <Badge variant="outline">{dt.state}</Badge>
+                            <div className="flex flex-wrap gap-1">
+                              <Badge variant={stateVariant}>{stateLabel}</Badge>
                               {live && <Badge variant="secondary">{live.status}</Badge>}
                             </div>
                           </TableCell>
-                          <TableCell className="w-44">
+                          <TableCell className="w-40">
                             <div className="flex items-center gap-2">
                               <Progress value={pct} />
                               <span className="text-xs text-muted-foreground">
@@ -188,6 +238,19 @@ export function DownloadsPage() {
                             {live
                               ? `${formatBytes(live.total_size)} · ${formatBytes(live.rate_download)}/s`
                               : "-"}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            {canOrganize && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={retryOrganizeMutation.isPending}
+                                onClick={() => retryOrganizeMutation.mutate(dt.id)}
+                              >
+                                <FolderSync data-icon="inline-start" />
+                                {organizingId === dt.id ? "整理中..." : "重新整理入库"}
+                              </Button>
+                            )}
                           </TableCell>
                         </TableRow>
                       )
