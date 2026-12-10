@@ -172,9 +172,10 @@ export function SettingsPage() {
         </Alert>
       )}
 
-      <Tabs defaultValue="services">
+      <Tabs defaultValue="autopilot">
         <div className="w-full overflow-x-auto pb-1">
           <TabsList className="w-max">
+            <TabsTrigger value="autopilot">全自动托管</TabsTrigger>
             <TabsTrigger value="services">TMDB & Jellyfin</TabsTrigger>
             <TabsTrigger value="downloader">Transmission</TabsTrigger>
             <TabsTrigger value="indexers">索引源</TabsTrigger>
@@ -182,6 +183,150 @@ export function SettingsPage() {
             <TabsTrigger value="subtitles">字幕 & LLM</TabsTrigger>
           </TabsList>
         </div>
+
+        <TabsContent value="autopilot" className="pt-2">
+          <Card className="max-w-2xl">
+            <CardHeader>
+              <CardTitle>全自动无人值守托管（Autopilot）</CardTitle>
+              <CardDescription>
+                开启后后台按设定周期自动完成：同步 Jellyfin → 重搜无种请求 → 清理重复编号字幕垃圾 → 抓缺失中字（三段分流 + 灰区 LLM）→ LLM 翻译兜底。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="ap-enabled">开启后台定时全自动巡检</FieldLabel>
+                  <Switch
+                    id="ap-enabled"
+                    checked={form.autopilot.enabled}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        autopilot: { ...form.autopilot, enabled: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="ap-interval">巡检周期（分钟）</FieldLabel>
+                  <Input
+                    id="ap-interval"
+                    type="number"
+                    min={10}
+                    max={1440}
+                    value={form.autopilot.interval_minutes}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        autopilot: {
+                          ...form.autopilot,
+                          interval_minutes: Number(e.target.value) || 60,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>默认每 60 分钟自动跑一轮（最低 10 分钟）。</FieldDescription>
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="ap-sync">自动同步 Jellyfin 已有库</FieldLabel>
+                  <Switch
+                    id="ap-sync"
+                    checked={form.autopilot.auto_sync_jellyfin}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        autopilot: { ...form.autopilot, auto_sync_jellyfin: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="ap-retry">自动重搜「无可用种子 / 待搜种」请求（含灰区 LLM 审核）</FieldLabel>
+                  <Switch
+                    id="ap-retry"
+                    checked={form.autopilot.auto_retry_requests}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        autopilot: { ...form.autopilot, auto_retry_requests: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="ap-cleanup">自动清理重复编号字幕垃圾（≥5 个，如 .chi.0..114.ass）</FieldLabel>
+                  <Switch
+                    id="ap-cleanup"
+                    checked={form.autopilot.auto_cleanup_dup_subtitles}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        autopilot: {
+                          ...form.autopilot,
+                          auto_cleanup_dup_subtitles: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="ap-sub">自动抓取缺失中文字幕（高分直过 / 灰区交 LLM）</FieldLabel>
+                  <Switch
+                    id="ap-sub"
+                    checked={form.autopilot.auto_grab_subtitles}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        autopilot: { ...form.autopilot, auto_grab_subtitles: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="ap-llm">无外挂中字且含内封软字幕时，自动 LLM 双语翻译兜底（每轮 1 部）</FieldLabel>
+                  <Switch
+                    id="ap-llm"
+                    checked={form.autopilot.auto_llm_translate_fallback}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        autopilot: {
+                          ...form.autopilot,
+                          auto_llm_translate_fallback: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="ap-organize">自动按模板整理未规范命名的已有媒体（含剧集内单集）</FieldLabel>
+                  <Switch
+                    id="ap-organize"
+                    checked={form.autopilot.auto_organize_library}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        autopilot: {
+                          ...form.autopilot,
+                          auto_organize_library: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                disabled={saveMutation.isPending}
+                onClick={() => saveMutation.mutate(form)}
+              >
+                <Save data-icon="inline-start" />
+                保存托管设置
+              </Button>
+            </CardFooter>
+          </Card>
+        </TabsContent>
 
         <TabsContent value="services" className="grid gap-4 pt-2 md:grid-cols-2">
           <Card>

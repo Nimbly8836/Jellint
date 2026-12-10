@@ -2,6 +2,7 @@ import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Activity,
+  Bot,
   ChevronDown,
   ChevronRight,
   Download,
@@ -142,6 +143,15 @@ export function TasksPage() {
     },
   })
 
+  const autopilotMutation = useMutation({
+    mutationFn: api.runAutopilot,
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["tasks"] })
+      setNotice({ ok: true, text: res.message })
+    },
+    onError: (err) => setNotice({ ok: false, text: `启动全自动巡检失败：${err.message}` }),
+  })
+
   const autoGrabMutation = useMutation({
     mutationFn: () => api.autoGrabSubtitles({ limit: 15, background: true }),
     onSuccess: (res) => {
@@ -189,12 +199,19 @@ export function TasksPage() {
 
         <div className="flex flex-wrap gap-2">
           <Button
+            disabled={autopilotMutation.isPending}
+            onClick={() => autopilotMutation.mutate()}
+          >
+            <Bot data-icon="inline-start" />
+            {autopilotMutation.isPending ? "启动中..." : "立即运行全自动巡检"}
+          </Button>
+          <Button
             variant="outline"
             disabled={autoGrabMutation.isPending}
             onClick={() => autoGrabMutation.mutate()}
           >
             <Subtitles data-icon="inline-start" />
-            {autoGrabMutation.isPending ? "启动中..." : "立即执行自动抓字幕"}
+            {autoGrabMutation.isPending ? "启动中..." : "仅抓缺失字幕"}
           </Button>
           <Button
             variant="outline"

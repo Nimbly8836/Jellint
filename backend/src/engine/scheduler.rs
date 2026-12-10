@@ -30,38 +30,46 @@ pub fn spawn_background_jobs(db: Database, config: AppConfig, http: Client) {
         }
     });
 
-    // Periodic missing-subtitle auto-grabber (every 30 minutes when subtitles.auto_download is enabled)
+    // Periodic full Autopilot scheduler (interval configurable via autopilot.interval_minutes)
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1800));
-        // Skip immediate startup spike; wait first interval or user manual trigger
-        interval.tick().await;
+        let mut last_run = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.tick().await;
         loop {
-            interval.tick().await;
-            if let Ok(settings) = db.get_app_settings(&config).await {
-                if settings.subtitles.auto_download {
-                    // Never overlap if a subtitle job is already running
-                    let has_running = db
-                        .list_jobs(20)
-                        .await
-                        .map(|jobs| jobs.iter().any(|j| j.kind == "subtitle" && j.status == "running"))
-                        .unwrap_or(false);
-                    if has_running {
-                        continue;
-                    }
-                    tracing::info!(
-                        min_score = settings.subtitles.min_auto_score,
-                        "running scheduled missing-subtitle check"
-                    );
-                    let _ = http
-                        .post(format!(
-                            "http://127.0.0.1:{}/api/subtitles/auto-grab",
-                            config.bind.port()
-                        ))
-                        .json(&serde_json::json!({ "limit": 10, "background": true }))
-                        .send()
-                        .await;
-                }
+            ticker.tick().await;
+            let Ok(settings) = db.get_app_settings(&config).await else {
+                continue;
+            };
+            if !settings.autopilot.enabled {
+                continue;
             }
+            let interval_secs = settings.autopilot.interval_minutes.clamp(10, 1440) * 60;
+            if last_run.elapsed() < Duration::from_secs(interval_secs) {
+                continue;
+            }
+            let has_running = db
+                .list_jobs(20)
+                .await
+                .map(|jobs| {
+                    jobs.iter()
+                        .any(|j| j.status == "running" && j.title.contains("全自动巡检"))
+                })
+                .unwrap_or(false);
+            if has_running {
+                continue;
+            }
+            last_run = tokio::time::Instant::now();
+            tracing::info!(
+                interval_minutes = settings.autopilot.interval_minutes,
+                "triggering scheduled Autopilot cycle"
+            );
+            let _ = http
+                .post(format!(
+                    "http://127.0.0.1:{}/api/autopilot/run",
+                    config.bind.port()
+                ))
+                .send()
+                .await;
         }
     });
 }
@@ -185,6 +193,31 @@ pub async fn poll_downloads_once(
         if organized_count > 0 {
             db.update_download_progress(&task.torrent_hash, "organized", 1.0, None)
                 .await?;
+            // Mark linked media available & linked requests completed
+            let _ = sqlx::query(
+                "UPDATE media_items SET status = 'available', updated_at = datetime('now') WHERE id = ?",
+            )
+            .bind(media.id)
+            .execute(db.pool())
+            .await;
+            let _ = sqlx::query(
+                "UPDATE requests SET status = 'completed', note = '下载完成并已硬链接入库', updated_at = datetime('now') WHERE media_id = ? AND status IN ('downloading', 'searching', 'approved')",
+            )
+            .bind(media.id)
+            .execute(db.pool())
+            .await;
+
+            // Automatically trigger subtitle grab for newly organized media
+            if settings.subtitles.auto_download {
+                let _ = http
+                    .post(format!(
+                        "http://127.0.0.1:{}/api/subtitles/auto-grab",
+                        config.bind.port()
+                    ))
+                    .json(&serde_json::json!({ "ids": [media.id], "background": true }))
+                    .send()
+                    .await;
+            }
             organized_any = true;
         } else {
             db.update_download_progress(

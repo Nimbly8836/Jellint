@@ -205,6 +205,45 @@ impl Default for SubtitleSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AutopilotSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_autopilot_interval")]
+    pub interval_minutes: u64,
+    #[serde(default = "default_true")]
+    pub auto_sync_jellyfin: bool,
+    #[serde(default = "default_true")]
+    pub auto_retry_requests: bool,
+    #[serde(default = "default_true")]
+    pub auto_cleanup_dup_subtitles: bool,
+    #[serde(default = "default_true")]
+    pub auto_grab_subtitles: bool,
+    #[serde(default = "default_true")]
+    pub auto_llm_translate_fallback: bool,
+    #[serde(default)]
+    pub auto_organize_library: bool,
+}
+
+fn default_autopilot_interval() -> u64 {
+    60
+}
+
+impl Default for AutopilotSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_minutes: default_autopilot_interval(),
+            auto_sync_jellyfin: true,
+            auto_retry_requests: true,
+            auto_cleanup_dup_subtitles: true,
+            auto_grab_subtitles: true,
+            auto_llm_translate_fallback: true,
+            auto_organize_library: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct AppSettings {
     pub tmdb: TmdbSettings,
@@ -213,6 +252,8 @@ pub struct AppSettings {
     pub organizer: OrganizerSettings,
     #[serde(default)]
     pub subtitles: SubtitleSettings,
+    #[serde(default)]
+    pub autopilot: AutopilotSettings,
 }
 
 // ---------------------------------------------------------------------------

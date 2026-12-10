@@ -266,6 +266,12 @@ pub struct CleanupFilesInput {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct AutopilotRunResponse {
+    pub job_id: Option<i64>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct CleanupFilesResponse {
     pub deleted: usize,
     pub skipped: usize,
@@ -360,6 +366,7 @@ pub struct TasksOverview {
         grab_release,
         list_tasks,
         clear_finished_jobs,
+        run_autopilot,
         list_unmatched,
         search_subtitles,
         download_subtitle,
@@ -381,6 +388,7 @@ pub struct TasksOverview {
         LlmReviewVerdict,
         CleanupFilesInput,
         CleanupFilesResponse,
+        AutopilotRunResponse,
         Season,
         JellyfinLibrary,
         JellyfinSyncResponse,
@@ -450,6 +458,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/downloads/grab", post(grab_release))
         .route("/tasks", get(list_tasks))
         .route("/tasks/jobs", delete(clear_finished_jobs))
+        .route("/autopilot/run", post(run_autopilot))
         .route("/subtitles/search", get(search_subtitles))
         .route("/subtitles/download", post(download_subtitle))
         .route("/subtitles/auto-grab", post(auto_grab_subtitles))
@@ -1530,6 +1539,349 @@ async fn list_tasks(State(state): State<AppState>) -> AppResult<Json<TasksOvervi
 async fn clear_finished_jobs(State(state): State<AppState>) -> AppResult<Json<u64>> {
     let deleted = state.db.clear_finished_jobs().await?;
     Ok(Json(deleted))
+}
+
+/// Runs a full hands-free Autopilot cycle in the background:
+/// 1) Sync Jellyfin  2) Retry pending/no_results requests (with 3-zone LLM review)
+/// 3) Auto-clean numbered duplicate subtitle spam  4) Optional auto-organize
+/// 5) Auto-grab missing subtitles (with 3-zone LLM review)  6) LLM bilingual ASS fallback (1 item/cycle)
+#[utoipa::path(post, path = "/api/autopilot/run", responses((status = 200, body = AutopilotRunResponse)))]
+async fn run_autopilot(State(state): State<AppState>) -> AppResult<Json<AutopilotRunResponse>> {
+    let job_id = state
+        .db
+        .start_job("organize", "全自动巡检 (Autopilot)")
+        .await
+        .ok();
+
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        execute_autopilot_cycle(state_bg, job_id).await;
+    });
+
+    Ok(Json(AutopilotRunResponse {
+        job_id,
+        message: "已启动后台全自动巡检，可在「任务中心」查看实时进度。".to_string(),
+    }))
+}
+
+async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
+    let Ok(settings) = state.db.get_app_settings(&state.config).await else {
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .finish_job(jid, "failed", None, Some("读取系统设置失败"))
+                .await;
+        }
+        return;
+    };
+    let ap = settings.autopilot.clone();
+    let mut summary_parts: Vec<String> = Vec::new();
+    let mut need_jf_refresh = false;
+
+    // 1. Sync Jellyfin library
+    if ap.auto_sync_jellyfin && !settings.jellyfin.url.trim().is_empty() {
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(jid, 0.15, "步骤 1/6：同步 Jellyfin 已有媒体库...", "同步 Jellyfin 媒体库状态与字幕流")
+                .await;
+        }
+        match sync_jellyfin_library(State(state.clone())).await {
+            Ok(Json(res)) => {
+                summary_parts.push(format!("同步 {} 部", res.total_synced));
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            0.25,
+                            &format!("Jellyfin 同步完成（{} 部）", res.total_synced),
+                            &format!(
+                                "Jellyfin 同步完成：共 {} 部，缺中字 {} 部，待整理 {} 部",
+                                res.total_synced, res.missing_subtitles, res.needs_rename
+                            ),
+                        )
+                        .await;
+                }
+            }
+            Err(err) => {
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(jid, 0.25, "Jellyfin 同步跳过", &format!("Jellyfin 同步失败：{err}"))
+                        .await;
+                }
+            }
+        }
+    }
+
+    // 2. Retry pending / no_results media requests (with 3-zone LLM review)
+    if ap.auto_retry_requests {
+        if let Ok(reqs) = state.db.list_requests().await {
+            let retryable: Vec<_> = reqs
+                .into_iter()
+                .filter(|r| matches!(r.status.as_str(), "no_results" | "approved"))
+                .take(5)
+                .collect();
+            if !retryable.is_empty() {
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            0.38,
+                            &format!("步骤 2/6：自动重试 {} 个未命中请求...", retryable.len()),
+                            &format!("自动重搜 {} 个待处理/无种请求（含灰区 LLM 审核）", retryable.len()),
+                        )
+                        .await;
+                }
+                for req in &retryable {
+                    if let Ok(Some(media)) = state.db.get_media(req.media_id).await {
+                        let _ = state
+                            .db
+                            .update_request_status(req.id, "searching", Some("Autopilot 定时自动重搜中..."))
+                            .await;
+                        fulfill_request_in_background(state.clone(), req.id, media).await;
+                    }
+                }
+                summary_parts.push(format!("重搜请求 {} 条", retryable.len()));
+            }
+        }
+    }
+
+    // 3. Auto-clean obvious numbered duplicate subtitle spam (>= 5 copies like .chi.0..114.ass)
+    if ap.auto_cleanup_dup_subtitles {
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(jid, 0.52, "步骤 3/6：扫描并清理重复编号字幕垃圾...", "扫描媒体库目录中的重复编号字幕垃圾（>=5 个）")
+                .await;
+        }
+        let mut total_deleted = 0usize;
+        let mut cleaned_media = 0usize;
+        if let Ok(all_media) = state.db.list_media().await {
+            for media in all_media {
+                let Some(raw_path) = media.library_path.as_deref().filter(|p| !p.trim().is_empty()) else {
+                    continue;
+                };
+                let local = PathBuf::from(map_jellyfin_path_to_local(
+                    raw_path,
+                    &settings.jellyfin.path_prefix,
+                    &settings.jellyfin.local_path_prefix,
+                ));
+                let dir = if local.is_file() {
+                    local.parent().map(PathBuf::from).unwrap_or(local)
+                } else {
+                    local
+                };
+                if !dir.is_dir() {
+                    continue;
+                }
+                let deleted_here = cleanup_numbered_subtitle_spam_in_dir(&dir);
+                if deleted_here > 0 {
+                    total_deleted += deleted_here;
+                    cleaned_media += 1;
+                    need_jf_refresh = true;
+                    if let Some(jid) = job_id {
+                        let _ = state
+                            .db
+                            .update_job_step(
+                                jid,
+                                0.58,
+                                &format!("清理《{}》冗余字幕 {deleted_here} 个", media.title),
+                                &format!("✓ 《{}》自动清理 {deleted_here} 个重复编号字幕（已保留主中文字幕与视频）", media.title),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        if total_deleted > 0 {
+            summary_parts.push(format!("清理冗余字幕 {} 个 ({} 部)", total_deleted, cleaned_media));
+        }
+    }
+
+    // 4. Optional auto-organize existing unorganized items
+    if ap.auto_organize_library {
+        if let Ok(all_media) = state.db.list_media().await {
+            let unorganized_ids: Vec<i64> = all_media
+                .into_iter()
+                .filter(|m| m.library_path.is_some() && !m.naming_compliant)
+                .take(10)
+                .map(|m| m.id)
+                .collect();
+            if !unorganized_ids.is_empty() {
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            0.68,
+                            &format!("步骤 4/6：自动整理 {} 部未规范命名媒体...", unorganized_ids.len()),
+                            &format!("自动整理 {} 部待规范命名媒体", unorganized_ids.len()),
+                        )
+                        .await;
+                }
+                if let Ok(Json(res)) = batch_rename_media(
+                    State(state.clone()),
+                    Json(BatchRenameMediaInput {
+                        ids: unorganized_ids,
+                        dry_run: false,
+                    }),
+                )
+                .await
+                {
+                    if res.succeeded > 0 {
+                        summary_parts.push(format!("自动整理 {} 部", res.succeeded));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Auto-grab missing subtitles (with 3-zone code score + gray-zone LLM review)
+    if ap.auto_grab_subtitles {
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(jid, 0.78, "步骤 5/6：自动抓取缺失中文字幕（三段分流 + 灰区 LLM）...", "开始巡检缺失中文字幕（最多 10 部）")
+                .await;
+        }
+        let sub_job_id = state
+            .db
+            .start_job("subtitle", "Autopilot 自动抓取缺失字幕")
+            .await
+            .ok();
+        if let Ok(res) = execute_auto_grab_subtitles(
+            state.clone(),
+            AutoGrabSubtitlesInput {
+                ids: None,
+                min_score: None,
+                limit: Some(10),
+                background: false,
+            },
+            sub_job_id,
+        )
+        .await
+        {
+            if res.downloaded > 0 {
+                summary_parts.push(format!("抓取字幕 {} 部", res.downloaded));
+            }
+        }
+    }
+
+    // 6. Optional LLM bilingual ASS fallback (at most 1 embedded-text movie per cycle to stay gentle on quota)
+    if ap.auto_llm_translate_fallback
+        && settings.subtitles.llm_enabled
+        && !settings.subtitles.llm_base_url.trim().is_empty()
+        && !settings.subtitles.llm_model.trim().is_empty()
+    {
+        if let Ok(all_media) = state.db.list_media().await {
+            let candidate = all_media.into_iter().find(|m| {
+                m.media_type == "movie"
+                    && m.subtitle_status == "missing"
+                    && m.subtitle_summary
+                        .as_deref()
+                        .map(|s| s.contains("可直接 LLM 翻译"))
+                        .unwrap_or(false)
+            });
+            if let Some(media) = candidate {
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            0.92,
+                            &format!("步骤 6/6：触发 LLM 双语翻译兜底《{}》...", media.title),
+                            &format!("为缺中字且含内封软字幕的《{}》启动 LLM 双语 ASS 兜底翻译", media.title),
+                        )
+                        .await;
+                }
+                let _ = translate_subtitle(
+                    State(state.clone()),
+                    Json(TranslateSubtitleInput { media_id: media.id }),
+                )
+                .await;
+                summary_parts.push(format!("启动 LLM 翻译《{}》", media.title));
+            }
+        }
+    }
+
+    if need_jf_refresh && settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    let final_summary = if summary_parts.is_empty() {
+        "全自动巡检完成：媒体库健康，无待处理项".to_string()
+    } else {
+        format!("全自动巡检完成：{}", summary_parts.join(" · "))
+    };
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(jid, "completed", Some(&final_summary), None)
+            .await;
+    }
+}
+
+/// Safely removes repetitive numbered subtitle spam (e.g. `Movie.chi.0.ass` .. `Movie.chi.114.ass`)
+/// ONLY when >= 5 numbered copies of the same base stem exist, ALWAYS preserving video files
+/// and at least 1 clean unnumbered subtitle (or the first numbered one if no unnumbered exists).
+fn cleanup_numbered_subtitle_spam_in_dir(dir: &std::path::Path) -> usize {
+    use std::collections::BTreeMap;
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"^(.+?)\.(\d+)\.(ass|srt|ssa|vtt|webvtt|sub|idx)$").unwrap()
+    });
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+
+    let mut unnumbered_bases: HashSet<String> = HashSet::new();
+    let mut numbered_groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || is_video_file(&p) {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if let Some(caps) = re.captures(&fname) {
+            let key = format!("{}.{}", &caps[1], &caps[3]).to_lowercase();
+            numbered_groups.entry(key).or_default().push(p);
+        } else {
+            let lower = fname.to_lowercase();
+            if [".ass", ".srt", ".ssa", ".vtt", ".webvtt"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+            {
+                unnumbered_bases.insert(lower);
+            }
+        }
+    }
+
+    let mut deleted = 0usize;
+    for (base_key, mut paths) in numbered_groups {
+        if paths.len() < 5 {
+            continue;
+        }
+        paths.sort();
+        // If a clean unnumbered subtitle with the same base exists, delete all numbered spam;
+        // otherwise keep the first one and remove the rest.
+        let skip_first = if unnumbered_bases.contains(&base_key) {
+            0
+        } else {
+            1
+        };
+        for p in paths.into_iter().skip(skip_first) {
+            if std::fs::remove_file(&p).is_ok() {
+                deleted += 1;
+            }
+        }
+    }
+    deleted
 }
 
 #[utoipa::path(post, path = "/api/downloads/grab", request_body = GrabReleaseInput, responses((status = 200, body = GrabReleaseResponse)))]

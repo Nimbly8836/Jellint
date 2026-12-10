@@ -69,12 +69,24 @@ export interface SubtitleSettings {
   llm_review_min_score: number
 }
 
+export interface AutopilotSettings {
+  enabled: boolean
+  interval_minutes: number
+  auto_sync_jellyfin: boolean
+  auto_retry_requests: boolean
+  auto_cleanup_dup_subtitles: boolean
+  auto_grab_subtitles: boolean
+  auto_llm_translate_fallback: boolean
+  auto_organize_library: boolean
+}
+
 export interface AppSettings {
   tmdb: TmdbSettings
   jellyfin: JellyfinSettings
   transmission: TransmissionSettings
   organizer: OrganizerSettings
   subtitles: SubtitleSettings
+  autopilot: AutopilotSettings
 }
 
 export interface TmdbSummary {
@@ -458,6 +470,10 @@ export const api = {
   getTasks: () => request<TasksOverview>("/api/tasks"),
   clearFinishedJobs: () =>
     request<number>("/api/tasks/jobs", { method: "DELETE" }),
+  runAutopilot: () =>
+    request<{ job_id?: number | null; message: string }>("/api/autopilot/run", {
+      method: "POST",
+    }),
   grabRelease: (payload: {
     download_url: string
     raw_title: string
