@@ -2,6 +2,7 @@ import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -68,6 +69,7 @@ import {
   formatBytes,
   type AutoGrabSubtitlesResponse,
   type BatchRenameMediaResponse,
+  type DiskFileEntry,
   type LlmReviewVerdict,
   type MediaItem,
   type RenameMediaResponse,
@@ -94,6 +96,112 @@ function subtitleBadge(status: string) {
     default:
       return <Badge variant="outline">未检测</Badge>
   }
+}
+
+function CategorizedFilesList({
+  files,
+  exists,
+}: {
+  files: DiskFileEntry[]
+  exists: boolean
+}) {
+  const groups = useMemo(() => {
+    const videos = files.filter((f) => f.kind === "video")
+    const subtitles = files.filter((f) => f.kind === "subtitle")
+    const others = files.filter((f) => f.kind !== "video" && f.kind !== "subtitle")
+    return [
+      {
+        key: "video",
+        label: "视频文件",
+        badge: "视频",
+        items: videos,
+        defaultOpen: videos.length <= 10,
+      },
+      {
+        key: "subtitle",
+        label: "外挂字幕",
+        badge: "字幕",
+        items: subtitles,
+        defaultOpen: subtitles.length <= 3,
+      },
+      {
+        key: "other",
+        label: "海报 / NFO / 其他文件",
+        badge: "其他",
+        items: others,
+        defaultOpen: false,
+      },
+    ].filter((g) => g.items.length > 0)
+  }, [files])
+
+  const [openMap, setOpenMap] = useState<Record<string, boolean>>({})
+
+  if (files.length === 0) {
+    return (
+      <p className="rounded-lg border p-3 text-xs text-muted-foreground">
+        {exists
+          ? "目录下暂无文件。"
+          : "本机找不到该路径（请检查挂载或路径前缀映射）。"}
+      </p>
+    )
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      {groups.map((group) => {
+        const isOpen =
+          group.key in openMap ? openMap[group.key] : group.defaultOpen
+        const totalSize = group.items.reduce((acc, f) => acc + f.size_bytes, 0)
+        return (
+          <div key={group.key} className="rounded-lg border">
+            <button
+              type="button"
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium hover:bg-muted/50"
+              onClick={() =>
+                setOpenMap((prev) => ({ ...prev, [group.key]: !isOpen }))
+              }
+            >
+              <div className="flex items-center gap-2">
+                {isOpen ? (
+                  <ChevronDown className="size-4 text-muted-foreground" />
+                ) : (
+                  <ChevronRight className="size-4 text-muted-foreground" />
+                )}
+                <span>{group.label}</span>
+                <Badge variant="secondary">{group.items.length} 个</Badge>
+              </div>
+              <span className="text-muted-foreground">
+                {formatBytes(totalSize)}
+              </span>
+            </button>
+
+            {isOpen && (
+              <ScrollArea className="max-h-56 border-t p-2">
+                <div className="flex flex-col gap-1.5">
+                  {group.items.map((f) => (
+                    <div
+                      key={f.relative_path}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        {f.is_primary && <Badge>当前指向</Badge>}
+                        <span className="break-all font-mono">
+                          {f.relative_path}
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-muted-foreground">
+                        {formatBytes(f.size_bytes)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </ScrollArea>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 export function LibraryPage() {
@@ -1326,49 +1434,12 @@ export function LibraryPage() {
 
               <div className="flex flex-col gap-2">
                 <span className="text-xs font-medium text-muted-foreground">
-                  目录下实际文件 ({inspectFilesQuery.data.files.length})
+                  目录下实际文件（共 {inspectFilesQuery.data.files.length} 个，按类型折叠）
                 </span>
-                <ScrollArea className="max-h-72 rounded-lg border p-2.5">
-                  {inspectFilesQuery.data.files.length > 0 ? (
-                    <div className="flex flex-col gap-2">
-                      {inspectFilesQuery.data.files.map((f) => (
-                        <div
-                          key={f.relative_path}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2 text-xs"
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <Badge
-                              variant={
-                                f.kind === "video"
-                                  ? "secondary"
-                                  : f.kind === "subtitle"
-                                    ? "outline"
-                                    : "ghost"
-                              }
-                            >
-                              {f.kind === "video"
-                                ? "视频"
-                                : f.kind === "subtitle"
-                                  ? "字幕"
-                                  : "文件"}
-                            </Badge>
-                            {f.is_primary && <Badge>当前指向</Badge>}
-                            <span className="break-all font-mono">{f.relative_path}</span>
-                          </div>
-                          <span className="shrink-0 text-muted-foreground">
-                            {formatBytes(f.size_bytes)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="p-2 text-xs text-muted-foreground">
-                      {inspectFilesQuery.data.exists
-                        ? "目录下暂无文件。"
-                        : "本机找不到该路径（请检查挂载或路径前缀映射）。"}
-                    </p>
-                  )}
-                </ScrollArea>
+                <CategorizedFilesList
+                  files={inspectFilesQuery.data.files}
+                  exists={inspectFilesQuery.data.exists}
+                />
               </div>
             </div>
           ) : null}
