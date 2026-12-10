@@ -157,8 +157,8 @@ pub fn parse_subtitle_intervals(text: &str) -> Vec<(f64, f64)> {
             let start = parse_hms_ms(&caps[2], &caps[3], &caps[4], &caps[5]);
             let end = parse_hms_ms(&caps[6], &caps[7], &caps[8], &caps[9]);
             let rest = &caps[10];
-            // Strip ASS override tags to check whether real text exists
-            let text_part = rest.splitn(9, ',').nth(8).unwrap_or("");
+            // caps[10] starts with ",Style,Name,MarginL,MarginR,MarginV,Effect,Text" -> Text is field #7
+            let text_part = rest.splitn(8, ',').nth(7).unwrap_or("");
             let plain = re_ass_tags().replace_all(text_part, "");
             if !plain.trim().is_empty() && end > start && (end - start) <= 20.0 && start >= 0.0 {
                 intervals.push((start, end));
@@ -1680,6 +1680,27 @@ mod tests {
             starts,
             windows,
         }
+    }
+
+    #[test]
+    fn parses_and_shifts_ass_dialogues_without_ascii_commas() {
+        let ass = "[Script Info]\nScriptType: v4.00+\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.00,0:00:13.50,Target,,0,0,0,,这是一句没有英文逗号的中文对白\nDialogue: 0,0:00:15.00,0:00:18.00,Original,,0,0,0,,Hello world\n";
+        let intervals = parse_subtitle_intervals(ass);
+        assert_eq!(intervals.len(), 2);
+        assert!((intervals[0].0 - 10.0).abs() < 1e-6);
+        assert!((intervals[1].1 - 18.0).abs() < 1e-6);
+
+        let shifted = apply_timing_segments(
+            ass,
+            &[TimingSegment {
+                start_secs: 0.0,
+                end_secs: 1000.0,
+                rate: 1.0,
+                offset_secs: 2.5,
+            }],
+        );
+        assert!(shifted.contains("Dialogue: 0,0:00:12.50,0:00:16.00,Target"));
+        assert!(shifted.contains("这是一句没有英文逗号的中文对白"));
     }
 
     #[test]
