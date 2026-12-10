@@ -11,8 +11,10 @@ import {
   Layers,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
   Subtitles,
+  Trash2,
   Wand2,
   X,
 } from "lucide-react"
@@ -66,6 +68,7 @@ import {
   formatBytes,
   type AutoGrabSubtitlesResponse,
   type BatchRenameMediaResponse,
+  type LlmReviewVerdict,
   type MediaItem,
   type RenameMediaResponse,
 } from "@/lib/api"
@@ -110,12 +113,31 @@ export function LibraryPage() {
   const [batchPreview, setBatchPreview] = useState<BatchRenameMediaResponse | null>(null)
   const [autoGrabResult, setAutoGrabResult] = useState<AutoGrabSubtitlesResponse | null>(null)
   const [inspectMediaId, setInspectMediaId] = useState<number | null>(null)
+  const [fileReview, setFileReview] = useState<LlmReviewVerdict | null>(null)
   const queryClient = useQueryClient()
 
   const inspectFilesQuery = useQuery({
     queryKey: ["media-files", inspectMediaId],
     queryFn: () => api.getMediaFiles(inspectMediaId!),
     enabled: inspectMediaId !== null,
+  })
+
+  const reviewFilesMutation = useMutation({
+    mutationFn: (id: number) => api.reviewMediaFiles(id),
+    onSuccess: (res) => setFileReview(res),
+    onError: (err) => setBanner({ ok: false, text: `LLM 目录体检失败：${err.message}` }),
+  })
+
+  const cleanupFilesMutation = useMutation({
+    mutationFn: ({ id, paths }: { id: number; paths: string[] }) =>
+      api.cleanupMediaFiles(id, paths),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media-files", inspectMediaId] })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      setFileReview(null)
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `清理文件失败：${err.message}` }),
   })
 
   const mediaQuery = useQuery({
@@ -1164,7 +1186,10 @@ export function LibraryPage() {
       <Dialog
         open={inspectMediaId !== null}
         onOpenChange={(open) => {
-          if (!open) setInspectMediaId(null)
+          if (!open) {
+            setInspectMediaId(null)
+            setFileReview(null)
+          }
         }}
       >
         <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-3xl">
@@ -1227,6 +1252,78 @@ export function LibraryPage() {
                 </div>
               )}
 
+              {fileReview && (
+                <Card className="border-primary/40 bg-muted/30">
+                  <CardHeader className="pb-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <CardTitle className="flex items-center gap-1.5 text-sm">
+                        <ShieldCheck className="size-4" />
+                        LLM 目录体检结论
+                      </CardTitle>
+                      <Badge
+                        variant={
+                          fileReview.verdict === "approve"
+                            ? "secondary"
+                            : fileReview.verdict === "reject"
+                              ? "destructive"
+                              : "default"
+                        }
+                      >
+                        {fileReview.verdict === "approve"
+                          ? "通过"
+                          : fileReview.verdict === "reject"
+                            ? "高风险"
+                            : "需注意"}
+                      </Badge>
+                    </div>
+                    <CardDescription>{fileReview.summary}</CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-3">
+                    {fileReview.issues.length > 0 && (
+                      <ul className="list-disc pl-4 text-xs text-muted-foreground">
+                        {fileReview.issues.map((issue, i) => (
+                          <li key={i}>{issue}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {fileReview.cleanup_paths.length > 0 && inspectMediaId !== null && (
+                      <div className="flex flex-col gap-2 rounded-md border bg-background p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-medium">
+                            建议清理 {fileReview.cleanup_paths.length} 个冗余非视频文件（严格保护视频文件）
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            disabled={cleanupFilesMutation.isPending}
+                            onClick={() =>
+                              cleanupFilesMutation.mutate({
+                                id: inspectMediaId,
+                                paths: fileReview.cleanup_paths,
+                              })
+                            }
+                          >
+                            <Trash2 data-icon="inline-start" />
+                            {cleanupFilesMutation.isPending
+                              ? "清理中..."
+                              : `采纳建议并清理 (${fileReview.cleanup_paths.length})`}
+                          </Button>
+                        </div>
+                        <ScrollArea className="max-h-28">
+                          <div className="flex flex-col gap-0.5 font-mono text-[11px] text-muted-foreground">
+                            {fileReview.cleanup_paths.map((p) => (
+                              <span key={p} className="break-all">
+                                - {p}
+                              </span>
+                            ))}
+                          </div>
+                        </ScrollArea>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
+
               <div className="flex flex-col gap-2">
                 <span className="text-xs font-medium text-muted-foreground">
                   目录下实际文件 ({inspectFilesQuery.data.files.length})
@@ -1276,8 +1373,25 @@ export function LibraryPage() {
             </div>
           ) : null}
 
-          <DialogFooter>
-            <Button onClick={() => setInspectMediaId(null)}>关闭</Button>
+          <DialogFooter className="flex flex-wrap gap-2">
+            {inspectMediaId !== null && inspectFilesQuery.data?.exists && (
+              <Button
+                variant="secondary"
+                disabled={reviewFilesMutation.isPending}
+                onClick={() => reviewFilesMutation.mutate(inspectMediaId)}
+              >
+                <ShieldCheck data-icon="inline-start" />
+                {reviewFilesMutation.isPending ? "LLM 正在审核目录..." : "LLM 体检审核"}
+              </Button>
+            )}
+            <Button
+              onClick={() => {
+                setInspectMediaId(null)
+                setFileReview(null)
+              }}
+            >
+              关闭
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

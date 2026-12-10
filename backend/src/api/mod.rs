@@ -25,6 +25,7 @@ use crate::engine::organizer::{
     sanitize_filename,
 };
 use crate::engine::parser::parse_release_title;
+use crate::engine::reviewer::{classify_score_zone, LlmReviewVerdict, LlmReviewer, ScoreZone};
 use crate::engine::scorer::score_candidate;
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
@@ -259,6 +260,18 @@ pub struct MediaFilesResponse {
     pub embedded_subtitles: Vec<EmbeddedSubtitleStream>,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CleanupFilesInput {
+    pub relative_paths: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CleanupFilesResponse {
+    pub deleted: usize,
+    pub skipped: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RenameMoveItem {
     pub from: String,
@@ -332,6 +345,8 @@ pub struct TasksOverview {
         list_profiles,
         list_media,
         get_media_files,
+        review_media_files,
+        cleanup_media_files,
         list_seasons,
         upsert_season,
         rename_media,
@@ -363,6 +378,9 @@ pub struct TasksOverview {
         DiskFileEntry,
         EmbeddedSubtitleStream,
         MediaFilesResponse,
+        LlmReviewVerdict,
+        CleanupFilesInput,
+        CleanupFilesResponse,
         Season,
         JellyfinLibrary,
         JellyfinSyncResponse,
@@ -419,6 +437,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profiles", get(list_profiles))
         .route("/media", get(list_media))
         .route("/media/{id}/files", get(get_media_files))
+        .route("/media/{id}/review", post(review_media_files))
+        .route("/media/{id}/cleanup", post(cleanup_media_files))
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
         .route("/media/{id}/rename", post(rename_media))
         .route("/media/batch-rename", post(batch_rename_media))
@@ -793,6 +813,175 @@ async fn get_media_files(
     }))
 }
 
+#[utoipa::path(post, path = "/api/media/{id}/review", responses((status = 200, body = LlmReviewVerdict)))]
+async fn review_media_files(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<LlmReviewVerdict>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let Json(files_info) = get_media_files(State(state.clone()), Path(id)).await?;
+
+    let job_id = state
+        .db
+        .start_job("organize", &format!("LLM 目录体检审核：{}", media.title))
+        .await
+        .ok();
+
+    let compact: Vec<(String, u64, String, bool)> = files_info
+        .files
+        .iter()
+        .map(|f| (f.relative_path.clone(), f.size_bytes, f.kind.clone(), f.is_primary))
+        .collect();
+
+    let reviewer = LlmReviewer::new(state.http.clone(), settings.subtitles);
+    match reviewer
+        .review_media_files(&media, &files_info.inspect_dir, &compact)
+        .await
+    {
+        Ok(mut verdict) => {
+            // Hard safety filter: NEVER allow LLM to suggest deleting the primary video file or traversing paths
+            let primary_rels: HashSet<&str> = files_info
+                .files
+                .iter()
+                .filter(|f| f.is_primary || f.kind == "video")
+                .map(|f| f.relative_path.as_str())
+                .collect();
+            let valid_rels: HashSet<&str> = files_info
+                .files
+                .iter()
+                .map(|f| f.relative_path.as_str())
+                .collect();
+            verdict.cleanup_paths.retain(|p| {
+                !p.contains("..")
+                    && valid_rels.contains(p.as_str())
+                    && !primary_rels.contains(p.as_str())
+            });
+
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(
+                        jid,
+                        "completed",
+                        Some(&format!(
+                            "[{}] {}（建议清理 {} 个冗余文件）",
+                            verdict.verdict,
+                            verdict.summary,
+                            verdict.cleanup_paths.len()
+                        )),
+                        None,
+                    )
+                    .await;
+            }
+            Ok(Json(verdict))
+        }
+        Err(err) => {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "failed", None, Some(&err.to_string()))
+                    .await;
+            }
+            Err(err)
+        }
+    }
+}
+
+#[utoipa::path(post, path = "/api/media/{id}/cleanup", request_body = CleanupFilesInput, responses((status = 200, body = CleanupFilesResponse)))]
+async fn cleanup_media_files(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<CleanupFilesInput>,
+) -> AppResult<Json<CleanupFilesResponse>> {
+    if input.relative_paths.is_empty() {
+        return Err(AppError::BadRequest("未指定需要清理的文件".into()));
+    }
+
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let raw_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体无本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    let inspect_dir = if local_path.is_file() {
+        local_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| local_path.clone())
+    } else {
+        local_path.clone()
+    };
+    let canonical_root = std::fs::canonicalize(&inspect_dir)?;
+
+    let job_id = state
+        .db
+        .start_job(
+            "organize",
+            &format!("清理冗余文件：{} ({} 个)", media.title, input.relative_paths.len()),
+        )
+        .await
+        .ok();
+
+    let mut deleted = 0usize;
+    let mut skipped = 0usize;
+
+    for rel in &input.relative_paths {
+        if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+            skipped += 1;
+            continue;
+        }
+        let candidate = inspect_dir.join(rel);
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+            skipped += 1;
+            continue;
+        };
+        // Strict containment + never delete video files through redundant cleanup
+        if !canon.starts_with(&canonical_root) || !canon.is_file() || is_video_file(&canon) {
+            skipped += 1;
+            continue;
+        }
+        if std::fs::remove_file(&canon).is_ok() {
+            deleted += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+
+    if deleted > 0 && settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    let message = format!("已安全清理 {deleted} 个冗余文件（跳过 {skipped} 个），并通知 Jellyfin 刷新");
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(jid, "completed", Some(&message), None)
+            .await;
+    }
+
+    Ok(Json(CleanupFilesResponse {
+        deleted,
+        skipped,
+        message,
+    }))
+}
+
 fn probe_embedded_subtitle_streams(video_path: &std::path::Path) -> Vec<EmbeddedSubtitleStream> {
     let Ok(output) = std::process::Command::new("ffprobe")
         .args([
@@ -999,7 +1188,18 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
         }
     }
 
+    let settings_for_review = state.db.get_app_settings(&state.config).await.ok();
+    let min_review_score = settings_for_review
+        .as_ref()
+        .map(|s| s.subtitles.llm_review_min_score)
+        .unwrap_or(40);
+    let auto_accept_score = settings_for_review
+        .as_ref()
+        .map(|s| s.subtitles.llm_auto_accept_score)
+        .unwrap_or(85);
+
     let mut all_candidates = Vec::new();
+    let mut gray_candidates = Vec::new();
     let mut tried_queries = Vec::new();
     let mut indexer_errors = Vec::new();
 
@@ -1026,19 +1226,25 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
             match fetched {
                 Ok(mut items) => {
                     for item in &mut items {
-                        // Guard against indexers returning unrelated latest/popular torrents on empty search
                         let rel = queries
                             .iter()
                             .map(|qt| score_title_relevance(&item.title, qt))
                             .max()
                             .unwrap_or(0);
-                        if rel < 80 {
-                            item.score = -999;
+                        let quality = score_candidate(item, &rules);
+                        // Combine title relevance + quality into a 0..100 confidence score
+                        if quality < 0 {
+                            item.score = quality;
                         } else {
-                            item.score = score_candidate(item, &rules);
+                            let combined = (rel + (quality / 4).min(15)).min(100);
+                            item.score = combined;
+                            match classify_score_zone(combined, min_review_score, auto_accept_score) {
+                                ScoreZone::AutoAccept => all_candidates.push(item.clone()),
+                                ScoreZone::GrayZoneNeedsLlm => gray_candidates.push(item.clone()),
+                                ScoreZone::AutoReject => {}
+                            }
                         }
                     }
-                    all_candidates.extend(items);
                 }
                 Err(err) => {
                     indexer_errors.push(format!("{}: {err}", indexer.name));
@@ -1046,17 +1252,94 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
             }
         }
 
-        if all_candidates.iter().any(|c| c.score >= 0) {
+        if !all_candidates.is_empty() {
             break;
         }
     }
 
     all_candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
-    let total_found = all_candidates.len();
-    let best = all_candidates.into_iter().find(|c| c.score >= 0);
+    gray_candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
+
+    let total_found = all_candidates.len() + gray_candidates.len();
+    let mut llm_review_note: Option<String> = None;
+
+    let best = if let Some(high_conf) = all_candidates.into_iter().next() {
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    0.65,
+                    &format!("代码高置信放行（{}分 ≥ {auto_accept_score}），免 LLM 审核", high_conf.score),
+                    &format!("高置信命中（{}分 ≥ {auto_accept_score}），直接放行：{}", high_conf.score, high_conf.title),
+                )
+                .await;
+        }
+        Some(high_conf)
+    } else if !gray_candidates.is_empty() {
+        if let Some(sub_settings) = settings_for_review.as_ref().map(|s| s.subtitles.clone()) {
+            let reviewer = LlmReviewer::new(state.http.clone(), sub_settings);
+            if reviewer.is_ready() {
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            0.58,
+                            &format!(
+                                "命中 {} 个模糊灰区候选 ({min_review_score}~{}分)，送交 LLM 审核...",
+                                gray_candidates.len().min(5),
+                                auto_accept_score - 1
+                            ),
+                            &format!(
+                                "最高代码分 {} 落在模糊灰区 [{min_review_score}, {auto_accept_score})，调用 LLM 审核 Top {}",
+                                gray_candidates[0].score,
+                                gray_candidates.len().min(5)
+                            ),
+                        )
+                        .await;
+                }
+                match reviewer.review_torrents(&media, &gray_candidates).await {
+                    Ok(verdict) => {
+                        llm_review_note = Some(format!("LLM 审核：{}", verdict.summary));
+                        if let Some(jid) = job_id {
+                            let _ = state
+                                .db
+                                .update_job_step(
+                                    jid,
+                                    0.68,
+                                    &format!("LLM 审核结果：{} — {}", verdict.verdict, verdict.summary),
+                                    &format!("LLM 结论 [{}]：{}", verdict.verdict, verdict.summary),
+                                )
+                                .await;
+                        }
+                        if verdict.verdict == "approve" {
+                            verdict
+                                .selected_index
+                                .and_then(|idx| gray_candidates.get(idx).cloned())
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        llm_review_note = Some(format!("LLM 审核调用失败：{err}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let Some(candidate) = best else {
-        let note = if total_found == 0 && !indexer_errors.is_empty() {
+        let note = if let Some(llm_msg) = llm_review_note {
+            format!("未自动推种（{llm_msg}）。可点「手动挑种」自行确认。")
+        } else if total_found == 0 && !indexer_errors.is_empty() {
             format!("索引源查询失败：{}", indexer_errors.join("；"))
         } else if total_found == 0 {
             format!(
@@ -2368,13 +2651,83 @@ async fn execute_auto_grab_subtitles(
         candidates.sort_by(|a, b| b.score.cmp(&a.score));
 
         let top_score = candidates.first().map(|c| c.score);
-        let best = candidates.into_iter().find(|c| c.score >= min_score);
+        let auto_accept = settings.subtitles.llm_auto_accept_score.max(min_score);
+        let min_review = settings.subtitles.llm_review_min_score;
+
+        let mut skip_reason: Option<String> = None;
+        let best = match top_score {
+            Some(s) if s >= auto_accept => {
+                // High confidence: accept directly with 0 LLM calls
+                candidates.into_iter().next()
+            }
+            Some(s) if s >= min_review => {
+                // Ambiguous gray zone: escalate Top 5 to LLM reviewer when enabled
+                let reviewer = LlmReviewer::new(state.http.clone(), settings.subtitles.clone());
+                if reviewer.is_ready() {
+                    if let Some(jid) = job_id {
+                        let _ = state
+                            .db
+                            .update_job_step(
+                                jid,
+                                ((idx as f64) + 0.5) / (total_targets.max(1) as f64),
+                                &format!(
+                                    "({step_num}/{total_targets}) 《{}》字幕分 {s} 落在模糊灰区，送交 LLM 审核...",
+                                    media.title
+                                ),
+                                &format!(
+                                    "({step_num}/{total_targets}) 代码分 {s} 位于灰区 [{min_review}, {auto_accept})，调用 LLM 审核 Top {}",
+                                    candidates.len().min(5)
+                                ),
+                            )
+                            .await;
+                    }
+                    match reviewer.review_subtitles(&media, &candidates).await {
+                        Ok(verdict) => {
+                            if let Some(jid) = job_id {
+                                let _ = state
+                                    .db
+                                    .update_job_step(
+                                        jid,
+                                        ((idx as f64) + 0.6) / (total_targets.max(1) as f64),
+                                        &format!("({step_num}/{total_targets}) LLM 审核 [{}]：{}", verdict.verdict, verdict.summary),
+                                        &format!("({step_num}/{total_targets}) LLM 字幕审核 [{}]：{}", verdict.verdict, verdict.summary),
+                                    )
+                                    .await;
+                            }
+                            if verdict.verdict == "approve" {
+                                verdict
+                                    .selected_index
+                                    .and_then(|i| candidates.get(i).cloned())
+                            } else {
+                                skip_reason = Some(format!("LLM 审核拦截：{}", verdict.summary));
+                                None
+                            }
+                        }
+                        Err(err) => {
+                            skip_reason = Some(format!("灰区 LLM 审核失败：{err}"));
+                            None
+                        }
+                    }
+                } else if s >= min_score {
+                    candidates.into_iter().next()
+                } else {
+                    skip_reason = Some(format!("最高 {s} 分，低于阈值 {min_score}"));
+                    None
+                }
+            }
+            Some(s) => {
+                skip_reason = Some(format!("最高仅 {s} 分，低于送审门槛 {min_review}，代码直接淘汰"));
+                None
+            }
+            None => {
+                skip_reason = Some("各字幕源均未搜到候选".to_string());
+                None
+            }
+        };
+
         let Some(candidate) = best else {
             skipped += 1;
-            let msg = match top_score {
-                Some(s) => format!("最高仅 {s} 分，低于阈值 {min_score}"),
-                None => "各字幕源均未搜到候选".to_string(),
-            };
+            let msg = skip_reason.unwrap_or_else(|| format!("未找到满足条件的候选字幕"));
             if let Some(jid) = job_id {
                 let _ = state
                     .db

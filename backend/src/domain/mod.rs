@@ -150,6 +150,12 @@ pub struct SubtitleSettings {
     pub llm_bilingual_ass: bool,
     #[serde(default = "default_true")]
     pub llm_cultural_notes: bool,
+    #[serde(default = "default_true")]
+    pub llm_review_enabled: bool,
+    #[serde(default = "default_llm_auto_accept_score")]
+    pub llm_auto_accept_score: i32,
+    #[serde(default = "default_llm_review_min_score")]
+    pub llm_review_min_score: i32,
 }
 
 fn default_sub_languages() -> Vec<String> {
@@ -158,6 +164,14 @@ fn default_sub_languages() -> Vec<String> {
 
 fn default_min_auto_score() -> i32 {
     80
+}
+
+fn default_llm_auto_accept_score() -> i32 {
+    85
+}
+
+fn default_llm_review_min_score() -> i32 {
+    40
 }
 
 fn default_llm_base_url() -> String {
@@ -184,6 +198,9 @@ impl Default for SubtitleSettings {
             llm_model: default_llm_model(),
             llm_bilingual_ass: true,
             llm_cultural_notes: true,
+            llm_review_enabled: true,
+            llm_auto_accept_score: default_llm_auto_accept_score(),
+            llm_review_min_score: default_llm_review_min_score(),
         }
     }
 }

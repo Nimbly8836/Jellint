@@ -64,6 +64,9 @@ export interface SubtitleSettings {
   llm_model: string
   llm_bilingual_ass: boolean
   llm_cultural_notes: boolean
+  llm_review_enabled: boolean
+  llm_auto_accept_score: number
+  llm_review_min_score: number
 }
 
 export interface AppSettings {
@@ -190,6 +193,20 @@ export interface MediaFilesResponse {
   suggested_path: string | null
   files: DiskFileEntry[]
   embedded_subtitles: EmbeddedSubtitleStream[]
+}
+
+export interface LlmReviewVerdict {
+  verdict: "approve" | "warn" | "reject" | string
+  selected_index: number | null
+  summary: string
+  issues: string[]
+  cleanup_paths: string[]
+}
+
+export interface CleanupFilesResponse {
+  deleted: number
+  skipped: number
+  message: string
 }
 
 export interface RenameMoveItem {
@@ -394,6 +411,13 @@ export const api = {
     request<ReleaseCandidate[]>(`/api/search/releases?q=${encodeURIComponent(q)}`),
   listMedia: () => request<MediaItem[]>("/api/media"),
   getMediaFiles: (id: number) => request<MediaFilesResponse>(`/api/media/${id}/files`),
+  reviewMediaFiles: (id: number) =>
+    request<LlmReviewVerdict>(`/api/media/${id}/review`, { method: "POST" }),
+  cleanupMediaFiles: (id: number, relative_paths: string[]) =>
+    request<CleanupFilesResponse>(`/api/media/${id}/cleanup`, {
+      method: "POST",
+      body: JSON.stringify({ relative_paths }),
+    }),
   listJellyfinLibraries: () => request<JellyfinLibrary[]>("/api/jellyfin/libraries"),
   syncJellyfin: () =>
     request<JellyfinSyncResponse>("/api/jellyfin/sync", {

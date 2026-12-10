@@ -1021,6 +1021,61 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="llm-review">启用模糊灰区 LLM 智能审核（搜种 / 字幕）</FieldLabel>
+                  <Switch
+                    id="llm-review"
+                    checked={form.subtitles.llm_review_enabled}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, llm_review_enabled: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="llm-min-score">灰区最低送审阈值</FieldLabel>
+                    <Input
+                      id="llm-min-score"
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={form.subtitles.llm_review_min_score}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_review_min_score: Number(e.target.value) || 0,
+                          },
+                        })
+                      }
+                    />
+                    <FieldDescription>低于此分代码直接淘汰，不调用 LLM</FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="llm-accept-score">高置信免审放行阈值</FieldLabel>
+                    <Input
+                      id="llm-accept-score"
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={form.subtitles.llm_auto_accept_score}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_auto_accept_score: Number(e.target.value) || 0,
+                          },
+                        })
+                      }
+                    />
+                    <FieldDescription>达到此分代码直接放行，0 次 LLM 调用</FieldDescription>
+                  </Field>
+                </div>
               </FieldGroup>
             </CardContent>
             <CardFooter className="flex flex-wrap gap-2">
