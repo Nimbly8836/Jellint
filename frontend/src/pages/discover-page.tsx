@@ -1,14 +1,21 @@
 import { useEffect, useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  ArrowLeft,
   ArrowUpDown,
   Award,
+  Building2,
+  Calendar,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clapperboard,
+  Clock,
   Compass,
   Film,
+  Globe,
   Heart,
+  MapPin,
   Plus,
   RotateCcw,
   Search,
@@ -17,6 +24,8 @@ import {
   Sparkles,
   Star,
   Tv,
+  User,
+  Users,
   X,
 } from "lucide-react"
 import { Link, useNavigate, useSearchParams } from "react-router-dom"
@@ -60,12 +69,16 @@ import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   api,
+  tmdbBackdropUrl,
   tmdbPosterUrl,
+  tmdbProfileUrl,
   type RecommendedItem,
+  type TmdbPersonCredit,
   type TmdbSummary,
 } from "@/lib/api"
 
 type DiscoverTab = "recommended" | "all" | "movie" | "tv"
+type PersonRoleFilter = "all" | "crew" | "cast"
 
 const SORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "trending", label: "本周热门" },
@@ -129,6 +142,71 @@ function optionLabel(
   value: string
 ) {
   return options.find((o) => o.value === value)?.label ?? value
+}
+
+function mapTmdbGenreIdToOption(id: number): string {
+  switch (id) {
+    case 16:
+      return "animation"
+    case 878:
+    case 10765:
+    case 14:
+      return "scifi"
+    case 28:
+    case 12:
+    case 10759:
+      return "action"
+    case 18:
+      return "drama"
+    case 9648:
+      return "mystery"
+    case 35:
+      return "comedy"
+    case 80:
+      return "crime"
+    case 53:
+      return "thriller"
+    case 10749:
+      return "romance"
+    case 99:
+      return "documentary"
+    case 10751:
+      return "family"
+    default:
+      return String(id)
+  }
+}
+
+function departmentLabel(dept: string | null | undefined) {
+  switch (dept) {
+    case "Directing":
+      return "导演"
+    case "Acting":
+      return "演员 / 声优"
+    case "Writing":
+      return "编剧 / 原作"
+    case "Production":
+      return "制片"
+    default:
+      return dept || "影人"
+  }
+}
+
+function statusLabel(status: string | null | undefined) {
+  switch (status) {
+    case "Released":
+      return "已上映"
+    case "Returning Series":
+      return "连载中"
+    case "Ended":
+      return "已完结"
+    case "In Production":
+      return "制作中"
+    case "Planned":
+      return "企划中"
+    default:
+      return status || null
+  }
 }
 
 function shelfMeta(id: string) {
@@ -244,10 +322,27 @@ export function DiscoverPage() {
   // Seerr-style sort & filters
   const [sortBy, setSortBy] = useState("trending")
   const [genre, setGenre] = useState("all")
+  const [customGenreLabel, setCustomGenreLabel] = useState<string | null>(null)
+  const [selectedCompany, setSelectedCompany] = useState<{
+    id: number
+    name: string
+  } | null>(null)
   const [language, setLanguage] = useState("all")
   const [era, setEra] = useState("all")
   const [minRating, setMinRating] = useState("0")
   const [hideInLibrary, setHideInLibrary] = useState(true)
+
+  // Linked Person Filmography Mode
+  const [selectedPerson, setSelectedPerson] = useState<{
+    id: number
+    name: string
+  } | null>(null)
+  const [personRoleFilter, setPersonRoleFilter] =
+    useState<PersonRoleFilter>("all")
+  const [personSort, setPersonSort] = useState<
+    "popularity" | "rating" | "newest"
+  >("popularity")
+  const [bioExpanded, setBioExpanded] = useState(false)
 
   const [expandedShelves, setExpandedShelves] = useState<Record<string, boolean>>({})
   const [selected, setSelected] = useState<TmdbSummary | null>(null)
@@ -259,18 +354,22 @@ export function DiscoverPage() {
     if (q) {
       setSearchInput(q)
       setSubmittedQuery(q)
+      setSelectedPerson(null)
       setPage(1)
     }
   }, [searchParams])
 
-  const isSearching = submittedQuery.trim().length > 0
-  const isRecommendedView = !isSearching && activeTab === "recommended"
+  const isSearching = submittedQuery.trim().length > 0 && selectedPerson === null
+  const isPersonView = selectedPerson !== null
+  const isRecommendedView =
+    !isSearching && !isPersonView && activeTab === "recommended" && !selectedCompany
   const eraObj = ERA_OPTIONS.find((e) => e.value === era)
   const isAnimeShortcut = genre === "animation" && language === "ja"
 
   const activeFilterCount =
     (sortBy !== "trending" ? 1 : 0) +
     (genre !== "all" ? 1 : 0) +
+    (selectedCompany ? 1 : 0) +
     (language !== "all" ? 1 : 0) +
     (era !== "all" ? 1 : 0) +
     (minRating !== "0" ? 1 : 0)
@@ -282,6 +381,7 @@ export function DiscoverPage() {
       activeTab,
       sortBy,
       genre,
+      selectedCompany?.id ?? null,
       language,
       era,
       minRating,
@@ -291,16 +391,33 @@ export function DiscoverPage() {
       isSearching
         ? api.discoverSearch(submittedQuery.trim(), page)
         : api.discoverBrowse({
-            media_type: activeTab,
+            media_type: activeTab === "recommended" ? "all" : activeTab,
             sort_by: sortBy,
             genre,
+            company: selectedCompany ? String(selectedCompany.id) : undefined,
             language,
             year_from: eraObj?.from,
             year_to: eraObj?.to,
             min_rating: Number(minRating) || undefined,
             page,
           }),
-    enabled: !isRecommendedView,
+    enabled: !isRecommendedView && !isPersonView,
+    retry: false,
+  })
+
+  const peopleSearchQuery = useQuery({
+    queryKey: ["discover-people-search", submittedQuery.trim()],
+    queryFn: () => api.discoverPeopleSearch(submittedQuery.trim()),
+    enabled: isSearching,
+    staleTime: 180_000,
+    retry: false,
+  })
+
+  const personQuery = useQuery({
+    queryKey: ["discover-person", selectedPerson?.id],
+    queryFn: () => api.discoverPerson(selectedPerson!.id),
+    enabled: isPersonView,
+    staleTime: 300_000,
     retry: false,
   })
 
@@ -309,6 +426,15 @@ export function DiscoverPage() {
     queryFn: () => api.discoverRecommendations(recSeed),
     enabled: isRecommendedView,
     staleTime: 180_000,
+    retry: false,
+  })
+
+  const detailQuery = useQuery({
+    queryKey: ["discover-detail", selected?.media_type, selected?.tmdb_id],
+    queryFn: () =>
+      api.discoverDetail(selected!.media_type, selected!.tmdb_id),
+    enabled: selected !== null,
+    staleTime: 300_000,
     retry: false,
   })
 
@@ -344,6 +470,7 @@ export function DiscoverPage() {
 
   function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault()
+    setSelectedPerson(null)
     setPage(1)
     setSubmittedQuery(searchInput)
   }
@@ -358,6 +485,7 @@ export function DiscoverPage() {
   }
 
   function handleTabChange(next: string) {
+    setSelectedPerson(null)
     setActiveTab(next as DiscoverTab)
     setPage(1)
   }
@@ -365,6 +493,8 @@ export function DiscoverPage() {
   function resetFilters() {
     setSortBy("trending")
     setGenre("all")
+    setCustomGenreLabel(null)
+    setSelectedCompany(null)
     setLanguage("all")
     setEra("all")
     setMinRating("0")
@@ -372,6 +502,7 @@ export function DiscoverPage() {
   }
 
   function toggleAnimeShortcut() {
+    setCustomGenreLabel(null)
     if (isAnimeShortcut) {
       setGenre("all")
       setLanguage("all")
@@ -379,6 +510,40 @@ export function DiscoverPage() {
       setGenre("animation")
       setLanguage("ja")
     }
+    setPage(1)
+  }
+
+  function openPersonFilmography(person: { id: number; name: string }) {
+    setSelected(null)
+    setSelectedPerson(person)
+    setPersonRoleFilter("all")
+    setPersonSort("popularity")
+    setBioExpanded(false)
+  }
+
+  function jumpToGenre(g: { id: number; name: string }, mediaType: string) {
+    const mapped = mapTmdbGenreIdToOption(g.id)
+    setSelected(null)
+    setSelectedPerson(null)
+    setSubmittedQuery("")
+    setSearchInput("")
+    setActiveTab(mediaType === "tv" ? "tv" : "movie")
+    setGenre(mapped)
+    setCustomGenreLabel(
+      GENRE_OPTIONS.some((o) => o.value === mapped) ? null : g.name
+    )
+    setSortBy("popularity.desc")
+    setPage(1)
+  }
+
+  function jumpToStudio(studio: { id: number; name: string }, mediaType: string) {
+    setSelected(null)
+    setSelectedPerson(null)
+    setSubmittedQuery("")
+    setSearchInput("")
+    setActiveTab(mediaType === "tv" ? "tv" : "movie")
+    setSelectedCompany(studio)
+    setSortBy("popularity.desc")
     setPage(1)
   }
 
@@ -402,13 +567,96 @@ export function DiscoverPage() {
     return list
   }, [discoverQuery.data, hideInLibrary, isSearching, minRating, sortBy])
 
-  const activeError = isRecommendedView
-    ? recommendationsQuery.isError
-      ? recommendationsQuery.error
+  // Filtered & sorted filmography works
+  const personStats = useMemo(() => {
+    const all = personQuery.data?.works ?? []
+    const crewCount = all.filter((w) => w.role_kind === "crew").length
+    const castCount = all.filter((w) => w.role_kind === "cast").length
+    const uniqueInLib = new Set(
+      all.filter((w) => w.in_library).map((w) => `${w.media_type}:${w.tmdb_id}`)
+    ).size
+    const uniqueTotal = new Set(
+      all.map((w) => `${w.media_type}:${w.tmdb_id}`)
+    ).size
+    return { crewCount, castCount, uniqueInLib, uniqueTotal }
+  }, [personQuery.data?.works])
+
+  const displayedPersonWorks = useMemo(() => {
+    const raw = personQuery.data?.works ?? []
+    let filtered = raw.filter((w) => {
+      if (personRoleFilter !== "all" && w.role_kind !== personRoleFilter) {
+        return false
+      }
+      if (hideInLibrary && w.in_library) return false
+      return true
+    })
+    // Deduplicate by (media_type, tmdb_id) when showing "all"
+    if (personRoleFilter === "all") {
+      const seen = new Set<string>()
+      filtered = filtered.filter((w) => {
+        const key = `${w.media_type}:${w.tmdb_id}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+    }
+    if (personSort === "rating") {
+      filtered.sort((a, b) => b.vote_average - a.vote_average)
+    } else if (personSort === "newest") {
+      filtered.sort((a, b) =>
+        (b.release_date ?? "").localeCompare(a.release_date ?? "")
+      )
+    } else {
+      filtered.sort((a, b) => b.popularity - a.popularity)
+    }
+    return filtered
+  }, [personQuery.data?.works, personRoleFilter, hideInLibrary, personSort])
+
+  const activeError = isPersonView
+    ? personQuery.isError
+      ? personQuery.error
       : null
-    : discoverQuery.isError
-      ? discoverQuery.error
-      : null
+    : isRecommendedView
+      ? recommendationsQuery.isError
+        ? recommendationsQuery.error
+        : null
+      : discoverQuery.isError
+        ? discoverQuery.error
+        : null
+
+  const detail = detailQuery.data
+
+  function renderPersonChip(p: TmdbPersonCredit, keyPrefix: string) {
+    const avatar = tmdbProfileUrl(p.profile_path)
+    return (
+      <button
+        key={`${keyPrefix}-${p.id}`}
+        type="button"
+        onClick={() => openPersonFilmography({ id: p.id, name: p.name })}
+        className="group flex items-center gap-2 rounded-full border border-border/75 bg-background/60 py-1 pr-3 pl-1 text-xs transition-colors hover:border-primary/50 hover:bg-primary/10"
+        title={`点击查看 ${p.name} 的全部作品`}
+      >
+        <div className="flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted">
+          {avatar ? (
+            <img
+              src={avatar}
+              alt={p.name}
+              loading="lazy"
+              className="size-full object-cover"
+            />
+          ) : (
+            <User className="size-3.5 text-muted-foreground" />
+          )}
+        </div>
+        <span className="font-medium text-foreground group-hover:text-primary">
+          {p.name}
+        </span>
+        {p.role ? (
+          <span className="text-[11px] text-muted-foreground">{p.role}</span>
+        ) : null}
+      </button>
+    )
+  }
 
   return (
     <div className="flex flex-col gap-5">
@@ -417,18 +665,25 @@ export function DiscoverPage() {
         iconTone="bg-chart-1/15 text-chart-1 ring-chart-1/30"
         eyebrow="TMDB 发现"
         title="发现影视与番剧"
-        description="基于本地片库的个性推荐、TMDB 热门趋势与 Seerr 风格多维度排序筛选，一键发起请求或手动搜种。"
+        description="基于本地片库的个性推荐、Seerr 风格多维筛选，以及点击导演/演员/厂牌/类型的联动探索。"
         inlineSlot={
-          !isSearching ? (
-            <Tabs value={activeTab} onValueChange={handleTabChange}>
-              <TabsList>
-                <TabsTrigger value="recommended">个性推荐</TabsTrigger>
-                <TabsTrigger value="all">全部热门</TabsTrigger>
-                <TabsTrigger value="movie">电影</TabsTrigger>
-                <TabsTrigger value="tv">剧集 / 日漫</TabsTrigger>
-              </TabsList>
-            </Tabs>
-          ) : (
+          isPersonView ? (
+            <Badge
+              variant="secondary"
+              className="gap-1.5 rounded-lg px-2.5 py-1 text-xs"
+            >
+              <User className="size-3 text-primary" />
+              <span>影人：{selectedPerson.name}</span>
+              <button
+                type="button"
+                onClick={() => setSelectedPerson(null)}
+                aria-label="退出影人视图"
+                className="rounded-full p-0.5 hover:bg-muted"
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          ) : isSearching ? (
             <Badge
               variant="secondary"
               className="gap-1.5 rounded-lg px-2.5 py-1 text-xs"
@@ -443,12 +698,43 @@ export function DiscoverPage() {
                 <X className="size-3" />
               </button>
             </Badge>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <Tabs value={activeTab} onValueChange={handleTabChange}>
+                <TabsList>
+                  <TabsTrigger value="recommended">个性推荐</TabsTrigger>
+                  <TabsTrigger value="all">全部热门</TabsTrigger>
+                  <TabsTrigger value="movie">电影</TabsTrigger>
+                  <TabsTrigger value="tv">剧集 / 日漫</TabsTrigger>
+                </TabsList>
+              </Tabs>
+              {selectedCompany && (
+                <Badge
+                  variant="secondary"
+                  className="gap-1.5 rounded-lg px-2.5 py-1 text-xs"
+                >
+                  <Building2 className="size-3 text-primary" />
+                  <span>厂牌：{selectedCompany.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCompany(null)
+                      setPage(1)
+                    }}
+                    aria-label="清除厂牌筛选"
+                    className="rounded-full p-0.5 hover:bg-muted"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </Badge>
+              )}
+            </div>
           )
         }
         actions={
           <form onSubmit={handleSearchSubmit} className="flex w-full gap-2 sm:w-80">
             <Input
-              placeholder="搜索电影、剧集或日漫..."
+              placeholder="搜片名、番剧、导演或演员..."
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               className="rounded-xl bg-card/80 backdrop-blur-sm"
@@ -475,10 +761,204 @@ export function DiscoverPage() {
         </Alert>
       )}
 
-      {/* Personalized Recommendations View */}
-      {isRecommendedView ? (
+      {/* Linked Person Filmography View */}
+      {isPersonView ? (
         <div className="flex flex-col gap-5">
-          {/* Compact Recommendation Controls Strip */}
+          {personQuery.isLoading ? (
+            <div className="flex flex-col gap-4">
+              <Skeleton className="h-44 w-full rounded-2xl" />
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                {Array.from({ length: 10 }).map((_, idx) => (
+                  <Skeleton key={idx} className="aspect-[2/3] w-full rounded-2xl" />
+                ))}
+              </div>
+            </div>
+          ) : personQuery.data ? (
+            <>
+              <Card>
+                <CardContent className="flex flex-col gap-4 pt-5 sm:flex-row sm:items-start">
+                  <div className="flex size-24 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-muted ring-1 ring-border/80 sm:size-28">
+                    {tmdbProfileUrl(personQuery.data.profile_path) ? (
+                      <img
+                        src={tmdbProfileUrl(personQuery.data.profile_path)!}
+                        alt={personQuery.data.name}
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      <User className="size-10 text-muted-foreground" />
+                    )}
+                  </div>
+
+                  <div className="flex min-w-0 flex-1 flex-col gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-xl font-semibold tracking-tight">
+                          {personQuery.data.name}
+                        </h2>
+                        <Badge variant="secondary">
+                          {departmentLabel(personQuery.data.known_for_department)}
+                        </Badge>
+                        <Badge variant="outline" className="tabular-nums">
+                          本库已收 {personStats.uniqueInLib} / {personStats.uniqueTotal} 部
+                        </Badge>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="rounded-xl"
+                        onClick={() => setSelectedPerson(null)}
+                      >
+                        <ArrowLeft data-icon="inline-start" />
+                        返回发现
+                      </Button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                      {personQuery.data.birthday && (
+                        <span className="flex items-center gap-1 tabular-nums">
+                          <Calendar className="size-3.5" />
+                          {personQuery.data.birthday}
+                        </span>
+                      )}
+                      {personQuery.data.place_of_birth && (
+                        <span className="flex items-center gap-1">
+                          <MapPin className="size-3.5" />
+                          {personQuery.data.place_of_birth}
+                        </span>
+                      )}
+                    </div>
+
+                    {personQuery.data.biography && (
+                      <div className="flex flex-col gap-1">
+                        <p
+                          className={
+                            bioExpanded
+                              ? "text-xs leading-relaxed text-muted-foreground"
+                              : "line-clamp-3 text-xs leading-relaxed text-muted-foreground"
+                          }
+                        >
+                          {personQuery.data.biography}
+                        </p>
+                        {personQuery.data.biography.length > 180 && (
+                          <button
+                            type="button"
+                            onClick={() => setBioExpanded((v) => !v)}
+                            className="w-fit text-xs font-medium text-primary hover:underline"
+                          >
+                            {bioExpanded ? "收起简介" : "展开完整简介"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Filmography Filter Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    className="h-8 rounded-xl text-xs"
+                    variant={personRoleFilter === "all" ? "default" : "outline"}
+                    onClick={() => setPersonRoleFilter("all")}
+                  >
+                    全部作品 ({personStats.uniqueTotal})
+                  </Button>
+                  {personStats.crewCount > 0 && (
+                    <Button
+                      size="sm"
+                      className="h-8 rounded-xl text-xs"
+                      variant={personRoleFilter === "crew" ? "default" : "outline"}
+                      onClick={() => setPersonRoleFilter("crew")}
+                    >
+                      <Clapperboard data-icon="inline-start" />
+                      导演 / 主创 ({personStats.crewCount})
+                    </Button>
+                  )}
+                  {personStats.castCount > 0 && (
+                    <Button
+                      size="sm"
+                      className="h-8 rounded-xl text-xs"
+                      variant={personRoleFilter === "cast" ? "default" : "outline"}
+                      onClick={() => setPersonRoleFilter("cast")}
+                    >
+                      <Users data-icon="inline-start" />
+                      演员 / 配音 ({personStats.castCount})
+                    </Button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <Select
+                    value={personSort}
+                    onValueChange={(v) =>
+                      setPersonSort(
+                        (v ?? "popularity") as "popularity" | "rating" | "newest"
+                      )
+                    }
+                  >
+                    <SelectTrigger className="h-8 w-28 rounded-xl bg-background/60 text-xs">
+                      <SelectValue>
+                        {personSort === "rating"
+                          ? "评分最高"
+                          : personSort === "newest"
+                            ? "最新作品"
+                            : "代表作优先"}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="popularity">代表作优先</SelectItem>
+                        <SelectItem value="rating">评分最高</SelectItem>
+                        <SelectItem value="newest">最新作品</SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <span>隐藏已在库</span>
+                    <Switch
+                      checked={hideInLibrary}
+                      onCheckedChange={setHideInLibrary}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {displayedPersonWorks.length > 0 ? (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                  {displayedPersonWorks.map((work) => (
+                    <PosterCard
+                      key={`${work.role_kind}-${work.media_type}-${work.tmdb_id}`}
+                      item={work}
+                      reason={work.credit_role}
+                      onSelect={setSelected}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <Card>
+                  <CardContent className="py-8">
+                    <Empty>
+                      <EmptyHeader>
+                        <EmptyTitle>当前筛选下暂无作品</EmptyTitle>
+                        <EmptyDescription>
+                          {hideInLibrary
+                            ? "该影人的主要作品你都已收藏，可关闭「隐藏已在库」查看全部。"
+                            : "尝试切换上方角色分类。"}
+                        </EmptyDescription>
+                      </EmptyHeader>
+                    </Empty>
+                  </CardContent>
+                </Card>
+              )}
+            </>
+          ) : null}
+        </div>
+      ) : isRecommendedView ? (
+        /* Personalized Recommendations View */
+        <div className="flex flex-col gap-5">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
             <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
               <span className="flex items-center gap-1.5 font-medium text-foreground">
@@ -621,6 +1101,53 @@ export function DiscoverPage() {
       ) : (
         /* Seerr-style Browse & Search View with Sort + Multi-Facet Filters */
         <div className="flex flex-col gap-5">
+          {/* Matched People Pills when searching a director/actor name */}
+          {isSearching &&
+            peopleSearchQuery.data &&
+            peopleSearchQuery.data.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+                <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  <Users className="size-3.5 text-primary" />
+                  相关影人（点击查作品）：
+                </span>
+                {peopleSearchQuery.data.map((person) => {
+                  const avatar = tmdbProfileUrl(person.profile_path)
+                  return (
+                    <button
+                      key={person.id}
+                      type="button"
+                      onClick={() =>
+                        openPersonFilmography({
+                          id: person.id,
+                          name: person.name,
+                        })
+                      }
+                      className="group flex items-center gap-2 rounded-full border border-border/75 bg-background/60 py-1 pr-3 pl-1 text-xs transition-colors hover:border-primary/50 hover:bg-primary/10"
+                    >
+                      <div className="flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted">
+                        {avatar ? (
+                          <img
+                            src={avatar}
+                            alt={person.name}
+                            loading="lazy"
+                            className="size-full object-cover"
+                          />
+                        ) : (
+                          <User className="size-3.5 text-muted-foreground" />
+                        )}
+                      </div>
+                      <span className="font-medium group-hover:text-primary">
+                        {person.name}
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {departmentLabel(person.known_for_department)}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
           <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
             <div className="flex flex-wrap items-center gap-2">
               <span className="mr-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -628,7 +1155,6 @@ export function DiscoverPage() {
                 排序与筛选
               </span>
 
-              {/* Sort By */}
               <Select
                 value={sortBy}
                 onValueChange={(v) => {
@@ -651,17 +1177,19 @@ export function DiscoverPage() {
                 </SelectContent>
               </Select>
 
-              {/* Genre (for browse mode) */}
               {!isSearching && (
                 <Select
                   value={genre}
                   onValueChange={(v) => {
                     setGenre(v ?? "all")
+                    setCustomGenreLabel(null)
                     setPage(1)
                   }}
                 >
                   <SelectTrigger className="h-8 w-32 rounded-xl bg-background/60 text-xs">
-                    <SelectValue>{optionLabel(GENRE_OPTIONS, genre)}</SelectValue>
+                    <SelectValue>
+                      {customGenreLabel ?? optionLabel(GENRE_OPTIONS, genre)}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
@@ -675,7 +1203,6 @@ export function DiscoverPage() {
                 </Select>
               )}
 
-              {/* Language (for browse mode) */}
               {!isSearching && (
                 <Select
                   value={language}
@@ -701,7 +1228,6 @@ export function DiscoverPage() {
                 </Select>
               )}
 
-              {/* Era / Year Range (for browse mode) */}
               {!isSearching && (
                 <Select
                   value={era}
@@ -725,7 +1251,6 @@ export function DiscoverPage() {
                 </Select>
               )}
 
-              {/* Min Rating */}
               <Select
                 value={minRating}
                 onValueChange={(v) => {
@@ -749,7 +1274,6 @@ export function DiscoverPage() {
                 </SelectContent>
               </Select>
 
-              {/* Quick Anime Shortcut */}
               {!isSearching && (
                 <Button
                   size="sm"
@@ -854,38 +1378,246 @@ export function DiscoverPage() {
         </div>
       )}
 
-      {/* Detail + Related Recommendations Dialog */}
-      <Dialog open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
-        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-xl">
+      {/* Rich Detail + Credits + Linked Discovery Dialog */}
+      <Dialog
+        open={selected !== null}
+        onOpenChange={(open) => !open && setSelected(null)}
+      >
+        <DialogContent className="max-h-[90dvh] overflow-y-auto p-0 sm:max-w-2xl">
           {selected && (
-            <>
-              <DialogHeader>
-                <DialogTitle>{selected.title}</DialogTitle>
-                <DialogDescription>
-                  {selected.original_title && selected.original_title !== selected.title
-                    ? `${selected.original_title} · `
-                    : ""}
-                  {selected.release_date?.slice(0, 4) ?? "未知年份"} · TMDB #{selected.tmdb_id} · ★{" "}
-                  {selected.vote_average.toFixed(1)}
-                </DialogDescription>
-              </DialogHeader>
+            <div className="flex flex-col">
+              {/* Backdrop Banner */}
+              <div className="relative h-36 w-full overflow-hidden rounded-t-xl bg-muted sm:h-44">
+                {tmdbBackdropUrl(
+                  detail?.summary.backdrop_path ?? selected.backdrop_path
+                ) ? (
+                  <img
+                    src={
+                      tmdbBackdropUrl(
+                        detail?.summary.backdrop_path ?? selected.backdrop_path
+                      )!
+                    }
+                    alt={selected.title}
+                    className="size-full object-cover"
+                  />
+                ) : (
+                  <div className="jellint-atmosphere size-full" />
+                )}
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-background via-background/55 to-transparent" />
+              </div>
 
-              <div className="flex flex-col gap-4">
-                <div className="flex flex-wrap gap-1.5">
+              <div className="relative -mt-16 flex flex-col gap-4 px-5 pb-5">
+                {/* Poster + Core Metadata Header */}
+                <div className="flex items-end gap-4">
+                  <div className="hidden aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-xl bg-muted shadow-md ring-1 ring-border/80 sm:block">
+                    {tmdbPosterUrl(selected.poster_path) ? (
+                      <img
+                        src={tmdbPosterUrl(selected.poster_path)!}
+                        alt={selected.title}
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex size-full items-center justify-center text-muted-foreground">
+                        <Film className="size-6" />
+                      </div>
+                    )}
+                  </div>
+
+                  <DialogHeader className="min-w-0 flex-1 text-left">
+                    <DialogTitle className="text-lg font-semibold tracking-tight sm:text-xl">
+                      {selected.title}
+                    </DialogTitle>
+                    <DialogDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                      {selected.original_title &&
+                      selected.original_title !== selected.title ? (
+                        <span>{selected.original_title}</span>
+                      ) : null}
+                      <span className="tabular-nums">
+                        {selected.release_date?.slice(0, 4) ?? "未知年份"}
+                      </span>
+                      <span className="flex items-center gap-1 font-semibold text-foreground tabular-nums">
+                        <Star className="size-3 text-warning" />
+                        {selected.vote_average.toFixed(1)}
+                        {detail?.vote_count ? (
+                          <span className="font-normal text-muted-foreground">
+                            ({detail.vote_count.toLocaleString()})
+                          </span>
+                        ) : null}
+                      </span>
+                      {detail?.runtime ? (
+                        <span className="flex items-center gap-1 tabular-nums">
+                          <Clock className="size-3" />
+                          {detail.runtime} 分钟
+                        </span>
+                      ) : null}
+                      {detail?.number_of_seasons ? (
+                        <span className="tabular-nums">
+                          {detail.number_of_seasons} 季
+                          {detail.number_of_episodes
+                            ? ` · ${detail.number_of_episodes} 集`
+                            : ""}
+                        </span>
+                      ) : null}
+                      {statusLabel(detail?.status) ? (
+                        <Badge variant="outline" className="text-[10px]">
+                          {statusLabel(detail?.status)}
+                        </Badge>
+                      ) : null}
+                    </DialogDescription>
+                  </DialogHeader>
+                </div>
+
+                {detail?.tagline && (
+                  <p className="border-l-2 border-primary/60 pl-3 text-xs italic text-muted-foreground">
+                    “{detail.tagline}”
+                  </p>
+                )}
+
+                {/* Clickable Genres & Type Badges */}
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Badge variant="secondary">
                     {selected.media_type === "movie" ? "电影" : "剧集"}
                   </Badge>
-                  {selected.is_anime && <Badge>日漫（自动使用番剧规则与目录）</Badge>}
-                  {selected.in_library && (
+                  {selected.is_anime && <Badge>日漫</Badge>}
+                  {(detail?.summary.in_library ?? selected.in_library) && (
                     <Badge variant="outline" className="text-success">
                       本地库已收录
                     </Badge>
                   )}
+                  {detail?.genre_items.map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => jumpToGenre(g, selected.media_type)}
+                      className="rounded-full border border-border/75 bg-card px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
+                      title={`点击筛选「${g.name}」类型`}
+                    >
+                      {g.name}
+                    </button>
+                  ))}
+                  {detail?.countries.slice(0, 2).map((c) => (
+                    <span
+                      key={c}
+                      className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+                    >
+                      <Globe className="size-3" />
+                      {c}
+                    </span>
+                  ))}
                 </div>
 
+                {/* Synopsis */}
                 <p className="text-sm leading-relaxed text-muted-foreground">
-                  {selected.overview || "暂无简介。"}
+                  {detail?.summary.overview || selected.overview || "暂无简介。"}
                 </p>
+
+                {/* Credits Loading Skeleton */}
+                {detailQuery.isLoading && (
+                  <div className="flex flex-col gap-2">
+                    <Skeleton className="h-8 w-2/3 rounded-xl" />
+                    <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
+                      {Array.from({ length: 6 }).map((_, i) => (
+                        <Skeleton key={i} className="h-24 rounded-xl" />
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Directors & Writers (clickable linked search) */}
+                {detail &&
+                  (detail.directors.length > 0 || detail.writers.length > 0) && (
+                    <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background/45 p-3">
+                      <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                        <Clapperboard className="size-3.5 text-primary" />
+                        导演与主创（点击查看全部作品）
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {detail.directors.map((p) =>
+                          renderPersonChip(p, "dir")
+                        )}
+                        {detail.writers
+                          .filter(
+                            (w) => !detail.directors.some((d) => d.id === w.id)
+                          )
+                          .map((p) => renderPersonChip(p, "wri"))}
+                      </div>
+                    </div>
+                  )}
+
+                {/* Cast Portrait Grid (clickable linked search) */}
+                {detail && detail.cast.length > 0 && (
+                  <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background/45 p-3">
+                    <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                      <Users className="size-3.5 text-primary" />
+                      主要演员 / 声优（点击联动查作品）
+                    </span>
+                    <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                      {detail.cast.slice(0, 6).map((actor) => {
+                        const avatar = tmdbProfileUrl(actor.profile_path)
+                        return (
+                          <button
+                            key={actor.id}
+                            type="button"
+                            onClick={() =>
+                              openPersonFilmography({
+                                id: actor.id,
+                                name: actor.name,
+                              })
+                            }
+                            className="group flex flex-col items-center gap-1.5 rounded-xl border border-transparent p-1.5 text-center transition-colors hover:border-primary/40 hover:bg-primary/8"
+                            title={`查看 ${actor.name} 的全部作品`}
+                          >
+                            <div className="flex size-12 items-center justify-center overflow-hidden rounded-full bg-muted ring-1 ring-border/70 transition-all group-hover:ring-primary/60">
+                              {avatar ? (
+                                <img
+                                  src={avatar}
+                                  alt={actor.name}
+                                  loading="lazy"
+                                  className="size-full object-cover"
+                                />
+                              ) : (
+                                <User className="size-5 text-muted-foreground" />
+                              )}
+                            </div>
+                            <div className="flex w-full flex-col leading-tight">
+                              <span className="truncate text-[11px] font-medium text-foreground group-hover:text-primary">
+                                {actor.name}
+                              </span>
+                              {actor.role ? (
+                                <span className="truncate text-[10px] text-muted-foreground">
+                                  {actor.role}
+                                </span>
+                              ) : null}
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Clickable Production Studios / Networks */}
+                {detail && detail.studios.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                      <Building2 className="size-3.5" />
+                      出品 / 厂牌：
+                    </span>
+                    {detail.studios.map((studio) => (
+                      <button
+                        key={studio.id}
+                        type="button"
+                        onClick={() =>
+                          jumpToStudio(studio, selected.media_type)
+                        }
+                        className="rounded-lg border border-border/75 bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
+                        title={`点击查看「${studio.name}」出品的其他作品`}
+                      >
+                        {studio.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {/* Related Recommendations Mini Strip */}
                 {relatedQuery.data && relatedQuery.data.length > 0 && (
@@ -927,31 +1659,31 @@ export function DiscoverPage() {
                     </div>
                   </div>
                 )}
-              </div>
 
-              <DialogFooter>
-                <Button
-                  variant="outline"
-                  className="rounded-xl"
-                  onClick={() => {
-                    const q = encodeURIComponent(selected.title)
-                    setSelected(null)
-                    navigate(`/downloads?q=${q}`)
-                  }}
-                >
-                  <Search data-icon="inline-start" />
-                  手动搜种
-                </Button>
-                <Button
-                  className="rounded-xl"
-                  disabled={requestMutation.isPending}
-                  onClick={() => requestMutation.mutate(selected)}
-                >
-                  <Plus data-icon="inline-start" />
-                  {requestMutation.isPending ? "提交中..." : "发起请求 / 追更"}
-                </Button>
-              </DialogFooter>
-            </>
+                <DialogFooter className="pt-1">
+                  <Button
+                    variant="outline"
+                    className="rounded-xl"
+                    onClick={() => {
+                      const q = encodeURIComponent(selected.title)
+                      setSelected(null)
+                      navigate(`/downloads?q=${q}`)
+                    }}
+                  >
+                    <Search data-icon="inline-start" />
+                    手动搜种
+                  </Button>
+                  <Button
+                    className="rounded-xl"
+                    disabled={requestMutation.isPending}
+                    onClick={() => requestMutation.mutate(selected)}
+                  >
+                    <Plus data-icon="inline-start" />
+                    {requestMutation.isPending ? "提交中..." : "发起请求 / 追更"}
+                  </Button>
+                </DialogFooter>
+              </div>
+            </div>
           )}
         </DialogContent>
       </Dialog>

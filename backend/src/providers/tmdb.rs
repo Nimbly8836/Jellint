@@ -40,9 +40,72 @@ pub struct TmdbSeasonSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbGenre {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbStudio {
+    pub id: i64,
+    pub name: String,
+    pub logo_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbPersonCredit {
+    pub id: i64,
+    pub name: String,
+    pub role: Option<String>,
+    pub department: Option<String>,
+    pub profile_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbPersonSummary {
+    pub id: i64,
+    pub name: String,
+    pub known_for_department: Option<String>,
+    pub profile_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbPersonCreditWork {
+    #[serde(flatten)]
+    pub summary: TmdbSummary,
+    pub credit_role: String,
+    pub role_kind: String, // "crew" | "cast"
+    pub popularity: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbPersonFilmography {
+    pub id: i64,
+    pub name: String,
+    pub known_for_department: Option<String>,
+    pub birthday: Option<String>,
+    pub place_of_birth: Option<String>,
+    pub biography: String,
+    pub profile_path: Option<String>,
+    pub works: Vec<TmdbPersonCreditWork>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TmdbDetail {
     pub summary: TmdbSummary,
     pub genres: Vec<String>,
+    pub genre_items: Vec<TmdbGenre>,
+    pub runtime: Option<i64>,
+    pub tagline: Option<String>,
+    pub status: Option<String>,
+    pub vote_count: i64,
+    pub countries: Vec<String>,
+    pub studios: Vec<TmdbStudio>,
+    pub directors: Vec<TmdbPersonCredit>,
+    pub writers: Vec<TmdbPersonCredit>,
+    pub cast: Vec<TmdbPersonCredit>,
+    pub number_of_seasons: Option<i64>,
+    pub number_of_episodes: Option<i64>,
     pub seasons: Vec<TmdbSeasonSummary>,
 }
 
@@ -88,8 +151,108 @@ struct RawSeason {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawCompany {
+    id: i64,
+    name: String,
+    logo_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCountry {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCreator {
+    id: i64,
+    name: String,
+    profile_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCastMember {
+    id: i64,
+    name: String,
+    character: Option<String>,
+    profile_path: Option<String>,
+    #[serde(default)]
+    order: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCrewMember {
+    id: i64,
+    name: String,
+    job: Option<String>,
+    department: Option<String>,
+    profile_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawCredits {
+    #[serde(default)]
+    cast: Vec<RawCastMember>,
+    #[serde(default)]
+    crew: Vec<RawCrewMember>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawDetail {
     id: i64,
+    title: Option<String>,
+    name: Option<String>,
+    original_title: Option<String>,
+    original_name: Option<String>,
+    overview: Option<String>,
+    tagline: Option<String>,
+    status: Option<String>,
+    runtime: Option<i64>,
+    #[serde(default)]
+    episode_run_time: Vec<i64>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    vote_average: Option<f64>,
+    #[serde(default)]
+    vote_count: i64,
+    #[serde(default)]
+    genres: Vec<RawGenre>,
+    #[serde(default)]
+    origin_country: Vec<String>,
+    original_language: Option<String>,
+    #[serde(default)]
+    production_countries: Vec<RawCountry>,
+    #[serde(default)]
+    production_companies: Vec<RawCompany>,
+    #[serde(default)]
+    networks: Vec<RawCompany>,
+    #[serde(default)]
+    created_by: Vec<RawCreator>,
+    number_of_seasons: Option<i64>,
+    number_of_episodes: Option<i64>,
+    #[serde(default)]
+    seasons: Vec<RawSeason>,
+    credits: Option<RawCredits>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPersonSearchList {
+    results: Vec<RawPersonSearchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPersonSearchItem {
+    id: i64,
+    name: String,
+    known_for_department: Option<String>,
+    profile_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPersonCreditItem {
+    id: i64,
+    media_type: Option<String>,
     title: Option<String>,
     name: Option<String>,
     original_title: Option<String>,
@@ -101,18 +264,41 @@ struct RawDetail {
     first_air_date: Option<String>,
     vote_average: Option<f64>,
     #[serde(default)]
-    genres: Vec<RawGenre>,
+    popularity: f64,
+    #[serde(default)]
+    genre_ids: Vec<i64>,
     #[serde(default)]
     origin_country: Vec<String>,
     original_language: Option<String>,
+    character: Option<String>,
+    job: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawPersonCombinedCredits {
     #[serde(default)]
-    seasons: Vec<RawSeason>,
+    cast: Vec<RawPersonCreditItem>,
+    #[serde(default)]
+    crew: Vec<RawPersonCreditItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPersonDetail {
+    id: i64,
+    name: String,
+    known_for_department: Option<String>,
+    birthday: Option<String>,
+    place_of_birth: Option<String>,
+    biography: Option<String>,
+    profile_path: Option<String>,
+    combined_credits: Option<RawPersonCombinedCredits>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TmdbDiscoverFilter {
     pub sort_by: Option<String>,
     pub genre: Option<String>,
+    pub company: Option<String>,
     pub language: Option<String>,
     pub year_from: Option<i32>,
     pub year_to: Option<i32>,
@@ -226,7 +412,11 @@ impl TmdbClient {
         let resp = self
             .http
             .get(format!("{TMDB_BASE_URL}/{media_type}/{tmdb_id}"))
-            .query(&[("api_key", key), ("language", &self.settings.language)])
+            .query(&[
+                ("api_key", key),
+                ("language", &self.settings.language),
+                ("append_to_response", "credits"),
+            ])
             .send()
             .await?;
 
@@ -260,9 +450,135 @@ impl TmdbClient {
             library_status: None,
         };
 
+        let genre_items: Vec<TmdbGenre> = raw
+            .genres
+            .iter()
+            .map(|g| TmdbGenre {
+                id: g.id,
+                name: g.name.clone(),
+            })
+            .collect();
+        let genres: Vec<String> = raw.genres.into_iter().map(|g| g.name).collect();
+
+        let runtime = raw
+            .runtime
+            .or_else(|| raw.episode_run_time.first().copied())
+            .filter(|r| *r > 0);
+
+        let countries: Vec<String> = if !raw.production_countries.is_empty() {
+            raw.production_countries
+                .into_iter()
+                .map(|c| c.name)
+                .take(4)
+                .collect()
+        } else {
+            raw.origin_country
+        };
+
+        let mut studios: Vec<TmdbStudio> = raw
+            .production_companies
+            .into_iter()
+            .chain(raw.networks.into_iter())
+            .map(|c| TmdbStudio {
+                id: c.id,
+                name: c.name,
+                logo_path: c.logo_path,
+            })
+            .collect();
+        // Deduplicate studios by id
+        let mut seen_studios = std::collections::HashSet::new();
+        studios.retain(|s| seen_studios.insert(s.id));
+        studios.truncate(6);
+
+        let credits = raw.credits.unwrap_or_default();
+
+        // Directors / Creators
+        let mut directors: Vec<TmdbPersonCredit> = Vec::new();
+        let mut seen_directors = std::collections::HashSet::new();
+        for c in raw.created_by {
+            if seen_directors.insert(c.id) {
+                directors.push(TmdbPersonCredit {
+                    id: c.id,
+                    name: c.name,
+                    role: Some("主创".to_string()),
+                    department: Some("Directing".to_string()),
+                    profile_path: c.profile_path,
+                });
+            }
+        }
+        for c in &credits.crew {
+            let job = c.job.as_deref().unwrap_or("");
+            if matches!(job, "Director" | "Series Director" | "Chief Director")
+                && seen_directors.insert(c.id)
+            {
+                directors.push(TmdbPersonCredit {
+                    id: c.id,
+                    name: c.name.clone(),
+                    role: Some("导演".to_string()),
+                    department: c.department.clone(),
+                    profile_path: c.profile_path.clone(),
+                });
+            }
+        }
+        directors.truncate(6);
+
+        // Writers
+        let mut writers: Vec<TmdbPersonCredit> = Vec::new();
+        let mut seen_writers = std::collections::HashSet::new();
+        for c in &credits.crew {
+            let job = c.job.as_deref().unwrap_or("");
+            if matches!(
+                job,
+                "Screenplay" | "Writer" | "Story" | "Original Story" | "Series Composition"
+            ) && seen_writers.insert(c.id)
+            {
+                writers.push(TmdbPersonCredit {
+                    id: c.id,
+                    name: c.name.clone(),
+                    role: Some(match job {
+                        "Series Composition" => "系列构成".to_string(),
+                        "Original Story" => "原作".to_string(),
+                        _ => "编剧".to_string(),
+                    }),
+                    department: c.department.clone(),
+                    profile_path: c.profile_path.clone(),
+                });
+            }
+        }
+        writers.truncate(5);
+
+        // Cast sorted by billing order
+        let mut raw_cast = credits.cast;
+        raw_cast.sort_by_key(|c| c.order);
+        let mut seen_cast = std::collections::HashSet::new();
+        let cast: Vec<TmdbPersonCredit> = raw_cast
+            .into_iter()
+            .filter(|c| seen_cast.insert(c.id))
+            .take(12)
+            .map(|c| TmdbPersonCredit {
+                id: c.id,
+                name: c.name,
+                role: c.character.filter(|ch| !ch.trim().is_empty()),
+                department: Some("Acting".to_string()),
+                profile_path: c.profile_path,
+            })
+            .collect();
+
         Ok(TmdbDetail {
             summary,
-            genres: raw.genres.into_iter().map(|g| g.name).collect(),
+            genres,
+            genre_items,
+            runtime,
+            tagline: raw.tagline.filter(|t| !t.trim().is_empty()),
+            status: raw.status,
+            vote_count: raw.vote_count,
+            countries,
+            studios,
+            directors,
+            writers,
+            cast,
+            number_of_seasons: raw.number_of_seasons,
+            number_of_episodes: raw.number_of_episodes,
             seasons: raw
                 .seasons
                 .into_iter()
@@ -274,6 +590,180 @@ impl TmdbClient {
                     poster_path: s.poster_path,
                 })
                 .collect(),
+        })
+    }
+
+    pub async fn search_people(&self, query: &str) -> AppResult<Vec<TmdbPersonSummary>> {
+        let key = self.require_key()?;
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/search/person"))
+            .query(&[
+                ("api_key", key),
+                ("language", &self.settings.language),
+                ("query", query),
+                ("page", "1"),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB person search failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: RawPersonSearchList = resp.json().await?;
+        Ok(body
+            .results
+            .into_iter()
+            .take(6)
+            .map(|p| TmdbPersonSummary {
+                id: p.id,
+                name: p.name,
+                known_for_department: p.known_for_department,
+                profile_path: p.profile_path,
+            })
+            .collect())
+    }
+
+    pub async fn person_filmography(&self, person_id: i64) -> AppResult<TmdbPersonFilmography> {
+        let key = self.require_key()?;
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/person/{person_id}"))
+            .query(&[
+                ("api_key", key),
+                ("language", &self.settings.language),
+                ("append_to_response", "combined_credits"),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB person detail failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let raw: RawPersonDetail = resp.json().await?;
+        let combined = raw.combined_credits.unwrap_or_default();
+
+        // Merge crew & cast works, deduplicating by (tmdb_id, media_type, role_kind)
+        let mut works_map: std::collections::HashMap<(i64, String, String), TmdbPersonCreditWork> =
+            std::collections::HashMap::new();
+
+        let map_credit = |item: RawPersonCreditItem, role_kind: &str| -> Option<TmdbPersonCreditWork> {
+            let media_type = item.media_type.unwrap_or_else(|| "movie".to_string());
+            if media_type != "movie" && media_type != "tv" {
+                return None;
+            }
+            let title = item.title.or(item.name)?;
+            let is_animation = item.genre_ids.contains(&16);
+            let is_jp = item.origin_country.iter().any(|c| c == "JP")
+                || item.original_language.as_deref() == Some("ja");
+            let credit_role = if role_kind == "crew" {
+                match item.job.as_deref().unwrap_or("") {
+                    "Director" | "Series Director" | "Chief Director" => "导演".to_string(),
+                    "Screenplay" | "Writer" => "编剧".to_string(),
+                    "Original Story" | "Story" => "原作 / 故事".to_string(),
+                    "Producer" | "Executive Producer" => "制片".to_string(),
+                    other if !other.is_empty() => other.to_string(),
+                    _ => "主创".to_string(),
+                }
+            } else {
+                item.character
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or_else(|| "演员 / 配音".to_string())
+            };
+
+            Some(TmdbPersonCreditWork {
+                summary: TmdbSummary {
+                    tmdb_id: item.id,
+                    media_type,
+                    title,
+                    original_title: item.original_title.or(item.original_name),
+                    overview: item.overview.unwrap_or_default(),
+                    poster_path: item.poster_path,
+                    backdrop_path: item.backdrop_path,
+                    release_date: item.release_date.or(item.first_air_date),
+                    vote_average: item.vote_average.unwrap_or(0.0),
+                    is_anime: is_animation && is_jp,
+                    in_library: false,
+                    library_status: None,
+                },
+                credit_role,
+                role_kind: role_kind.to_string(),
+                popularity: item.popularity,
+            })
+        };
+
+        for item in combined.crew {
+            let job = item.job.as_deref().unwrap_or("");
+            // Keep key creative credits so filmography stays high-signal
+            if !matches!(
+                job,
+                "Director"
+                    | "Series Director"
+                    | "Chief Director"
+                    | "Screenplay"
+                    | "Writer"
+                    | "Story"
+                    | "Original Story"
+                    | "Series Composition"
+                    | "Producer"
+                    | "Executive Producer"
+                    | "Creator"
+            ) {
+                continue;
+            }
+            if let Some(work) = map_credit(item, "crew") {
+                let key = (
+                    work.summary.tmdb_id,
+                    work.summary.media_type.clone(),
+                    "crew".to_string(),
+                );
+                works_map
+                    .entry(key)
+                    .and_modify(|existing| {
+                        if work.credit_role == "导演" {
+                            existing.credit_role = "导演".to_string();
+                        }
+                    })
+                    .or_insert(work);
+            }
+        }
+
+        for item in combined.cast {
+            if let Some(work) = map_credit(item, "cast") {
+                let key = (
+                    work.summary.tmdb_id,
+                    work.summary.media_type.clone(),
+                    "cast".to_string(),
+                );
+                works_map.entry(key).or_insert(work);
+            }
+        }
+
+        let mut works: Vec<TmdbPersonCreditWork> = works_map.into_values().collect();
+        works.sort_by(|a, b| {
+            b.popularity
+                .partial_cmp(&a.popularity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        works.truncate(80);
+
+        Ok(TmdbPersonFilmography {
+            id: raw.id,
+            name: raw.name,
+            known_for_department: raw.known_for_department,
+            birthday: raw.birthday,
+            place_of_birth: raw.place_of_birth,
+            biography: raw.biography.unwrap_or_default(),
+            profile_path: raw.profile_path,
+            works,
         })
     }
 
@@ -412,6 +902,12 @@ impl TmdbClient {
             let trimmed = genre.trim();
             if !trimmed.is_empty() {
                 params.push(("with_genres".into(), trimmed.to_string()));
+            }
+        }
+        if let Some(ref company) = filter.company {
+            let trimmed = company.trim();
+            if !trimmed.is_empty() {
+                params.push(("with_companies".into(), trimmed.to_string()));
             }
         }
         if let Some(ref lang) = filter.language {

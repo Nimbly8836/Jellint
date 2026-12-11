@@ -119,10 +119,80 @@ export interface RecommendationShelf {
   items: RecommendedItem[]
 }
 
+export interface TmdbGenre {
+  id: number
+  name: string
+}
+
+export interface TmdbStudio {
+  id: number
+  name: string
+  logo_path: string | null
+}
+
+export interface TmdbPersonCredit {
+  id: number
+  name: string
+  role: string | null
+  department: string | null
+  profile_path: string | null
+}
+
+export interface TmdbPersonSummary {
+  id: number
+  name: string
+  known_for_department: string | null
+  profile_path: string | null
+}
+
+export interface TmdbPersonCreditWork extends TmdbSummary {
+  credit_role: string
+  role_kind: "crew" | "cast" | string
+  popularity: number
+}
+
+export interface TmdbPersonFilmography {
+  id: number
+  name: string
+  known_for_department: string | null
+  birthday: string | null
+  place_of_birth: string | null
+  biography: string
+  profile_path: string | null
+  works: TmdbPersonCreditWork[]
+}
+
+export interface TmdbSeasonSummary {
+  season_number: number
+  name: string
+  episode_count: number
+  air_date: string | null
+  poster_path: string | null
+}
+
+export interface TmdbDetail {
+  summary: TmdbSummary
+  genres: string[]
+  genre_items: TmdbGenre[]
+  runtime: number | null
+  tagline: string | null
+  status: string | null
+  vote_count: number
+  countries: string[]
+  studios: TmdbStudio[]
+  directors: TmdbPersonCredit[]
+  writers: TmdbPersonCredit[]
+  cast: TmdbPersonCredit[]
+  number_of_seasons: number | null
+  number_of_episodes: number | null
+  seasons: TmdbSeasonSummary[]
+}
+
 export interface DiscoverBrowseParams {
   media_type?: string
   sort_by?: string
   genre?: string
+  company?: string
   language?: string
   year_from?: number
   year_to?: number
@@ -590,6 +660,7 @@ export const api = {
     if (params.media_type) qs.set("media_type", params.media_type)
     if (params.sort_by && params.sort_by !== "trending") qs.set("sort_by", params.sort_by)
     if (params.genre && params.genre !== "all") qs.set("genre", params.genre)
+    if (params.company) qs.set("company", params.company)
     if (params.language && params.language !== "all") qs.set("language", params.language)
     if (params.year_from) qs.set("year_from", String(params.year_from))
     if (params.year_to) qs.set("year_to", String(params.year_to))
@@ -601,6 +672,16 @@ export const api = {
     request<TmdbSummary[]>(
       `/api/discover/search?q=${encodeURIComponent(q)}&page=${page}`
     ),
+  discoverDetail: (mediaType: string, tmdbId: number) =>
+    request<TmdbDetail>(
+      `/api/discover/${encodeURIComponent(mediaType)}/${tmdbId}`
+    ),
+  discoverPeopleSearch: (q: string) =>
+    request<TmdbPersonSummary[]>(
+      `/api/discover/people/search?q=${encodeURIComponent(q)}`
+    ),
+  discoverPerson: (personId: number) =>
+    request<TmdbPersonFilmography>(`/api/discover/person/${personId}`),
   discoverRecommendations: (seed = 0) =>
     request<DiscoverRecommendationsResponse>(
       `/api/discover/recommendations?seed=${seed}`
@@ -757,6 +838,16 @@ export const api = {
 export function tmdbPosterUrl(path: string | null | undefined): string | null {
   if (!path) return null
   return `https://image.tmdb.org/t/p/w342${path}`
+}
+
+export function tmdbBackdropUrl(path: string | null | undefined): string | null {
+  if (!path) return null
+  return `https://image.tmdb.org/t/p/w780${path}`
+}
+
+export function tmdbProfileUrl(path: string | null | undefined): string | null {
+  if (!path) return null
+  return `https://image.tmdb.org/t/p/w185${path}`
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

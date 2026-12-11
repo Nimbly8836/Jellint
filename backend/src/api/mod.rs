@@ -47,7 +47,10 @@ use crate::providers::subtitle::{
     R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider, SubtitleSearchQuery,
     TsukiHimeProvider,
 };
-use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbSummary};
+use crate::providers::tmdb::{
+    TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbPersonFilmography, TmdbPersonSummary,
+    TmdbSummary,
+};
 use crate::providers::torznab::search_torznab;
 
 struct RunningJobControl {
@@ -576,6 +579,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/discover/trending", get(discover_trending))
         .route("/discover/browse", get(discover_browse))
         .route("/discover/search", get(discover_search))
+        .route("/discover/people/search", get(discover_people_search))
+        .route("/discover/person/{person_id}", get(discover_person))
         .route("/discover/recommendations", get(discover_recommendations))
         .route(
             "/discover/{media_type}/{tmdb_id}/recommendations",
@@ -1318,6 +1323,8 @@ struct DiscoverBrowseQuery {
     #[serde(default)]
     genre: Option<String>,
     #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
     language: Option<String>,
     #[serde(default)]
     year_from: Option<i32>,
@@ -1368,6 +1375,10 @@ async fn discover_browse(
         .as_deref()
         .is_some_and(|g| !g.trim().is_empty() && g != "all")
         || query
+            .company
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+        || query
             .language
             .as_deref()
             .is_some_and(|l| !l.trim().is_empty() && l != "all")
@@ -1385,6 +1396,11 @@ async fn discover_browse(
         let filter = TmdbDiscoverFilter {
             sort_by: query.sort_by.clone(),
             genre: map_genre_for_kind(query.genre.as_deref(), &query.media_type),
+            company: query
+                .company
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .map(ToString::to_string),
             language: query
                 .language
                 .as_deref()
@@ -1401,6 +1417,11 @@ async fn discover_browse(
         let movie_filter = TmdbDiscoverFilter {
             sort_by: query.sort_by.clone(),
             genre: map_genre_for_kind(query.genre.as_deref(), "movie"),
+            company: query
+                .company
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .map(ToString::to_string),
             language: query
                 .language
                 .as_deref()
@@ -1414,6 +1435,7 @@ async fn discover_browse(
         let tv_filter = TmdbDiscoverFilter {
             sort_by: query.sort_by.clone(),
             genre: map_genre_for_kind(query.genre.as_deref(), "tv"),
+            company: movie_filter.company.clone(),
             language: movie_filter.language.clone(),
             year_from: query.year_from,
             year_to: query.year_to,
@@ -1504,8 +1526,48 @@ async fn discover_detail(
 ) -> AppResult<Json<TmdbDetail>> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let client = TmdbClient::new(state.http.clone(), settings.tmdb);
-    let detail = client.detail(&media_type, tmdb_id).await?;
+    let mut detail = client.detail(&media_type, tmdb_id).await?;
+    let mut slice = [detail.summary.clone()];
+    enrich_discover_with_library(&state.db, &mut slice).await;
+    detail.summary = slice[0].clone();
     Ok(Json(detail))
+}
+
+async fn discover_people_search(
+    State(state): State<AppState>,
+    Query(query): Query<DiscoverSearchQuery>,
+) -> AppResult<Json<Vec<TmdbPersonSummary>>> {
+    if query.q.trim().is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let client = TmdbClient::new(state.http.clone(), settings.tmdb);
+    let people = client.search_people(query.q.trim()).await?;
+    Ok(Json(people))
+}
+
+async fn discover_person(
+    State(state): State<AppState>,
+    Path(person_id): Path<i64>,
+) -> AppResult<Json<TmdbPersonFilmography>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let client = TmdbClient::new(state.http.clone(), settings.tmdb);
+    let mut filmography = client.person_filmography(person_id).await?;
+
+    let existing = state.db.list_media().await.unwrap_or_default();
+    let map: HashMap<(i64, String), String> = existing
+        .into_iter()
+        .map(|m| ((m.tmdb_id, m.media_type), m.status))
+        .collect();
+
+    for work in &mut filmography.works {
+        if let Some(status) = map.get(&(work.summary.tmdb_id, work.summary.media_type.clone())) {
+            work.summary.in_library = status == "available" || status == "partial";
+            work.summary.library_status = Some(status.clone());
+        }
+    }
+
+    Ok(Json(filmography))
 }
 
 #[derive(Debug, Deserialize)]
