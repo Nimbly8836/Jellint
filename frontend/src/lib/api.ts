@@ -422,6 +422,94 @@ export interface TranslateSubtitleResponse {
   message: string
 }
 
+export type DashboardScope =
+  | "all"
+  | "movie"
+  | "anime_movie"
+  | "tv"
+  | "anime_tv"
+  | "anime"
+
+export interface DashboardScopeCounts {
+  all: number
+  movie: number
+  anime_movie: number
+  tv: number
+  anime_tv: number
+  missing_subtitles: number
+  needs_rename: number
+  requests_pending: number
+  downloads_active: number
+  jobs_running: number
+}
+
+export interface DashboardLabelCount {
+  key: string
+  label: string
+  count: number
+  bytes: number
+}
+
+export interface DashboardTopMedia {
+  id: number
+  title: string
+  year: number | null
+  media_type: string
+  is_anime: boolean
+  size_bytes: number
+  video_files: number
+  subtitle_status: string
+}
+
+export interface DashboardTreemapItem {
+  key: string
+  label: string
+  sublabel: string
+  filter_type: string
+  filter_sub: string | null
+  count: number
+  bytes: number
+  percent: number
+}
+
+export interface DashboardStatsResponse {
+  scope: string
+  sidebar: DashboardScopeCounts
+  total_media: number
+  movies_count: number
+  anime_movies_count: number
+  series_count: number
+  anime_series_count: number
+  total_storage_bytes: number
+  total_video_files: number
+  total_subtitle_files: number
+  year_min: number | null
+  year_max: number | null
+  recent_year_count: number
+  requests_total: number
+  requests_pending: number
+  downloads_active: number
+  jobs_running: number
+  indexers_enabled: number
+  unmatched_count: number
+  integrity_pct: number
+  present_count: number
+  naming_compliant_count: number
+  metadata_complete_count: number
+  subtitle_coverage_pct: number
+  sub_external_count: number
+  sub_embedded_count: number
+  sub_llm_count: number
+  sub_missing_count: number
+  sub_unknown_count: number
+  format_distribution: DashboardLabelCount[]
+  year_distribution: DashboardLabelCount[]
+  top_largest: DashboardTopMedia[]
+  treemap: DashboardTreemapItem[]
+  recent_jobs: ActivityJob[]
+  recent_requests: MediaRequest[]
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: {
@@ -445,6 +533,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
+  dashboardStats: (scope: DashboardScope = "all", refresh = false) =>
+    request<DashboardStatsResponse>(
+      `/api/dashboard/stats?scope=${encodeURIComponent(scope)}${
+        refresh ? "&refresh=true" : ""
+      }`
+    ),
   getSettings: () => request<AppSettings>("/api/settings"),
   saveSettings: (settings: AppSettings) =>
     request<AppSettings>("/api/settings", {

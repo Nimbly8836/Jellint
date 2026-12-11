@@ -102,12 +102,24 @@ impl JobControlRegistry {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct MediaDiskStat {
+    pub exists: bool,
+    pub total_bytes: u64,
+    pub video_files: u32,
+    pub subtitle_files: u32,
+    pub formats: HashMap<String, u32>,
+}
+
+type DiskStatsSnapshot = (std::time::Instant, HashMap<i64, MediaDiskStat>);
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
     pub db: Database,
     pub http: Client,
     pub jobs: JobControlRegistry,
+    pub disk_stats_cache: Arc<Mutex<Option<DiskStatsSnapshot>>>,
 }
 
 impl AppState {
@@ -117,6 +129,7 @@ impl AppState {
             db,
             http,
             jobs: JobControlRegistry::default(),
+            disk_stats_cache: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -556,6 +569,7 @@ pub struct ApiDoc;
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
+        .route("/dashboard/stats", get(dashboard_stats))
         .route("/openapi.json", get(openapi_json))
         .route("/settings", get(get_settings).put(save_settings))
         .route("/settings/test/{service}", post(test_connection))
@@ -628,6 +642,577 @@ async fn health() -> Json<HealthResponse> {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct DashboardStatsQuery {
+    #[serde(default = "default_dashboard_scope")]
+    scope: String,
+    #[serde(default)]
+    refresh: bool,
+}
+
+fn default_dashboard_scope() -> String {
+    "all".to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardScopeCounts {
+    pub all: usize,
+    pub movie: usize,
+    pub anime_movie: usize,
+    pub tv: usize,
+    pub anime_tv: usize,
+    pub missing_subtitles: usize,
+    pub needs_rename: usize,
+    pub requests_pending: usize,
+    pub downloads_active: usize,
+    pub jobs_running: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardLabelCount {
+    pub key: String,
+    pub label: String,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardTopMedia {
+    pub id: i64,
+    pub title: String,
+    pub year: Option<i64>,
+    pub media_type: String,
+    pub is_anime: bool,
+    pub size_bytes: u64,
+    pub video_files: u32,
+    pub subtitle_status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardTreemapItem {
+    pub key: String,
+    pub label: String,
+    pub sublabel: String,
+    pub filter_type: String,
+    pub filter_sub: Option<String>,
+    pub count: usize,
+    pub bytes: u64,
+    pub percent: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardStatsResponse {
+    pub scope: String,
+    pub sidebar: DashboardScopeCounts,
+    pub total_media: usize,
+    pub movies_count: usize,
+    pub anime_movies_count: usize,
+    pub series_count: usize,
+    pub anime_series_count: usize,
+    pub total_storage_bytes: u64,
+    pub total_video_files: u64,
+    pub total_subtitle_files: u64,
+    pub year_min: Option<i64>,
+    pub year_max: Option<i64>,
+    pub recent_year_count: usize,
+    pub requests_total: usize,
+    pub requests_pending: usize,
+    pub downloads_active: usize,
+    pub jobs_running: usize,
+    pub indexers_enabled: usize,
+    pub unmatched_count: usize,
+    pub integrity_pct: f64,
+    pub present_count: usize,
+    pub naming_compliant_count: usize,
+    pub metadata_complete_count: usize,
+    pub subtitle_coverage_pct: f64,
+    pub sub_external_count: usize,
+    pub sub_embedded_count: usize,
+    pub sub_llm_count: usize,
+    pub sub_missing_count: usize,
+    pub sub_unknown_count: usize,
+    pub format_distribution: Vec<DashboardLabelCount>,
+    pub year_distribution: Vec<DashboardLabelCount>,
+    pub top_largest: Vec<DashboardTopMedia>,
+    pub treemap: Vec<DashboardTreemapItem>,
+    pub recent_jobs: Vec<ActivityJob>,
+    pub recent_requests: Vec<MediaRequest>,
+}
+
+fn is_subtitle_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "srt" | "ass" | "ssa" | "vtt" | "sup" | "sub" | "idx"
+    )
+}
+
+fn normalize_video_format_label(ext: &str) -> &'static str {
+    match ext {
+        "mkv" => "MKV",
+        "mp4" | "m4v" => "MP4",
+        "ts" | "m2ts" => "TS/M2TS",
+        "avi" => "AVI",
+        "webm" => "WEBM",
+        "iso" => "ISO",
+        _ => "其他",
+    }
+}
+
+fn scan_media_disk_entry(path: &std::path::Path) -> MediaDiskStat {
+    let mut stat = MediaDiskStat::default();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return stat;
+    };
+    stat.exists = true;
+
+    let mut visit_file = |p: &std::path::Path, len: u64| {
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if is_video_file(p) {
+            stat.total_bytes = stat.total_bytes.saturating_add(len);
+            stat.video_files += 1;
+            let fmt = normalize_video_format_label(&ext);
+            *stat.formats.entry(fmt.to_string()).or_insert(0) += 1;
+        } else if is_subtitle_ext(&ext) {
+            stat.total_bytes = stat.total_bytes.saturating_add(len);
+            stat.subtitle_files += 1;
+        } else {
+            stat.total_bytes = stat.total_bytes.saturating_add(len);
+        }
+    };
+
+    if meta.is_file() {
+        visit_file(path, meta.len());
+        // Count sibling subtitle files in same folder for single-movie files
+        if let Some(parent) = path.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                let stem_lower = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    if ep == path || !ep.is_file() {
+                        continue;
+                    }
+                    let ext = ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if is_subtitle_ext(&ext) {
+                        let name_lower = ep
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if stem_lower.is_empty() || name_lower.starts_with(&stem_lower) {
+                            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                            stat.total_bytes = stat.total_bytes.saturating_add(len);
+                            stat.subtitle_files += 1;
+                        }
+                    }
+                }
+            }
+        }
+        return stat;
+    }
+
+    // Directory (TV series / anime folder): shallow recursive scan up to depth 2
+    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            let Ok(em) = entry.metadata() else {
+                continue;
+            };
+            if em.is_file() {
+                visit_file(&ep, em.len());
+            } else if em.is_dir() && depth < 2 {
+                stack.push((ep, depth + 1));
+            }
+        }
+    }
+    stat
+}
+
+fn matches_dashboard_scope(item: &MediaItem, scope: &str) -> bool {
+    match scope {
+        "movie" => item.media_type == "movie" && !item.is_anime,
+        "anime_movie" => item.media_type == "movie" && item.is_anime,
+        "tv" => item.media_type == "tv" && !item.is_anime,
+        "anime_tv" => item.media_type == "tv" && item.is_anime,
+        "anime" => item.is_anime,
+        _ => true,
+    }
+}
+
+async fn dashboard_stats(
+    State(state): State<AppState>,
+    Query(query): Query<DashboardStatsQuery>,
+) -> AppResult<Json<DashboardStatsResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let all_media = state.db.list_media().await?;
+    let requests = state.db.list_requests().await?;
+    let downloads = state.db.list_downloads().await?;
+    let jobs = state.db.list_jobs(30).await?;
+    let indexers = state.db.list_indexers().await?;
+    let unmatched = state.db.list_unmatched().await?;
+
+    // Check 120s in-memory TTL disk cache
+    let cached_disk = if !query.refresh {
+        state
+            .disk_stats_cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().and_then(|(ts, map)| {
+                    if ts.elapsed().as_secs() < 600 && map.len() == all_media.len() {
+                        Some(map.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+    } else {
+        None
+    };
+
+    let disk_map: HashMap<i64, MediaDiskStat> = if let Some(hit) = cached_disk {
+        hit
+    } else {
+        let jf_prefix = settings.jellyfin.path_prefix.clone();
+        let local_prefix = settings.jellyfin.local_path_prefix.clone();
+        let paths: Vec<(i64, Option<String>)> = all_media
+            .iter()
+            .map(|m| (m.id, m.library_path.clone()))
+            .collect();
+
+        let scanned = tokio::task::spawn_blocking(move || {
+            let mut map = HashMap::with_capacity(paths.len());
+            for (id, raw_path) in paths {
+                let stat = if let Some(ref p) = raw_path {
+                    let mapped = map_jellyfin_path_to_local(p, &jf_prefix, &local_prefix);
+                    scan_media_disk_entry(std::path::Path::new(&mapped))
+                } else {
+                    MediaDiskStat::default()
+                };
+                map.insert(id, stat);
+            }
+            map
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("dashboard disk scan failed: {e}")))?;
+
+        if let Ok(mut guard) = state.disk_stats_cache.lock() {
+            *guard = Some((std::time::Instant::now(), scanned.clone()));
+        }
+        scanned
+    };
+
+    // Global sidebar counts (always across all media)
+    let mut sb_movie = 0usize;
+    let mut sb_anime_movie = 0usize;
+    let mut sb_tv = 0usize;
+    let mut sb_anime_tv = 0usize;
+    let mut sb_missing_sub = 0usize;
+    let mut sb_needs_rename = 0usize;
+
+    for m in &all_media {
+        match (m.media_type.as_str(), m.is_anime) {
+            ("movie", false) => sb_movie += 1,
+            ("movie", true) => sb_anime_movie += 1,
+            ("tv", false) => sb_tv += 1,
+            ("tv", true) => sb_anime_tv += 1,
+            _ => {}
+        }
+        if m.subtitle_status == "missing" {
+            sb_missing_sub += 1;
+        }
+        if !m.naming_compliant {
+            sb_needs_rename += 1;
+        }
+    }
+
+    let requests_pending = requests
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "pending" | "searching" | "no_results"))
+        .count();
+    let downloads_active = downloads
+        .iter()
+        .filter(|d| !matches!(d.state.as_str(), "organized" | "failed"))
+        .count();
+    let jobs_running = jobs.iter().filter(|j| j.status == "running").count();
+
+    let sidebar = DashboardScopeCounts {
+        all: all_media.len(),
+        movie: sb_movie,
+        anime_movie: sb_anime_movie,
+        tv: sb_tv,
+        anime_tv: sb_anime_tv,
+        missing_subtitles: sb_missing_sub,
+        needs_rename: sb_needs_rename,
+        requests_pending,
+        downloads_active,
+        jobs_running,
+    };
+
+    // Scoped aggregation
+    let scope = query.scope.as_str();
+    let scoped: Vec<&MediaItem> = all_media
+        .iter()
+        .filter(|m| matches_dashboard_scope(m, scope))
+        .collect();
+
+    let total_media = scoped.len();
+    let mut movies_count = 0usize;
+    let mut anime_movies_count = 0usize;
+    let mut series_count = 0usize;
+    let mut anime_series_count = 0usize;
+    let mut total_storage_bytes = 0u64;
+    let mut total_video_files = 0u64;
+    let mut total_subtitle_files = 0u64;
+    let mut year_min: Option<i64> = None;
+    let mut year_max: Option<i64> = None;
+
+    let mut present_count = 0usize;
+    let mut naming_compliant_count = 0usize;
+    let mut metadata_complete_count = 0usize;
+
+    let mut sub_external_count = 0usize;
+    let mut sub_embedded_count = 0usize;
+    let mut sub_llm_count = 0usize;
+    let mut sub_missing_count = 0usize;
+    let mut sub_unknown_count = 0usize;
+
+    let mut format_counts: HashMap<String, (usize, u64)> = HashMap::new();
+    let mut top_candidates: Vec<DashboardTopMedia> = Vec::with_capacity(scoped.len());
+
+    // Year buckets (clean modern histogram)
+    let bucket_defs: &[(&str, &str, i64, i64)] = &[
+        ("<1990", "<1990", i64::MIN, 1989),
+        ("1990s", "90年代", 1990, 1999),
+        ("2000s", "00年代", 2000, 2009),
+        ("2010-14", "10-14", 2010, 2014),
+        ("2015-19", "15-19", 2015, 2019),
+        ("2020-22", "20-22", 2020, 2022),
+        ("2023", "2023", 2023, 2023),
+        ("2024", "2024", 2024, 2024),
+        ("2025+", "2025+", 2025, i64::MAX),
+    ];
+    let mut year_buckets: Vec<(usize, u64)> = vec![(0, 0); bucket_defs.len()];
+
+    // Category × subtitle breakdown for treemap
+    let mut treemap_groups: HashMap<String, (String, String, String, Option<String>, usize, u64)> =
+        HashMap::new();
+
+    for m in &scoped {
+        match (m.media_type.as_str(), m.is_anime) {
+            ("movie", false) => movies_count += 1,
+            ("movie", true) => anime_movies_count += 1,
+            ("tv", false) => series_count += 1,
+            ("tv", true) => anime_series_count += 1,
+            _ => {}
+        }
+
+        let ds = disk_map.get(&m.id).cloned().unwrap_or_default();
+        if ds.exists {
+            present_count += 1;
+        }
+        total_storage_bytes = total_storage_bytes.saturating_add(ds.total_bytes);
+        total_video_files += ds.video_files as u64;
+        total_subtitle_files += ds.subtitle_files as u64;
+
+        for (fmt, cnt) in &ds.formats {
+            let entry = format_counts.entry(fmt.clone()).or_insert((0, 0));
+            entry.0 += *cnt as usize;
+            entry.1 = entry.1.saturating_add(ds.total_bytes);
+        }
+
+        if m.naming_compliant {
+            naming_compliant_count += 1;
+        }
+        if m.tmdb_id > 0 && m.year.is_some() && !m.title.trim().is_empty() {
+            metadata_complete_count += 1;
+        }
+
+        match m.subtitle_status.as_str() {
+            "external" => sub_external_count += 1,
+            "embedded" => sub_embedded_count += 1,
+            "llm" => sub_llm_count += 1,
+            "missing" => sub_missing_count += 1,
+            _ => sub_unknown_count += 1,
+        }
+
+        if let Some(y) = m.year {
+            year_min = Some(year_min.map_or(y, |cur| cur.min(y)));
+            year_max = Some(year_max.map_or(y, |cur| cur.max(y)));
+            for (idx, (_, _, lo, hi)) in bucket_defs.iter().enumerate() {
+                if y >= *lo && y <= *hi {
+                    year_buckets[idx].0 += 1;
+                    year_buckets[idx].1 = year_buckets[idx].1.saturating_add(ds.total_bytes);
+                    break;
+                }
+            }
+        }
+
+        if ds.total_bytes > 0 {
+            top_candidates.push(DashboardTopMedia {
+                id: m.id,
+                title: m.title.clone(),
+                year: m.year,
+                media_type: m.media_type.clone(),
+                is_anime: m.is_anime,
+                size_bytes: ds.total_bytes,
+                video_files: ds.video_files,
+                subtitle_status: m.subtitle_status.clone(),
+            });
+        }
+
+        let (cat_key, cat_label, filter_type) = match (m.media_type.as_str(), m.is_anime) {
+            ("movie", false) => ("movie", "电影", "movie"),
+            ("movie", true) => ("anime_movie", "动画电影", "anime"),
+            ("tv", false) => ("tv", "剧集", "tv"),
+            ("tv", true) => ("anime_tv", "日漫", "anime"),
+            _ => ("other", "其他", "all"),
+        };
+        let (sub_key, sub_label, filter_sub) = match m.subtitle_status.as_str() {
+            "external" => ("ext", "外挂中字", None),
+            "embedded" => ("emb", "内封中字", None),
+            "llm" => ("llm", "LLM 双语", None),
+            "missing" => ("miss", "缺中字", Some("missing_sub".to_string())),
+            _ => ("unk", "待检测", None),
+        };
+        let tkey = format!("{cat_key}:{sub_key}");
+        let entry = treemap_groups.entry(tkey).or_insert_with(|| {
+            (
+                cat_label.to_string(),
+                sub_label.to_string(),
+                filter_type.to_string(),
+                filter_sub,
+                0,
+                0,
+            )
+        });
+        entry.4 += 1;
+        entry.5 = entry.5.saturating_add(ds.total_bytes);
+    }
+
+    let recent_cutoff = year_max.unwrap_or(2026) - 1;
+    let recent_year_count = scoped
+        .iter()
+        .filter(|m| m.year.is_some_and(|y| y >= recent_cutoff))
+        .count();
+
+    let integrity_pct = if total_media == 0 {
+        100.0
+    } else {
+        let p = present_count as f64 / total_media as f64;
+        let n = naming_compliant_count as f64 / total_media as f64;
+        let md = metadata_complete_count as f64 / total_media as f64;
+        ((p * 0.4 + n * 0.35 + md * 0.25) * 1000.0).round() / 10.0
+    };
+
+    let sub_ready = sub_external_count + sub_embedded_count + sub_llm_count;
+    let subtitle_coverage_pct = if total_media == 0 {
+        100.0
+    } else {
+        ((sub_ready as f64 / total_media as f64) * 1000.0).round() / 10.0
+    };
+
+    let mut format_distribution: Vec<DashboardLabelCount> = format_counts
+        .into_iter()
+        .map(|(k, (count, bytes))| DashboardLabelCount {
+            key: k.clone(),
+            label: k,
+            count,
+            bytes,
+        })
+        .collect();
+    format_distribution.sort_by(|a, b| b.count.cmp(&a.count));
+
+    let year_distribution: Vec<DashboardLabelCount> = bucket_defs
+        .iter()
+        .enumerate()
+        .map(|(i, (key, label, _, _))| DashboardLabelCount {
+            key: (*key).to_string(),
+            label: (*label).to_string(),
+            count: year_buckets[i].0,
+            bytes: year_buckets[i].1,
+        })
+        .collect();
+
+    top_candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    top_candidates.truncate(12);
+
+    let mut treemap: Vec<DashboardTreemapItem> = treemap_groups
+        .into_iter()
+        .map(|(key, (label, sublabel, filter_type, filter_sub, count, bytes))| {
+            let percent = if total_media == 0 {
+                0.0
+            } else {
+                ((count as f64 / total_media as f64) * 1000.0).round() / 10.0
+            };
+            DashboardTreemapItem {
+                key,
+                label,
+                sublabel,
+                filter_type,
+                filter_sub,
+                count,
+                bytes,
+                percent,
+            }
+        })
+        .collect();
+    treemap.sort_by(|a, b| b.count.cmp(&a.count));
+
+    Ok(Json(DashboardStatsResponse {
+        scope: query.scope,
+        sidebar,
+        total_media,
+        movies_count,
+        anime_movies_count,
+        series_count,
+        anime_series_count,
+        total_storage_bytes,
+        total_video_files,
+        total_subtitle_files,
+        year_min,
+        year_max,
+        recent_year_count,
+        requests_total: requests.len(),
+        requests_pending,
+        downloads_active,
+        jobs_running,
+        indexers_enabled: indexers.iter().filter(|i| i.enabled).count(),
+        unmatched_count: unmatched.len(),
+        integrity_pct,
+        present_count,
+        naming_compliant_count,
+        metadata_complete_count,
+        subtitle_coverage_pct,
+        sub_external_count,
+        sub_embedded_count,
+        sub_llm_count,
+        sub_missing_count,
+        sub_unknown_count,
+        format_distribution,
+        year_distribution,
+        top_largest: top_candidates,
+        treemap,
+        recent_jobs: jobs.into_iter().take(12).collect(),
+        recent_requests: requests.into_iter().take(10).collect(),
+    }))
 }
 
 #[utoipa::path(get, path = "/api/settings", responses((status = 200, body = AppSettings)))]

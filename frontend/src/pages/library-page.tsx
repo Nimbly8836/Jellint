@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Link } from "react-router-dom"
+import { Link, useSearchParams } from "react-router-dom"
 import {
   Activity,
   CheckCircle2,
@@ -84,7 +84,9 @@ type LibraryFilter =
   | "missing_sub"
   | "needs_rename"
   | "movie"
+  | "anime_movie"
   | "tv"
+  | "anime_tv"
   | "anime"
 
 function subtitleBadge(status: string) {
@@ -242,10 +244,45 @@ function CategorizedFilesList({
 }
 
 export function LibraryPage() {
+  const [searchParams] = useSearchParams()
   const [activeTab, setActiveTab] = useState("media")
-  const [filter, setFilter] = useState<LibraryFilter>("all")
-  const [keyword, setKeyword] = useState("")
+  const [filter, setFilter] = useState<LibraryFilter>(() => {
+    const f = searchParams.get("filter")
+    if (
+      f === "missing_sub" ||
+      f === "needs_rename" ||
+      f === "movie" ||
+      f === "anime_movie" ||
+      f === "tv" ||
+      f === "anime_tv" ||
+      f === "anime"
+    ) {
+      return f
+    }
+    return "all"
+  })
+  const [keyword, setKeyword] = useState(() => searchParams.get("q") ?? "")
   const [page, setPage] = useState(1)
+
+  useEffect(() => {
+    const f = searchParams.get("filter")
+    const q = searchParams.get("q")
+    if (
+      f === "missing_sub" ||
+      f === "needs_rename" ||
+      f === "movie" ||
+      f === "anime_movie" ||
+      f === "tv" ||
+      f === "anime_tv" ||
+      f === "anime"
+    ) {
+      setFilter(f)
+    } else if (!f) {
+      setFilter("all")
+    }
+    setKeyword(q ?? "")
+    setPage(1)
+  }, [searchParams])
   const [pageSize, setPageSize] = useState(20)
   const [selectedIds, setSelectedIds] = useState<number[]>([])
 
@@ -485,8 +522,10 @@ export function LibraryPage() {
     return allMedia.filter((m) => {
       if (filter === "missing_sub" && m.subtitle_status !== "missing") return false
       if (filter === "needs_rename" && (!m.library_path || m.naming_compliant)) return false
-      if (filter === "movie" && m.media_type !== "movie") return false
-      if (filter === "tv" && m.media_type !== "tv") return false
+      if (filter === "movie" && (m.media_type !== "movie" || m.is_anime)) return false
+      if (filter === "anime_movie" && (m.media_type !== "movie" || !m.is_anime)) return false
+      if (filter === "tv" && (m.media_type !== "tv" || m.is_anime)) return false
+      if (filter === "anime_tv" && (m.media_type !== "tv" || !m.is_anime)) return false
       if (filter === "anime" && !m.is_anime) return false
       if (q) {
         const hay = `${m.title} ${m.original_title ?? ""} ${m.library_path ?? ""}`.toLowerCase()
@@ -640,8 +679,9 @@ export function LibraryPage() {
                   ["missing_sub", `缺中字 (${missingSubCount})`],
                   ["needs_rename", `待整理 (${needsRenameCount})`],
                   ["movie", "电影"],
+                  ["anime_movie", "动画电影"],
                   ["tv", "剧集"],
-                  ["anime", "日漫"],
+                  ["anime_tv", "日漫番剧"],
                 ] as const
               ).map(([key, label]) => (
                 <Button

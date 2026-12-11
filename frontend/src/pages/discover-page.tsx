@@ -1,7 +1,7 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronLeft, ChevronRight, Film, Plus, Search, Sparkles, Star } from "lucide-react"
-import { Link, useNavigate } from "react-router-dom"
+import { Link, useNavigate, useSearchParams } from "react-router-dom"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -33,13 +33,24 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, tmdbPosterUrl, type TmdbSummary } from "@/lib/api"
 
 export function DiscoverPage() {
-  const [searchInput, setSearchInput] = useState("")
-  const [submittedQuery, setSubmittedQuery] = useState("")
+  const [searchParams] = useSearchParams()
+  const initialQ = searchParams.get("q") ?? ""
+  const [searchInput, setSearchInput] = useState(initialQ)
+  const [submittedQuery, setSubmittedQuery] = useState(initialQ)
   const [mediaType, setMediaType] = useState("all")
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<TmdbSummary | null>(null)
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+
+  useEffect(() => {
+    const q = searchParams.get("q") ?? ""
+    if (q) {
+      setSearchInput(q)
+      setSubmittedQuery(q)
+      setPage(1)
+    }
+  }, [searchParams])
 
   const discoverQuery = useQuery({
     queryKey: ["discover", submittedQuery, mediaType, page],

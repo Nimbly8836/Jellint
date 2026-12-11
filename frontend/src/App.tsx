@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom"
 
 import { AppShell } from "@/components/app-shell"
+import { DashboardPage } from "@/pages/dashboard-page"
 import { DiscoverPage } from "@/pages/discover-page"
 import { DownloadsPage } from "@/pages/downloads-page"
 import { LibraryPage } from "@/pages/library-page"
@@ -24,7 +25,8 @@ export function App() {
       <BrowserRouter>
         <Routes>
           <Route element={<AppShell />}>
-            <Route index element={<DiscoverPage />} />
+            <Route index element={<DashboardPage />} />
+            <Route path="discover" element={<DiscoverPage />} />
             <Route path="requests" element={<RequestsPage />} />
             <Route path="downloads" element={<DownloadsPage />} />
             <Route path="library" element={<LibraryPage />} />
