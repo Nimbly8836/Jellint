@@ -43,7 +43,7 @@ use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
     extract_best_subtitle, extract_embedded_text_cues_with_pid, load_cached_cues,
     normalize_lang_tag, save_cached_cues, score_title_relevance, subtitle_cache_path,
-    AnimeToshoProvider, AssrtProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate,
+    AnimeToshoProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate,
     SubtitleProvider, SubtitleSearchQuery,
 };
 use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbSummary};
@@ -3067,19 +3067,13 @@ async fn search_subtitles(
         languages: settings.subtitles.languages.clone(),
     };
 
-    let assrt = AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token);
     let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key);
     let tosho = AnimeToshoProvider::new(state.http.clone());
 
-    let (assrt_res, subdl_res, tosho_res) =
-        tokio::join!(assrt.search(&query), subdl.search(&query), tosho.search(&query));
+    let (subdl_res, tosho_res) = tokio::join!(subdl.search(&query), tosho.search(&query));
 
     let mut results = Vec::new();
-    for (provider, res) in [
-        ("assrt", assrt_res),
-        ("subdl", subdl_res),
-        ("animetosho", tosho_res),
-    ] {
+    for (provider, res) in [("subdl", subdl_res), ("animetosho", tosho_res)] {
         match res {
             Ok(items) => results.extend(items),
             Err(err) => tracing::warn!(provider, error = %err, "subtitle provider search failed"),
@@ -3139,11 +3133,6 @@ async fn download_subtitle(
         .ok();
 
     let raw_bytes = match match input.provider.as_str() {
-        "assrt" => {
-            AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token.clone())
-                .download(&candidate)
-                .await
-        }
         "subdl" => {
             SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone())
                 .download(&candidate)
@@ -3621,14 +3610,12 @@ async fn execute_auto_grab_subtitles(
             languages: settings.subtitles.languages.clone(),
         };
 
-        let assrt = AssrtProvider::new(state.http.clone(), settings.subtitles.assrt_token.clone());
         let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
         let tosho = AnimeToshoProvider::new(state.http.clone());
-        let (r1, r2, r3) =
-            tokio::join!(assrt.search(&query), subdl.search(&query), tosho.search(&query));
+        let (r2, r3) = tokio::join!(subdl.search(&query), tosho.search(&query));
 
         let mut candidates = Vec::new();
-        for r in [r1, r2, r3].into_iter().flatten() {
+        for r in [r2, r3].into_iter().flatten() {
             candidates.extend(r);
         }
         candidates.sort_by(|a, b| b.score.cmp(&a.score));
@@ -3808,14 +3795,12 @@ async fn execute_auto_grab_subtitles(
             let mut join_set = tokio::task::JoinSet::new();
             let auto_shift = settings.subtitles.timing_auto_shift;
             for (rank, cand) in race_pool.iter().cloned().enumerate() {
-                let assrt_c = assrt.clone();
                 let subdl_c = subdl.clone();
                 let tosho_c = tosho.clone();
                 let ref_c = reference.clone();
                 let vf_c = video_file.clone();
                 join_set.spawn(async move {
                     let dl_res = match cand.provider.as_str() {
-                        "assrt" => assrt_c.download(&cand).await,
                         "subdl" => subdl_c.download(&cand).await,
                         "animetosho" => tosho_c.download(&cand).await,
                         other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),
@@ -3888,7 +3873,6 @@ async fn execute_auto_grab_subtitles(
                     .await;
             }
             let dl_res = match candidate.provider.as_str() {
-                "assrt" => assrt.download(&candidate).await,
                 "subdl" => subdl.download(&candidate).await,
                 "animetosho" => tosho.download(&candidate).await,
                 other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),

@@ -1118,20 +1118,6 @@ export function SettingsPage() {
                   />
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="sub-assrt">Assrt（射手网伪）Token</FieldLabel>
-                  <Input
-                    id="sub-assrt"
-                    type="password"
-                    value={form.subtitles.assrt_token}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        subtitles: { ...form.subtitles, assrt_token: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
                   <FieldLabel htmlFor="sub-subdl">SubDL API Key</FieldLabel>
                   <Input
                     id="sub-subdl"

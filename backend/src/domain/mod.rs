@@ -141,8 +141,6 @@ pub struct SubtitleSettings {
     #[serde(default = "default_true")]
     pub skip_if_embedded_chinese: bool,
     #[serde(default)]
-    pub assrt_token: String,
-    #[serde(default)]
     pub subdl_api_key: String,
     #[serde(default)]
     pub opensubtitles_api_key: String,
@@ -203,7 +201,6 @@ impl Default for SubtitleSettings {
             auto_download: true,
             min_auto_score: default_min_auto_score(),
             skip_if_embedded_chinese: true,
-            assrt_token: String::new(),
             subdl_api_key: String::new(),
             opensubtitles_api_key: String::new(),
             llm_enabled: false,

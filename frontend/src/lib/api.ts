@@ -57,7 +57,6 @@ export interface SubtitleSettings {
   auto_download: boolean
   min_auto_score: number
   skip_if_embedded_chinese: boolean
-  assrt_token: string
   subdl_api_key: string
   opensubtitles_api_key: string
   llm_enabled: boolean

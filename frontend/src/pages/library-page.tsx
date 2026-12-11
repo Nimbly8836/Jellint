@@ -1115,7 +1115,7 @@ export function LibraryPage() {
 
           <form onSubmit={handleSubSearch} className="flex gap-2">
             <Input
-              placeholder="输入中/英文片名搜索（AnimeTosho 免 Key + Assrt + SubDL）..."
+              placeholder="输入中/英文片名搜索（AnimeTosho 免 Key + SubDL）..."
               value={subInput}
               onChange={(e) => setSubInput(e.target.value)}
             />
@@ -1132,7 +1132,7 @@ export function LibraryPage() {
                 字幕候选结果 ({subtitlesQuery.data?.length ?? 0})
               </CardTitle>
               <CardDescription>
-                支持 AnimeTosho（免 Key）、Assrt、SubDL 聚合搜索，下载时自动解压 ZIP 并按 Jellyfin 规范落盘到视频同目录。
+                支持 AnimeTosho（免 Key）、SubDL 聚合搜索，下载时自动解压 ZIP/RAR/7z 并经离线时间轴校验后落盘。
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -1205,7 +1205,7 @@ export function LibraryPage() {
                   <EmptyHeader>
                     <EmptyTitle>暂无字幕候选</EmptyTitle>
                     <EmptyDescription>
-                      从「已有媒体库」点击任意影片的「搜字幕」即可自动绑定保存目录；AnimeTosho 免 Key 开箱即用，电影/美剧建议在设置页填入 Assrt Token 或 SubDL API Key。
+                      从「已有媒体库」点击任意影片的「搜字幕」即可自动绑定保存目录；AnimeTosho 免 Key 开箱即用，电影/美剧建议在设置页填入 SubDL API Key。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
