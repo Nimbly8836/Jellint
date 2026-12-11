@@ -20,7 +20,10 @@ use crate::domain::{
     ActivityJob, AppSettings, CreateIndexerInput, DownloadTask, Indexer, MediaItem, MediaRequest,
     Profile, ProfileRules, ReleaseCandidate, Season, UnmatchedFile,
 };
-use crate::engine::ass_cleaner::{llm_subtitle_filename, render_bilingual_ass};
+use crate::engine::ass_cleaner::{
+    decode_subtitle_bytes, llm_subtitle_filename, parse_subtitle_preview, render_bilingual_ass,
+    SubtitlePreviewCue,
+};
 use crate::engine::organizer::{
     apply_episode_offset, audit_existing_naming, build_destination_path, cleanup_empty_dirs,
     infer_season_from_path, is_sample_or_extra, is_video_file, map_jellyfin_path_to_local,
@@ -254,6 +257,23 @@ pub struct VerifySubtitleTimingResponse {
     pub message: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SubtitlePreviewQuery {
+    pub relative_path: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SubtitlePreviewResponse {
+    pub relative_path: String,
+    pub format: String,
+    pub is_bilingual: bool,
+    pub is_llm: bool,
+    pub total_cues: usize,
+    pub note_count: usize,
+    pub cues: Vec<SubtitlePreviewCue>,
+    pub raw_sample: String,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct AutoGrabSubtitlesInput {
     pub ids: Option<Vec<i64>>,
@@ -442,6 +462,7 @@ pub struct TasksOverview {
         review_media_files,
         cleanup_media_files,
         verify_media_subtitle_timing,
+        preview_media_subtitle,
         list_seasons,
         upsert_season,
         rename_media,
@@ -509,6 +530,8 @@ pub struct TasksOverview {
         DownloadSubtitleResponse,
         VerifySubtitleTimingInput,
         VerifySubtitleTimingResponse,
+        SubtitlePreviewCue,
+        SubtitlePreviewResponse,
         TimingSegment,
         TimingVerdict,
         AutoGrabSubtitlesInput,
@@ -549,6 +572,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/media/{id}/subtitles/verify",
             post(verify_media_subtitle_timing),
+        )
+        .route(
+            "/media/{id}/subtitles/preview",
+            get(preview_media_subtitle),
         )
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
         .route("/media/{id}/rename", post(rename_media))
@@ -3338,6 +3365,74 @@ async fn verify_media_subtitle_timing(
         applied,
         verdict,
         message,
+    }))
+}
+
+/// Parses an external subtitle file (`.ass`/`.ssa`/`.srt`/`.vtt`) inside a media item's folder
+/// into paired bilingual rows (`translated` / `original` / `note`) for side-by-side preview in UI.
+#[utoipa::path(
+    get,
+    path = "/api/media/{id}/subtitles/preview",
+    params(
+        ("id" = i64, Path, description = "Media item ID"),
+        ("relative_path" = String, Query, description = "Relative path inside the media directory")
+    ),
+    responses((status = 200, body = SubtitlePreviewResponse))
+)]
+async fn preview_media_subtitle(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<SubtitlePreviewQuery>,
+) -> AppResult<Json<SubtitlePreviewResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let raw_media_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体没有已记录的本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_media_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    let inspect_dir = if local_path.is_file() {
+        local_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| local_path.clone())
+    } else {
+        local_path
+    };
+    let canonical_root = std::fs::canonicalize(&inspect_dir)?;
+    let sub_path = std::fs::canonicalize(inspect_dir.join(&query.relative_path))
+        .map_err(|_| AppError::NotFound(format!("未找到字幕文件：{}", query.relative_path)))?;
+    if !sub_path.starts_with(&canonical_root) || !sub_path.is_file() {
+        return Err(AppError::BadRequest("非法字幕路径".into()));
+    }
+
+    let bytes = std::fs::read(&sub_path)?;
+    let text = decode_subtitle_bytes(&bytes);
+    let (format, cues) = parse_subtitle_preview(&text);
+    let total_cues = cues.len();
+    let is_bilingual = cues.iter().any(|c| c.original.is_some());
+    let note_count = cues.iter().filter(|c| c.note.is_some()).count();
+    let is_llm = query.relative_path.to_lowercase().contains(".llm.");
+    let raw_sample: String = text.chars().take(12_000).collect();
+
+    Ok(Json(SubtitlePreviewResponse {
+        relative_path: query.relative_path,
+        format,
+        is_bilingual,
+        is_llm,
+        total_cues,
+        note_count,
+        cues,
+        raw_sample,
     }))
 }
 

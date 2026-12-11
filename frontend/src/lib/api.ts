@@ -367,6 +367,27 @@ export interface VerifySubtitleTimingResponse {
   message: string
 }
 
+export interface SubtitlePreviewCue {
+  index: number
+  start: string
+  end: string
+  translated: string
+  original: string | null
+  note: string | null
+  style: string | null
+}
+
+export interface SubtitlePreviewResponse {
+  relative_path: string
+  format: string
+  is_bilingual: boolean
+  is_llm: boolean
+  total_cues: number
+  note_count: number
+  cues: SubtitlePreviewCue[]
+  raw_sample: string
+}
+
 export interface DownloadSubtitleResponse {
   saved_path: string
   bytes: number
@@ -470,6 +491,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ relative_path, apply }),
     }),
+  previewSubtitle: (id: number, relative_path: string) =>
+    request<SubtitlePreviewResponse>(
+      `/api/media/${id}/subtitles/preview?relative_path=${encodeURIComponent(relative_path)}`
+    ),
   listJellyfinLibraries: () => request<JellyfinLibrary[]>("/api/jellyfin/libraries"),
   syncJellyfin: () =>
     request<JellyfinSyncResponse>("/api/jellyfin/sync", {

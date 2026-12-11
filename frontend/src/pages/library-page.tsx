@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Eye,
   FolderOpen,
   FolderSync,
   Layers,
@@ -106,11 +107,13 @@ function CategorizedFilesList({
   exists,
   verifyingPath,
   onVerifySubtitle,
+  onPreviewSubtitle,
 }: {
   files: DiskFileEntry[]
   exists: boolean
   verifyingPath?: string | null
   onVerifySubtitle?: (relativePath: string) => void
+  onPreviewSubtitle?: (relativePath: string) => void
 }) {
   const groups = useMemo(() => {
     const videos = files.filter((f) => f.kind === "video")
@@ -196,7 +199,19 @@ function CategorizedFilesList({
                           {f.relative_path}
                         </span>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2">
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {group.key === "subtitle" &&
+                          onPreviewSubtitle &&
+                          /\.(ass|ssa|srt|vtt)$/i.test(f.relative_path) && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => onPreviewSubtitle(f.relative_path)}
+                            >
+                              <Eye data-icon="inline-start" />
+                              预览
+                            </Button>
+                          )}
                         {group.key === "subtitle" &&
                           onVerifySubtitle &&
                           /\.(ass|ssa|srt)$/i.test(f.relative_path) && (
@@ -246,6 +261,11 @@ export function LibraryPage() {
   const [fileReview, setFileReview] = useState<LlmReviewVerdict | null>(null)
   const [timingCheck, setTimingCheck] = useState<VerifySubtitleTimingResponse | null>(null)
   const [verifyingSubPath, setVerifyingSubPath] = useState<string | null>(null)
+  const [previewSubPath, setPreviewSubPath] = useState<string | null>(null)
+  const [previewSearch, setPreviewSearch] = useState("")
+  const [previewNotesOnly, setPreviewNotesOnly] = useState(false)
+  const [previewView, setPreviewView] = useState<"compare" | "raw">("compare")
+  const [previewPage, setPreviewPage] = useState(1)
   const [submittedTranslateIds, setSubmittedTranslateIds] = useState<number[]>([])
   const queryClient = useQueryClient()
 
@@ -270,6 +290,35 @@ export function LibraryPage() {
     queryFn: () => api.getMediaFiles(inspectMediaId!),
     enabled: inspectMediaId !== null,
   })
+
+  const previewSubtitleQuery = useQuery({
+    queryKey: ["subtitle-preview", inspectMediaId, previewSubPath],
+    queryFn: () => api.previewSubtitle(inspectMediaId!, previewSubPath!),
+    enabled: inspectMediaId !== null && previewSubPath !== null,
+  })
+
+  const filteredPreviewCues = useMemo(() => {
+    const all = previewSubtitleQuery.data?.cues ?? []
+    const kw = previewSearch.trim().toLowerCase()
+    return all.filter((c) => {
+      if (previewNotesOnly && !c.note) return false
+      if (!kw) return true
+      return (
+        c.translated.toLowerCase().includes(kw) ||
+        (c.original ?? "").toLowerCase().includes(kw) ||
+        (c.note ?? "").toLowerCase().includes(kw) ||
+        c.start.toLowerCase().includes(kw)
+      )
+    })
+  }, [previewSubtitleQuery.data?.cues, previewSearch, previewNotesOnly])
+
+  const previewPageSize = 50
+  const previewTotalPages = Math.max(1, Math.ceil(filteredPreviewCues.length / previewPageSize))
+  const safePreviewPage = Math.min(previewPage, previewTotalPages)
+  const pagedPreviewCues = useMemo(() => {
+    const start = (safePreviewPage - 1) * previewPageSize
+    return filteredPreviewCues.slice(start, start + previewPageSize)
+  }, [filteredPreviewCues, safePreviewPage])
 
   const reviewFilesMutation = useMutation({
     mutationFn: (id: number) => api.reviewMediaFiles(id),
@@ -1594,6 +1643,13 @@ export function LibraryPage() {
                   files={inspectFilesQuery.data.files}
                   exists={inspectFilesQuery.data.exists}
                   verifyingPath={verifyingSubPath}
+                  onPreviewSubtitle={(relPath) => {
+                    setPreviewSubPath(relPath)
+                    setPreviewSearch("")
+                    setPreviewNotesOnly(false)
+                    setPreviewView("compare")
+                    setPreviewPage(1)
+                  }}
                   onVerifySubtitle={
                     inspectMediaId !== null
                       ? (relPath) =>
@@ -1624,10 +1680,248 @@ export function LibraryPage() {
               onClick={() => {
                 setInspectMediaId(null)
                 setFileReview(null)
+                setTimingCheck(null)
+                setPreviewSubPath(null)
               }}
             >
               关闭
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Bilingual / Translated Subtitle Preview Dialog */}
+      <Dialog
+        open={previewSubPath !== null}
+        onOpenChange={(open) => {
+          if (!open) setPreviewSubPath(null)
+        }}
+      >
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-4xl">
+          <DialogHeader>
+            <DialogTitle className="flex flex-wrap items-center gap-2">
+              <Eye className="size-4" />
+              <span className="break-all">字幕预览：{previewSubPath}</span>
+            </DialogTitle>
+            <DialogDescription className="flex flex-wrap items-center gap-1.5">
+              {previewSubtitleQuery.data ? (
+                <>
+                  <Badge variant="secondary">
+                    {previewSubtitleQuery.data.format.toUpperCase()}
+                  </Badge>
+                  {previewSubtitleQuery.data.is_llm && (
+                    <Badge variant="default">LLM 双语翻译</Badge>
+                  )}
+                  {previewSubtitleQuery.data.is_bilingual &&
+                    !previewSubtitleQuery.data.is_llm && (
+                      <Badge variant="default">双语对照</Badge>
+                    )}
+                  {!previewSubtitleQuery.data.is_bilingual && (
+                    <Badge variant="outline">单语字幕</Badge>
+                  )}
+                  <span>共 {previewSubtitleQuery.data.total_cues} 条对白</span>
+                  {previewSubtitleQuery.data.note_count > 0 && (
+                    <Badge variant="outline">
+                      含 {previewSubtitleQuery.data.note_count} 条文化注释
+                    </Badge>
+                  )}
+                </>
+              ) : (
+                "正在解析字幕内容..."
+              )}
+            </DialogDescription>
+          </DialogHeader>
+
+          {previewSubtitleQuery.isLoading ? (
+            <p className="py-6 text-sm text-muted-foreground">正在读取并解析字幕文件...</p>
+          ) : previewSubtitleQuery.isError ? (
+            <Alert variant="destructive">
+              <AlertTitle>读取字幕失败</AlertTitle>
+              <AlertDescription>{previewSubtitleQuery.error.message}</AlertDescription>
+            </Alert>
+          ) : previewSubtitleQuery.data ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant={previewView === "compare" ? "default" : "outline"}
+                    onClick={() => setPreviewView("compare")}
+                  >
+                    {previewSubtitleQuery.data.is_bilingual ? "双语对照视图" : "对白列表视图"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={previewView === "raw" ? "default" : "outline"}
+                    onClick={() => setPreviewView("raw")}
+                  >
+                    原始字幕源码
+                  </Button>
+                  {previewSubtitleQuery.data.note_count > 0 && previewView === "compare" && (
+                    <Button
+                      size="sm"
+                      variant={previewNotesOnly ? "default" : "secondary"}
+                      onClick={() => {
+                        setPreviewNotesOnly((v) => !v)
+                        setPreviewPage(1)
+                      }}
+                    >
+                      <Sparkles data-icon="inline-start" />
+                      仅看文化注释 ({previewSubtitleQuery.data.note_count})
+                    </Button>
+                  )}
+                </div>
+
+                {previewView === "compare" && (
+                  <Input
+                    className="w-full sm:w-64"
+                    placeholder="搜索译文 / 原文 / 时间..."
+                    value={previewSearch}
+                    onChange={(e) => {
+                      setPreviewSearch(e.target.value)
+                      setPreviewPage(1)
+                    }}
+                  />
+                )}
+              </div>
+
+              {previewView === "raw" ? (
+                <ScrollArea className="max-h-[52dvh] rounded-lg border bg-muted/40 p-3">
+                  <pre className="whitespace-pre-wrap break-all font-mono text-xs leading-relaxed">
+                    {previewSubtitleQuery.data.raw_sample}
+                    {previewSubtitleQuery.data.raw_sample.length >= 12000
+                      ? "\n\n...（源码仅预览前 12,000 字符，完整内容请切换对照视图翻页查看）"
+                      : ""}
+                  </pre>
+                </ScrollArea>
+              ) : (
+                <>
+                  <ScrollArea className="max-h-[52dvh] rounded-lg border">
+                    {pagedPreviewCues.length > 0 ? (
+                      <div className="divide-y">
+                        {pagedPreviewCues.map((cue) => (
+                          <div
+                            key={`${cue.index}-${cue.start}`}
+                            className="grid gap-2 px-3 py-2.5 text-xs sm:grid-cols-[120px_1fr]"
+                          >
+                            <div className="flex flex-row items-center gap-2 font-mono text-[11px] text-muted-foreground sm:flex-col sm:items-start sm:gap-0.5">
+                              <span className="font-semibold text-foreground/70">
+                                #{cue.index}
+                              </span>
+                              <span>{cue.start}</span>
+                              <span className="hidden sm:inline">→ {cue.end}</span>
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                              {previewSubtitleQuery.data.is_bilingual ? (
+                                <div className="grid gap-2 md:grid-cols-2">
+                                  <div className="flex flex-col gap-0.5 rounded-md bg-muted/40 px-2.5 py-1.5">
+                                    <span className="text-[10px] font-medium text-muted-foreground">
+                                      译文 / 中文
+                                    </span>
+                                    <span className="whitespace-pre-wrap break-words text-sm leading-snug text-foreground">
+                                      {cue.translated || "—"}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-col gap-0.5 rounded-md border px-2.5 py-1.5">
+                                    <span className="text-[10px] font-medium text-muted-foreground">
+                                      原文
+                                    </span>
+                                    <span className="whitespace-pre-wrap break-words text-xs leading-snug text-muted-foreground">
+                                      {cue.original || "—"}
+                                    </span>
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="whitespace-pre-wrap break-words text-sm leading-snug text-foreground">
+                                  {cue.translated}
+                                </span>
+                              )}
+                              {cue.note && (
+                                <div className="flex items-center gap-1.5 rounded-md border border-primary/30 bg-primary/5 px-2 py-1 text-xs text-primary">
+                                  <Sparkles className="size-3.5 shrink-0" />
+                                  <span>顶部文化注释：{cue.note}</span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="p-6 text-center text-xs text-muted-foreground">
+                        当前筛选下没有匹配的对白行。
+                      </p>
+                    )}
+                  </ScrollArea>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                    <span>
+                      显示第{" "}
+                      {filteredPreviewCues.length === 0
+                        ? 0
+                        : (safePreviewPage - 1) * previewPageSize + 1}
+                      {" - "}
+                      {Math.min(safePreviewPage * previewPageSize, filteredPreviewCues.length)}{" "}
+                      条，共 {filteredPreviewCues.length} 条
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={safePreviewPage <= 1}
+                        onClick={() => setPreviewPage(1)}
+                      >
+                        开头
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={previewTotalPages <= 2}
+                        onClick={() =>
+                          setPreviewPage(Math.max(1, Math.ceil(previewTotalPages / 2)))
+                        }
+                      >
+                        中段
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={safePreviewPage >= previewTotalPages}
+                        onClick={() => setPreviewPage(previewTotalPages)}
+                      >
+                        结尾
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={safePreviewPage <= 1}
+                        onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                      >
+                        <ChevronLeft data-icon="inline-start" />
+                        上一页
+                      </Button>
+                      <span>
+                        {safePreviewPage} / {previewTotalPages}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={safePreviewPage >= previewTotalPages}
+                        onClick={() =>
+                          setPreviewPage((p) => Math.min(previewTotalPages, p + 1))
+                        }
+                      >
+                        下一页
+                        <ChevronRight data-icon="inline-end" />
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : null}
+
+          <DialogFooter>
+            <Button onClick={() => setPreviewSubPath(null)}>关闭预览</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
