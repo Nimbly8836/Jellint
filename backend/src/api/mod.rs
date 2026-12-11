@@ -592,6 +592,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/search/releases", get(search_releases))
         .route("/profiles", get(list_profiles))
         .route("/media", get(list_media))
+        .route("/media/{id}", delete(delete_media_item))
+        .route("/media/batch-delete", post(batch_delete_media_items))
         .route("/media/{id}/files", get(get_media_files))
         .route("/media/{id}/review", post(review_media_files))
         .route("/media/{id}/cleanup", post(cleanup_media_files))
@@ -1959,6 +1961,197 @@ async fn list_media(State(state): State<AppState>) -> AppResult<Json<Vec<MediaIt
     Ok(Json(state.db.list_media().await?))
 }
 
+#[derive(Debug, Deserialize)]
+struct DeleteMediaQuery {
+    #[serde(default)]
+    delete_files: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchDeleteMediaInput {
+    ids: Vec<i64>,
+    #[serde(default)]
+    delete_files: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DeleteMediaResponse {
+    ok: bool,
+    deleted_records: usize,
+    deleted_files: usize,
+    message: String,
+}
+
+fn is_path_safely_inside_roots(target: &std::path::Path, settings: &AppSettings) -> bool {
+    let Ok(canon_target) = std::fs::canonicalize(target) else {
+        return false;
+    };
+    let raw_roots = [
+        settings.organizer.movies_dir.as_str(),
+        settings.organizer.series_dir.as_str(),
+        settings.organizer.anime_dir.as_str(),
+        settings.jellyfin.local_path_prefix.as_str(),
+    ];
+    for r in raw_roots {
+        let trimmed = r.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(canon_root) = std::fs::canonicalize(trimmed) {
+            if canon_target != canon_root && canon_target.starts_with(&canon_root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn safe_delete_media_local_path(
+    raw_path: &str,
+    settings: &AppSettings,
+) -> Result<bool, String> {
+    let mapped = map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    );
+    let path = PathBuf::from(&mapped);
+    if !path.exists() {
+        return Ok(false);
+    }
+    if !is_path_safely_inside_roots(&path, settings) {
+        return Err(format!(
+            "安全保护拦截：路径 `{mapped}` 不在已配置的媒体库根目录下，已跳过磁盘删除"
+        ));
+    }
+    if path.is_dir() {
+        std::fs::remove_dir_all(&path)
+            .map_err(|e| format!("删除目录 `{mapped}` 失败：{e}"))?;
+        if let Some(parent) = path.parent() {
+            if is_path_safely_inside_roots(parent, settings) {
+                cleanup_empty_dirs(parent);
+            }
+        }
+    } else {
+        let parent = path.parent().map(PathBuf::from);
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("删除文件 `{mapped}` 失败：{e}"))?;
+        if let Some(p) = parent {
+            if is_path_safely_inside_roots(&p, settings) {
+                // Remove empty movie folder if this was the last file in it
+                let is_empty = std::fs::read_dir(&p)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(false);
+                if is_empty {
+                    let _ = std::fs::remove_dir(&p);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+async fn delete_media_item(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<DeleteMediaQuery>,
+) -> AppResult<Json<DeleteMediaResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("未找到媒体记录 #{id}")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+
+    let mut deleted_files = 0usize;
+    let mut disk_note = String::new();
+    if query.delete_files {
+        if let Some(raw_path) = media.library_path.clone().filter(|p| !p.trim().is_empty()) {
+            let settings_clone = settings.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                safe_delete_media_local_path(&raw_path, &settings_clone)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("delete task panicked: {e}")))?;
+
+            match res {
+                Ok(true) => {
+                    deleted_files = 1;
+                    disk_note = "并已清理磁盘上的本地文件/目录".to_string();
+                }
+                Ok(false) => {
+                    disk_note = "（磁盘上原本不存在该路径）".to_string();
+                }
+                Err(msg) => return Err(AppError::BadRequest(msg)),
+            }
+        }
+    }
+
+    let removed = state.db.delete_media(id).await?;
+    if let Ok(mut guard) = state.disk_stats_cache.lock() {
+        *guard = None;
+    }
+
+    Ok(Json(DeleteMediaResponse {
+        ok: removed,
+        deleted_records: if removed { 1 } else { 0 },
+        deleted_files,
+        message: if disk_note.is_empty() {
+            format!("已从媒体库移除《{}》", media.title)
+        } else {
+            format!("已从媒体库移除《{}》，{disk_note}", media.title)
+        },
+    }))
+}
+
+async fn batch_delete_media_items(
+    State(state): State<AppState>,
+    Json(input): Json<BatchDeleteMediaInput>,
+) -> AppResult<Json<DeleteMediaResponse>> {
+    if input.ids.is_empty() {
+        return Err(AppError::BadRequest("请至少选择一条媒体记录".into()));
+    }
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let mut deleted_records = 0usize;
+    let mut deleted_files = 0usize;
+
+    for id in input.ids {
+        let Some(media) = state.db.get_media(id).await? else {
+            continue;
+        };
+        if input.delete_files {
+            if let Some(raw_path) = media.library_path.clone().filter(|p| !p.trim().is_empty()) {
+                let settings_clone = settings.clone();
+                if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                    safe_delete_media_local_path(&raw_path, &settings_clone)
+                })
+                .await
+                {
+                    deleted_files += 1;
+                }
+            }
+        }
+        if state.db.delete_media(id).await? {
+            deleted_records += 1;
+        }
+    }
+
+    if let Ok(mut guard) = state.disk_stats_cache.lock() {
+        *guard = None;
+    }
+
+    Ok(Json(DeleteMediaResponse {
+        ok: true,
+        deleted_records,
+        deleted_files,
+        message: if input.delete_files {
+            format!("已批量移除 {deleted_records} 条记录，并清理 {deleted_files} 个磁盘路径。")
+        } else {
+            format!("已批量移除 {deleted_records} 条媒体库记录（未修改磁盘文件）。")
+        },
+    }))
+}
+
 #[utoipa::path(get, path = "/api/media/{id}/files", responses((status = 200, body = MediaFilesResponse)))]
 async fn get_media_files(
     State(state): State<AppState>,
@@ -2923,6 +3116,24 @@ async fn delete_job(
     }))
 }
 
+async fn acquire_or_reset_job(
+    db: &Database,
+    reuse_job_id: Option<i64>,
+    kind: &str,
+    title: &str,
+) -> Option<i64> {
+    if let Some(id) = reuse_job_id {
+        if db
+            .reset_job_for_retry(id, &format!("重新执行：{title}"))
+            .await
+            .unwrap_or(false)
+        {
+            return Some(id);
+        }
+    }
+    db.start_job(kind, title).await.ok()
+}
+
 #[utoipa::path(
     post,
     path = "/api/tasks/jobs/{id}/retry",
@@ -2942,55 +3153,57 @@ async fn retry_job(
         return Err(AppError::BadRequest(format!("任务 #{id} 正在运行中，无需重试")));
     }
 
-    // 1. LLM bilingual subtitle translation
+    // 1. LLM bilingual subtitle translation -> restart same job_id in place
     if let Some(media_title) = job.title.strip_prefix("LLM 双语翻译：") {
         let all_media = state.db.list_media().await?;
         let media = all_media
             .into_iter()
             .find(|m| m.title == media_title.trim())
             .ok_or_else(|| AppError::NotFound(format!("媒体库中未找到《{media_title}》")))?;
-        let Json(res) = translate_subtitle(
-            State(state),
-            Json(TranslateSubtitleInput { media_id: media.id }),
+        let res = translate_subtitle_with_job(
+            state,
+            TranslateSubtitleInput { media_id: media.id },
+            Some(id),
         )
         .await?;
         return Ok(Json(JobActionResponse {
             ok: true,
             job_id: res.job_id,
-            message: format!("已重新启动：{}", res.message),
+            message: format!("已在原任务 #{id} 上重新开始：{}", res.message),
         }));
     }
 
-    // 2. Autopilot full cycle
+    // 2. Autopilot full cycle -> restart same job_id in place
     if job.title.contains("全自动巡检") {
-        let Json(res) = run_autopilot(State(state)).await?;
+        let res = run_autopilot_with_job(state, Some(id)).await?;
         return Ok(Json(JobActionResponse {
             ok: true,
             job_id: res.job_id,
-            message: res.message,
+            message: format!("已在原任务 #{id} 上重新开始全自动巡检。"),
         }));
     }
 
-    // 3. Auto-grab missing subtitles
+    // 3. Auto-grab missing subtitles -> restart same job_id in place
     if job.title.contains("自动抓取") || job.title.contains("自动抓字幕") {
-        let Json(res) = auto_grab_subtitles(
-            State(state),
-            Json(AutoGrabSubtitlesInput {
+        let res = auto_grab_subtitles_with_job(
+            state,
+            AutoGrabSubtitlesInput {
                 ids: None,
                 min_score: None,
                 limit: Some(15),
                 background: true,
-            }),
+            },
+            Some(id),
         )
         .await?;
         return Ok(Json(JobActionResponse {
             ok: true,
             job_id: res.job_id,
-            message: format!("已重新启动后台自动抓字幕任务（阈值 ≥{} 分）。", res.min_score),
+            message: format!("已在原任务 #{id} 上重新开始后台自动抓字幕（阈值 ≥{} 分）。", res.min_score),
         }));
     }
 
-    // 4. Single-media subtitle download failure -> re-trigger auto-grab for that media
+    // 4. Single-media subtitle download failure -> restart same job_id in place
     if let Some(rest) = job.title.strip_prefix("下载字幕：") {
         let media_title = rest
             .rsplit_once(" (")
@@ -3002,30 +3215,31 @@ async fn retry_job(
             .into_iter()
             .find(|m| m.title == media_title)
             .ok_or_else(|| AppError::NotFound(format!("媒体库中未找到《{media_title}》")))?;
-        let Json(res) = auto_grab_subtitles(
-            State(state),
-            Json(AutoGrabSubtitlesInput {
+        let res = auto_grab_subtitles_with_job(
+            state,
+            AutoGrabSubtitlesInput {
                 ids: Some(vec![media.id]),
                 min_score: Some(50),
                 limit: Some(1),
                 background: true,
-            }),
+            },
+            Some(id),
         )
         .await?;
         return Ok(Json(JobActionResponse {
             ok: true,
             job_id: res.job_id,
-            message: format!("已重新为《{media_title}》发起后台抓字幕任务。"),
+            message: format!("已在原任务 #{id} 上重新为《{media_title}》抓取字幕。"),
         }));
     }
 
-    // 5. Jellyfin sync
+    // 5. Jellyfin sync -> restart same job_id in place
     if job.title.starts_with("同步 Jellyfin") {
-        let Json(res) = sync_jellyfin_library(State(state)).await?;
+        let res = sync_jellyfin_library_with_job(state, Some(id)).await?;
         return Ok(Json(JobActionResponse {
             ok: true,
-            job_id: None,
-            message: format!("已重新同步 Jellyfin（共 {} 部媒体）。", res.total_synced),
+            job_id: Some(id),
+            message: format!("任务 #{id} 重试完成：已同步 {} 部媒体。", res.total_synced),
         }));
     }
 
@@ -3041,11 +3255,20 @@ async fn retry_job(
 /// 5) Auto-grab missing subtitles (with 3-zone LLM review)  6) LLM bilingual ASS fallback (1 item/cycle)
 #[utoipa::path(post, path = "/api/autopilot/run", responses((status = 200, body = AutopilotRunResponse)))]
 async fn run_autopilot(State(state): State<AppState>) -> AppResult<Json<AutopilotRunResponse>> {
-    let job_id = state
-        .db
-        .start_job("organize", "全自动巡检 (Autopilot)")
-        .await
-        .ok();
+    Ok(Json(run_autopilot_with_job(state, None).await?))
+}
+
+async fn run_autopilot_with_job(
+    state: AppState,
+    reuse_job_id: Option<i64>,
+) -> AppResult<AutopilotRunResponse> {
+    let job_id = acquire_or_reset_job(
+        &state.db,
+        reuse_job_id,
+        "organize",
+        "全自动巡检 (Autopilot)",
+    )
+    .await;
 
     let state_bg = state.clone();
     let child_pid = Arc::new(AtomicU32::new(0));
@@ -3059,10 +3282,10 @@ async fn run_autopilot(State(state): State<AppState>) -> AppResult<Json<Autopilo
         state.jobs.register(jid, handle.abort_handle(), child_pid);
     }
 
-    Ok(Json(AutopilotRunResponse {
+    Ok(AutopilotRunResponse {
         job_id,
         message: "已启动后台全自动巡检，可在「任务中心」查看实时进度。".to_string(),
-    }))
+    })
 }
 
 async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
@@ -3464,7 +3687,20 @@ async fn list_jellyfin_libraries(
 async fn sync_jellyfin_library(
     State(state): State<AppState>,
 ) -> AppResult<Json<JellyfinSyncResponse>> {
-    let job_id = state.db.start_job("sync", "同步 Jellyfin 已有媒体库").await.ok();
+    Ok(Json(sync_jellyfin_library_with_job(state, None).await?))
+}
+
+async fn sync_jellyfin_library_with_job(
+    state: AppState,
+    reuse_job_id: Option<i64>,
+) -> AppResult<JellyfinSyncResponse> {
+    let job_id = acquire_or_reset_job(
+        &state.db,
+        reuse_job_id,
+        "sync",
+        "同步 Jellyfin 已有媒体库",
+    )
+    .await;
     let settings = state.db.get_app_settings(&state.config).await?;
     if let Some(jid) = job_id {
         let _ = state
@@ -3642,13 +3878,17 @@ async fn sync_jellyfin_library(
             .await;
     }
 
-    Ok(Json(JellyfinSyncResponse {
+    if let Ok(mut guard) = state.disk_stats_cache.lock() {
+        *guard = None;
+    }
+
+    Ok(JellyfinSyncResponse {
         total_synced: items.len(),
         movies,
         series,
         missing_subtitles,
         needs_rename,
-    }))
+    })
 }
 
 fn collect_sibling_subtitle_moves(
@@ -3897,6 +4137,9 @@ async fn rename_media(
                 moves.first().map(|m| m.from.as_str()).unwrap_or("")
             )
         } else if moves.is_empty() {
+            if !media.naming_compliant {
+                let _ = state.db.mark_media_renamed(id, &target_str).await;
+            }
             if skipped > 0 {
                 format!("无可自动重命名的文件（已安全跳过 {skipped} 个无法解析集数的文件）")
             } else {
@@ -3933,6 +4176,9 @@ async fn rename_media(
     });
     execute_rename_moves(&moves, old_dir_cleanup.as_deref())?;
     state.db.mark_media_renamed(id, &target_str).await?;
+    if let Ok(mut guard) = state.disk_stats_cache.lock() {
+        *guard = None;
+    }
 
     if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
         let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
@@ -4580,13 +4826,23 @@ async fn auto_grab_subtitles(
     State(state): State<AppState>,
     Json(input): Json<AutoGrabSubtitlesInput>,
 ) -> AppResult<Json<AutoGrabSubtitlesResponse>> {
+    Ok(Json(auto_grab_subtitles_with_job(state, input, None).await?))
+}
+
+async fn auto_grab_subtitles_with_job(
+    state: AppState,
+    input: AutoGrabSubtitlesInput,
+    reuse_job_id: Option<i64>,
+) -> AppResult<AutoGrabSubtitlesResponse> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let min_score = input.min_score.unwrap_or(settings.subtitles.min_auto_score);
-    let job_id = state
-        .db
-        .start_job("subtitle", &format!("自动抓取缺失字幕 (≥{min_score}分)"))
-        .await
-        .ok();
+    let job_id = acquire_or_reset_job(
+        &state.db,
+        reuse_job_id,
+        "subtitle",
+        &format!("自动抓取缺失字幕 (≥{min_score}分)"),
+    )
+    .await;
 
     if input.background {
         let state_bg = state.clone();
@@ -4600,7 +4856,7 @@ async fn auto_grab_subtitles(
         if let Some(jid) = job_id {
             state.jobs.register(jid, handle.abort_handle(), child_pid);
         }
-        return Ok(Json(AutoGrabSubtitlesResponse {
+        return Ok(AutoGrabSubtitlesResponse {
             job_id,
             started_in_background: true,
             min_score,
@@ -4609,11 +4865,10 @@ async fn auto_grab_subtitles(
             skipped: 0,
             failed: 0,
             items: vec![],
-        }));
+        });
     }
 
-    let res = execute_auto_grab_subtitles(state, input, job_id).await?;
-    Ok(Json(res))
+    execute_auto_grab_subtitles(state, input, job_id).await
 }
 
 async fn execute_auto_grab_subtitles(
@@ -5251,6 +5506,14 @@ async fn translate_subtitle(
     State(state): State<AppState>,
     Json(input): Json<TranslateSubtitleInput>,
 ) -> AppResult<Json<TranslateSubtitleResponse>> {
+    Ok(Json(translate_subtitle_with_job(state, input, None).await?))
+}
+
+async fn translate_subtitle_with_job(
+    state: AppState,
+    input: TranslateSubtitleInput,
+    reuse_job_id: Option<i64>,
+) -> AppResult<TranslateSubtitleResponse> {
     let media = state
         .db
         .get_media(input.media_id)
@@ -5299,9 +5562,9 @@ async fn translate_subtitle(
     if let Ok(jobs) = state.db.list_jobs(30).await {
         if let Some(existing) = jobs
             .into_iter()
-            .find(|j| j.status == "running" && j.title == job_title)
+            .find(|j| j.status == "running" && j.title == job_title && Some(j.id) != reuse_job_id)
         {
-            return Ok(Json(TranslateSubtitleResponse {
+            return Ok(TranslateSubtitleResponse {
                 job_id: Some(existing.id),
                 saved_path: saved_str,
                 cue_count: 0,
@@ -5309,11 +5572,11 @@ async fn translate_subtitle(
                     "《{}》已在后台翻译中（任务 #{}），无需重复点击，可前往「任务中心」查看实时进度。",
                     media.title, existing.id
                 ),
-            }));
+            });
         }
     }
 
-    let job_id = state.db.start_job("subtitle", &job_title).await.ok();
+    let job_id = acquire_or_reset_job(&state.db, reuse_job_id, "subtitle", &job_title).await;
 
     let state_bg = state.clone();
     let media_title = media.title.clone();
@@ -5533,12 +5796,12 @@ async fn translate_subtitle(
         state.jobs.register(jid, handle.abort_handle(), child_pid);
     }
 
-    Ok(Json(TranslateSubtitleResponse {
+    Ok(TranslateSubtitleResponse {
         job_id,
         saved_path: saved_str,
         cue_count: 0,
         message: "已启动后台 LLM 双语翻译任务，可到「任务中心」查看实时批次进度。".to_string(),
-    }))
+    })
 }
 
 fn find_video_in_dir(dir: &std::path::Path, episode: Option<i32>) -> Option<PathBuf> {

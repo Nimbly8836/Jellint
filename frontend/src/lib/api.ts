@@ -323,6 +323,13 @@ export interface CleanupFilesResponse {
   message: string
 }
 
+export interface DeleteMediaResponse {
+  ok: boolean
+  deleted_records: number
+  deleted_files: number
+  message: string
+}
+
 export interface RenameMoveItem {
   from: string
   to: string
@@ -701,6 +708,16 @@ export const api = {
   searchReleases: (q: string) =>
     request<ReleaseCandidate[]>(`/api/search/releases?q=${encodeURIComponent(q)}`),
   listMedia: () => request<MediaItem[]>("/api/media"),
+  deleteMedia: (id: number, deleteFiles = false) =>
+    request<DeleteMediaResponse>(
+      `/api/media/${id}?delete_files=${deleteFiles ? "true" : "false"}`,
+      { method: "DELETE" }
+    ),
+  batchDeleteMedia: (ids: number[], deleteFiles = false) =>
+    request<DeleteMediaResponse>("/api/media/batch-delete", {
+      method: "POST",
+      body: JSON.stringify({ ids, delete_files: deleteFiles }),
+    }),
   getMediaFiles: (id: number) => request<MediaFilesResponse>(`/api/media/${id}/files`),
   reviewMediaFiles: (id: number) =>
     request<LlmReviewVerdict>(`/api/media/${id}/review`, { method: "POST" }),

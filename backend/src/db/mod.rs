@@ -647,6 +647,48 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn delete_media(&self, id: i64) -> AppResult<bool> {
+        // Detach/clean foreign references first so deletion never fails on FK constraints
+        sqlx::query("DELETE FROM requests WHERE media_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("UPDATE download_tasks SET media_id = NULL WHERE media_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("UPDATE unmatched_files SET suggested_media_id = NULL WHERE suggested_media_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        let res = sqlx::query("DELETE FROM media_items WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn reset_job_for_retry(&self, id: i64, summary: &str) -> AppResult<bool> {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let fresh_log = format!("[{ts}] ↻ 重新开始任务 #{id}：{summary}");
+        let res = sqlx::query(
+            "UPDATE activity_jobs
+             SET status = 'running',
+                 progress = 0.0,
+                 summary = ?,
+                 error_message = NULL,
+                 logs = ?,
+                 updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(summary)
+        .bind(fresh_log)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn delete_job(&self, id: i64) -> AppResult<bool> {
         let res = sqlx::query("DELETE FROM activity_jobs WHERE id = ?")
             .bind(id)

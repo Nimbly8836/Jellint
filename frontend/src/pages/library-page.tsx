@@ -309,6 +309,8 @@ export function LibraryPage() {
   const [previewView, setPreviewView] = useState<"compare" | "raw">("compare")
   const [previewPage, setPreviewPage] = useState(1)
   const [submittedTranslateIds, setSubmittedTranslateIds] = useState<number[]>([])
+  const [deleteTargets, setDeleteTargets] = useState<MediaItem[] | null>(null)
+  const [deleteFilesOnDisk, setDeleteFilesOnDisk] = useState(false)
   const queryClient = useQueryClient()
 
   const runningTasksQuery = useQuery({
@@ -466,12 +468,47 @@ export function LibraryPage() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
       queryClient.invalidateQueries({ queryKey: ["discover"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       setBanner({
         ok: true,
         text: `已从 Jellyfin 同步 ${res.total_synced} 部作品（电影 ${res.movies} / 剧集 ${res.series}），其中缺中字 ${res.missing_subtitles} 部、建议规范命名 ${res.needs_rename} 部。`,
       })
     },
     onError: (err) => setBanner({ ok: false, text: `Jellyfin 同步失败：${err.message}` }),
+  })
+
+  const deleteMediaMutation = useMutation({
+    mutationFn: async ({
+      targets,
+      deleteFiles,
+    }: {
+      targets: MediaItem[]
+      deleteFiles: boolean
+    }) => {
+      if (targets.length === 1) {
+        return api.deleteMedia(targets[0].id, deleteFiles)
+      }
+      return api.batchDeleteMedia(
+        targets.map((t) => t.id),
+        deleteFiles
+      )
+    },
+    onSuccess: (res, vars) => {
+      const removedIds = new Set(vars.targets.map((t) => t.id))
+      setSelectedIds((prev) => prev.filter((id) => !removedIds.has(id)))
+      if (inspectMediaId !== null && removedIds.has(inspectMediaId)) {
+        setInspectMediaId(null)
+      }
+      setDeleteTargets(null)
+      setDeleteFilesOnDisk(false)
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      queryClient.invalidateQueries({ queryKey: ["requests"] })
+      queryClient.invalidateQueries({ queryKey: ["discover"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) =>
+      setBanner({ ok: false, text: `删除媒体失败：${err.message}` }),
   })
 
   const previewRenameMutation = useMutation({
@@ -487,6 +524,7 @@ export function LibraryPage() {
     mutationFn: (item: MediaItem) => api.renameMedia(item.id, false),
     onSuccess: (res, item) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       setSelectedIds((prev) => prev.filter((id) => id !== item.id))
       setRenameTarget(null)
       setRenamePreview(null)
@@ -505,6 +543,7 @@ export function LibraryPage() {
     mutationFn: (ids: number[]) => api.batchRenameMedia(ids, false),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       // Keep the dialog open and switch it into the execution result report!
       setBatchPreview(res)
       setSelectedIds([])
@@ -781,6 +820,21 @@ export function LibraryPage() {
                     ? "正在生成批量预览..."
                     : `批量预览并整理 (${selectedIds.length})`}
                 </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={selectedIds.length === 0 || deleteMediaMutation.isPending}
+                  onClick={() => {
+                    const targets = allMedia.filter((m) => selectedSet.has(m.id))
+                    if (targets.length > 0) {
+                      setDeleteFilesOnDisk(false)
+                      setDeleteTargets(targets)
+                    }
+                  }}
+                >
+                  <Trash2 data-icon="inline-start" />
+                  批量删除 ({selectedIds.length})
+                </Button>
               </div>
             </CardContent>
           </Card>
@@ -891,7 +945,7 @@ export function LibraryPage() {
                             <Subtitles data-icon="inline-start" />
                             搜字幕
                           </Button>
-                          {m.library_path && (!m.naming_compliant || m.media_type === "tv") && (
+                          {m.library_path && !m.naming_compliant && (
                             <Button
                               size="sm"
                               variant="secondary"
@@ -902,6 +956,18 @@ export function LibraryPage() {
                               {m.media_type === "tv" ? "整理剧集" : "预览整理"}
                             </Button>
                           )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`删除 ${m.title}`}
+                            onClick={() => {
+                              setDeleteFilesOnDisk(false)
+                              setDeleteTargets([m])
+                            }}
+                          >
+                            <Trash2 data-icon="inline-start" />
+                            删除
+                          </Button>
                         </div>
                       </div>
                     ))}
@@ -1006,7 +1072,7 @@ export function LibraryPage() {
                                   <Subtitles data-icon="inline-start" />
                                   搜字幕
                                 </Button>
-                                {m.library_path && (!m.naming_compliant || m.media_type === "tv") && (
+                                {m.library_path && !m.naming_compliant && (
                                   <Button
                                     size="sm"
                                     variant="secondary"
@@ -1017,6 +1083,18 @@ export function LibraryPage() {
                                     {m.media_type === "tv" ? "整理剧集文件" : "预览整理"}
                                   </Button>
                                 )}
+                                <Button
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  aria-label={`删除 ${m.title}`}
+                                  title="删除该媒体记录（可选清理磁盘空目录）"
+                                  onClick={() => {
+                                    setDeleteFilesOnDisk(false)
+                                    setDeleteTargets([m])
+                                  }}
+                                >
+                                  <Trash2 />
+                                </Button>
                               </div>
                             </TableCell>
                           </TableRow>
@@ -1729,6 +1807,36 @@ export function LibraryPage() {
           ) : null}
 
           <DialogFooter className="flex flex-wrap gap-2">
+            {inspectMediaId !== null && (() => {
+              const targetItem = allMedia.find((x) => x.id === inspectMediaId)
+              if (!targetItem) return null
+              return (
+                <>
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setDeleteFilesOnDisk(
+                        (inspectFilesQuery.data?.files.length ?? 0) === 0
+                      )
+                      setDeleteTargets([targetItem])
+                    }}
+                  >
+                    <Trash2 data-icon="inline-start" />
+                    删除此媒体
+                  </Button>
+                  {targetItem.library_path && (
+                    <Button
+                      variant="outline"
+                      disabled={previewRenameMutation.isPending}
+                      onClick={() => previewRenameMutation.mutate(targetItem)}
+                    >
+                      <Wand2 data-icon="inline-start" />
+                      检查 / 整理命名
+                    </Button>
+                  )}
+                </>
+              )
+            })()}
             {inspectMediaId !== null && inspectFilesQuery.data?.exists && (
               <Button
                 variant="secondary"
@@ -1750,6 +1858,103 @@ export function LibraryPage() {
               关闭
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Media Confirmation Dialog */}
+      <Dialog
+        open={deleteTargets !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleteTargets(null)
+            setDeleteFilesOnDisk(false)
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          {deleteTargets && (
+            <>
+              <DialogHeader>
+                <DialogTitle>
+                  {deleteTargets.length === 1
+                    ? `删除媒体：${deleteTargets[0].title}`
+                    : `批量删除 ${deleteTargets.length} 条媒体记录`}
+                </DialogTitle>
+                <DialogDescription>
+                  默认仅从 Jellint 数据库中移除记录（不影响磁盘文件）；如需顺带清理空目录或本地文件，可勾选下方选项。
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="flex flex-col gap-3">
+                <ScrollArea className="max-h-40 rounded-xl border border-border/70 bg-background/45 p-2.5">
+                  <div className="flex flex-col gap-1.5 text-xs">
+                    {deleteTargets.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex flex-col gap-0.5 rounded-lg border border-border/60 bg-card/70 px-2.5 py-1.5"
+                      >
+                        <span className="font-medium">
+                          {item.title} {item.year ? `(${item.year})` : ""}
+                        </span>
+                        <span className="truncate font-mono text-[11px] text-muted-foreground">
+                          {item.library_path || "（无本地路径 — 空记录）"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </ScrollArea>
+
+                {deleteTargets.some((t) => Boolean(t.library_path)) && (
+                  <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/8 p-3 text-xs">
+                    <Checkbox
+                      checked={deleteFilesOnDisk}
+                      onCheckedChange={(checked) =>
+                        setDeleteFilesOnDisk(Boolean(checked))
+                      }
+                      className="mt-0.5"
+                    />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="font-medium text-foreground">
+                        同时删除磁盘上的本地文件 / 空目录
+                      </span>
+                      <span className="text-muted-foreground">
+                        仅删除位于已配置媒体库根目录下的子路径（此操作不可撤销，适合清理空文件夹或废弃影片）。
+                      </span>
+                    </div>
+                  </label>
+                )}
+              </div>
+
+              <DialogFooter>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setDeleteTargets(null)
+                    setDeleteFilesOnDisk(false)
+                  }}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="destructive"
+                  disabled={deleteMediaMutation.isPending}
+                  onClick={() =>
+                    deleteMediaMutation.mutate({
+                      targets: deleteTargets,
+                      deleteFiles: deleteFilesOnDisk,
+                    })
+                  }
+                >
+                  <Trash2 data-icon="inline-start" />
+                  {deleteMediaMutation.isPending
+                    ? "正在删除..."
+                    : deleteFilesOnDisk
+                      ? "确认移除并清理磁盘"
+                      : "确认仅移除记录"}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
         </DialogContent>
       </Dialog>
 
