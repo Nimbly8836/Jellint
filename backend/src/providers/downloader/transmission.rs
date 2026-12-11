@@ -162,49 +162,121 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn sanitize_url_for_log(raw: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("key") || kl.contains("token") || kl.contains("secret") || kl.contains("pass") {
+                (k.into_owned(), "***".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if !pairs.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
 /// Resolves Prowlarr/Jackett HTTP download URLs before sending to Transmission:
+/// - Uses a generous 45s timeout + 1 automatic retry for slow upstream trackers / FlareSolverr.
 /// - Follows HTTP 301/302 redirects cleanly; if it lands on a `magnet:` URI, returns `Ok((Some(magnet), None))`.
 /// - If it returns raw `.torrent` bytes, returns `Ok((None, Some(base64_metainfo)))`.
 async fn resolve_http_torrent_url(url: &str) -> AppResult<(Option<String>, Option<String>)> {
     let no_redirect = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(45))
         .build()?;
 
-    let mut current = url.to_string();
-    for _ in 0..6 {
-        let resp = no_redirect.get(&current).send().await?;
-        let status = resp.status();
-        if status.is_redirection() {
-            if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
-                if loc.starts_with("magnet:") {
-                    return Ok((Some(loc.to_string()), None));
-                }
-                if loc.starts_with("http://") || loc.starts_with("https://") {
-                    current = loc.to_string();
-                } else if let Ok(base) = reqwest::Url::parse(&current) {
-                    if let Ok(joined) = base.join(loc) {
-                        current = joined.to_string();
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        }
+        let mut current = url.to_string();
+        let mut retryable = false;
+
+        for _ in 0..6 {
+            let resp = match no_redirect.get(&current).send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    let safe = sanitize_url_for_log(&current);
+                    if err.is_timeout() {
+                        last_err = format!("拉取种子文件超时（45s，上游站点响应过慢）：{safe}");
+                        retryable = true;
+                    } else if err.is_connect() {
+                        last_err = format!("无法连接索引源下载种子：{safe}");
+                        retryable = true;
+                    } else {
+                        last_err = format!("拉取种子网络异常（{err}）：{safe}");
+                        retryable = true;
                     }
+                    break;
                 }
-                continue;
+            };
+
+            let status = resp.status();
+            if status.is_redirection() {
+                if let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if loc.starts_with("magnet:") {
+                        return Ok((Some(loc.to_string()), None));
+                    }
+                    if loc.starts_with("http://") || loc.starts_with("https://") {
+                        current = loc.to_string();
+                    } else if let Ok(base) = reqwest::Url::parse(&current) {
+                        if let Ok(joined) = base.join(loc) {
+                            current = joined.to_string();
+                        }
+                    }
+                    continue;
+                }
             }
+
+            if !status.is_success() {
+                let safe = sanitize_url_for_log(&current);
+                last_err = format!("获取种子文件失败 (HTTP {status})：{safe}");
+                retryable = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+                break;
+            }
+
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(err) => {
+                    last_err = format!("读取种子文件内容超时/中断：{err}");
+                    retryable = true;
+                    break;
+                }
+            };
+            if bytes.is_empty() {
+                last_err = "下载到的种子文件为空".into();
+                break;
+            }
+            return Ok((None, Some(encode_base64(&bytes))));
         }
 
-        if !status.is_success() {
-            return Err(AppError::Upstream(format!(
-                "获取种子文件失败 (HTTP {status}): {current}"
-            )));
+        if !retryable {
+            break;
         }
-
-        let bytes = resp.bytes().await?;
-        if bytes.is_empty() {
-            return Err(AppError::Upstream("下载到的种子文件为空".into()));
-        }
-        return Ok((None, Some(encode_base64(&bytes))));
     }
 
-    Err(AppError::Upstream("种子链接重定向次数过多".into()))
+    Err(AppError::Upstream(if last_err.is_empty() {
+        "种子链接重定向次数过多".into()
+    } else {
+        last_err
+    }))
 }
 
 #[async_trait]

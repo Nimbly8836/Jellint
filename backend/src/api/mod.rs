@@ -2611,11 +2611,22 @@ async fn retry_request_search(
 }
 
 async fn fulfill_request_in_background(state: AppState, request_id: i64, media: MediaItem) {
-    let job_id = state
-        .db
-        .start_job("download", &format!("请求自动搜种：{}", media.title))
-        .await
-        .ok();
+    fulfill_request_in_background_with_job(state, request_id, media, None).await;
+}
+
+async fn fulfill_request_in_background_with_job(
+    state: AppState,
+    request_id: i64,
+    media: MediaItem,
+    reuse_job_id: Option<i64>,
+) {
+    let job_id = acquire_or_reset_job(
+        &state.db,
+        reuse_job_id,
+        "download",
+        &format!("请求自动搜种：{}", media.title),
+    )
+    .await;
 
     let indexers: Vec<_> = state
         .db
@@ -2730,6 +2741,8 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
     gray_candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
 
     let total_found = all_candidates.len() + gray_candidates.len();
+    let backup_candidates: Vec<ReleaseCandidate> =
+        all_candidates.iter().skip(1).take(2).cloned().collect();
     let mut llm_review_note: Option<String> = None;
 
     let best = if let Some(high_conf) = all_candidates.into_iter().next() {
@@ -2844,23 +2857,8 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
         return;
     };
 
-    if let Some(jid) = job_id {
-        let _ = state
-            .db
-            .update_job_step(
-                jid,
-                0.75,
-                &format!("命中种子（{}分），正在推送 Transmission...", candidate.score),
-                &format!(
-                    "从 {} 个候选中选中最高分（{}分，做种 {}）：{}",
-                    total_found,
-                    candidate.score,
-                    candidate.seeders.unwrap_or(0),
-                    candidate.title
-                ),
-            )
-            .await;
-    }
+    let mut push_candidates = vec![candidate];
+    push_candidates.extend(backup_candidates);
 
     let settings = match state.db.get_app_settings(&state.config).await {
         Ok(s) => s,
@@ -2878,54 +2876,96 @@ async fn fulfill_request_in_background(state: AppState, request_id: i64, media: 
     };
 
     let client = TransmissionClient::new(state.http.clone(), settings.transmission);
-    match client
-        .add_torrent(AddTorrentRequest {
-            filename_or_magnet: candidate.download_url.clone(),
-            download_dir: None,
-            labels: vec!["jellint".to_string()],
-        })
-        .await
-    {
-        Ok(added) => {
+    let mut last_push_err = String::new();
+    let total_try = push_candidates.len();
+
+    for (idx, cand) in push_candidates.into_iter().enumerate() {
+        if let Some(jid) = job_id {
             let _ = state
                 .db
-                .record_download(
-                    &added.hash,
-                    client.kind(),
-                    Some(media.id),
-                    candidate.parsed.season.map(i64::from),
-                    candidate.parsed.episode.map(i64::from),
-                    &candidate.title,
-                    Some(&candidate.download_url),
+                .update_job_step(
+                    jid,
+                    0.75 + (idx as f64) * 0.06,
+                    &format!(
+                        "正在推送候选 {}/{total_try}（{}分）至 Transmission...",
+                        idx + 1,
+                        cand.score
+                    ),
+                    &format!(
+                        "从 {} 个候选中尝试第 {}/{total_try} 个（{}分，做种 {}）：{}",
+                        total_found,
+                        idx + 1,
+                        cand.score,
+                        cand.seeders.unwrap_or(0),
+                        cand.title
+                    ),
                 )
                 .await;
-            let note = format!(
-                "已推送至 Transmission：{}（{}分 · 做种 {}）",
-                candidate.title,
-                candidate.score,
-                candidate.seeders.unwrap_or(0)
-            );
-            let _ = state
-                .db
-                .update_request_status(request_id, "downloading", Some(&note))
-                .await;
-            if let Some(jid) = job_id {
+        }
+
+        match client
+            .add_torrent(AddTorrentRequest {
+                filename_or_magnet: cand.download_url.clone(),
+                download_dir: None,
+                labels: vec!["jellint".to_string()],
+            })
+            .await
+        {
+            Ok(added) => {
                 let _ = state
                     .db
-                    .finish_job(jid, "completed", Some(&note), None)
+                    .record_download(
+                        &added.hash,
+                        client.kind(),
+                        Some(media.id),
+                        cand.parsed.season.map(i64::from),
+                        cand.parsed.episode.map(i64::from),
+                        &cand.title,
+                        Some(&cand.download_url),
+                    )
                     .await;
+                let note = format!(
+                    "已推送至 Transmission：{}（{}分 · 做种 {}）",
+                    cand.title,
+                    cand.score,
+                    cand.seeders.unwrap_or(0)
+                );
+                let _ = state
+                    .db
+                    .update_request_status(request_id, "downloading", Some(&note))
+                    .await;
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .finish_job(jid, "completed", Some(&note), None)
+                        .await;
+                }
+                return;
+            }
+            Err(err) => {
+                last_push_err = err.to_string();
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .update_job_step(
+                            jid,
+                            0.78 + (idx as f64) * 0.06,
+                            &format!("候选 {} 推送失败，切换下一备选...", idx + 1),
+                            &format!("候选 {} 失败：{last_push_err}", idx + 1),
+                        )
+                        .await;
+                }
             }
         }
-        Err(err) => {
-            let note = format!("已搜到 {total_found} 个种子，但推送 Transmission 失败：{err}");
-            let _ = state
-                .db
-                .update_request_status(request_id, "failed", Some(&note))
-                .await;
-            if let Some(jid) = job_id {
-                let _ = state.db.finish_job(jid, "failed", None, Some(&note)).await;
-            }
-        }
+    }
+
+    let note = format!("已搜到 {total_found} 个种子，尝试前 {total_try} 个均推送失败：{last_push_err}");
+    let _ = state
+        .db
+        .update_request_status(request_id, "failed", Some(&note))
+        .await;
+    if let Some(jid) = job_id {
+        let _ = state.db.finish_job(jid, "failed", None, Some(&note)).await;
     }
 }
 
@@ -3240,6 +3280,33 @@ async fn retry_job(
             ok: true,
             job_id: Some(id),
             message: format!("任务 #{id} 重试完成：已同步 {} 部媒体。", res.total_synced),
+        }));
+    }
+
+    // 6. Request auto-search -> restart same job_id in place
+    if let Some(media_title) = job.title.strip_prefix("请求自动搜种：") {
+        let all_media = state.db.list_media().await?;
+        let media = all_media
+            .into_iter()
+            .find(|m| m.title == media_title.trim())
+            .ok_or_else(|| AppError::NotFound(format!("媒体库中未找到《{media_title}》")))?;
+        let requests = state.db.list_requests().await?;
+        let req = requests
+            .into_iter()
+            .find(|r| r.media_id == media.id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到《{media_title}》的请求记录")))?;
+        state
+            .db
+            .update_request_status(req.id, "searching", Some("正在重新向索引源搜种..."))
+            .await?;
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            fulfill_request_in_background_with_job(state_bg, req.id, media, Some(id)).await;
+        });
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: Some(id),
+            message: format!("已在原任务 #{id} 上重新开始搜种并推送《{media_title}》。"),
         }));
     }
 
