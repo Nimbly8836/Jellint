@@ -420,7 +420,7 @@ pub async fn organize_download_task(
         let note = format!("下载完成并已{mode_label}入库（{organized_count} 个文件）");
         let _ = sqlx::query(
             "UPDATE requests SET status = 'completed', note = ?, updated_at = datetime('now')
-             WHERE media_id = ? AND status IN ('downloading', 'searching', 'approved', 'pending')",
+             WHERE media_id = ? AND status IN ('downloading', 'searching', 'approved', 'pending', 'failed', 'no_results')",
         )
         .bind(&note)
         .bind(media.id)
