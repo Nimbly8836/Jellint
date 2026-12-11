@@ -361,6 +361,58 @@ pub fn normalize_lang_tag(lang: &str) -> &'static str {
     }
 }
 
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        || ('\u{3040}'..='\u{30FF}').contains(&c)
+        || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+}
+
+fn is_title_word_char(c: char) -> bool {
+    c.is_alphanumeric() || is_cjk_char(c)
+}
+
+fn is_title_letter_or_cjk(c: char) -> bool {
+    c.is_alphabetic() || is_cjk_char(c)
+}
+
+/// Checks if `needle` appears in `haystack` with proper left/right title boundaries:
+/// - Left boundary: start of string OR non-word delimiter (e.g. `[`, `【`, `/`, space, `.`, `-`, `_`).
+/// - Right boundary: end of string OR non-letter/non-CJK char (so `尸鬼01`, `尸鬼]`, `尸鬼 ` pass,
+///   while `东京食尸鬼` or `Sherlock` for `Her` are strictly rejected!).
+fn has_bounded_phrase_match(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() || haystack_lower.is_empty() {
+        return false;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = haystack_lower[search_from..].find(needle_lower) {
+        let start = search_from + rel_idx;
+        let end = start + needle_lower.len();
+        let left_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_title_word_char(c));
+        let right_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_title_letter_or_cjk(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        // Advance safely by one char
+        let step = haystack_lower[start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        search_from = start + step;
+    }
+    false
+}
+
+/// Evaluates how well a release/subtitle candidate title matches a query title (0..100).
+/// Uses strict segment & word boundaries so short titles like `尸鬼` never falsely match `东京食尸鬼`
+/// and `Her` / `Up` never match `Sherlock` / `Supergirl`.
 pub fn score_title_relevance(candidate_name: &str, query_title: &str) -> i32 {
     const STOPWORDS: &[&str] = &[
         "the", "a", "an", "of", "in", "on", "to", "and", "or", "for", "is", "at", "by", "with",
@@ -369,37 +421,52 @@ pub fn score_title_relevance(candidate_name: &str, query_title: &str) -> i32 {
     let normalize = |s: &str| -> String {
         s.to_lowercase()
             .chars()
-            .filter(|c| {
-                c.is_alphanumeric()
-                    || ('\u{4E00}'..='\u{9FFF}').contains(c)
-                    || ('\u{3040}'..='\u{30FF}').contains(c)
-            })
+            .filter(|c| is_title_word_char(*c))
             .collect()
     };
 
+    let cand_lower = candidate_name.to_lowercase();
+    let query_trimmed = query_title.trim().to_lowercase();
     let cand_norm = normalize(candidate_name);
     let query_norm = normalize(query_title);
     if query_norm.is_empty() || cand_norm.is_empty() {
         return 0;
     }
 
-    // Exact normalized substring match (e.g. "龙猫" in "【龙猫】My Neighbor Totoro")
-    if cand_norm.contains(&query_norm) {
-        return 90;
+    let query_chars = query_norm.chars().count();
+
+    // 1. Exact delimited segment match (e.g. "[尸鬼]", "【龙猫】", "[Shiki / 尸鬼]")
+    let has_exact_segment = candidate_name
+        .split(|c: char| {
+            matches!(
+                c,
+                '[' | ']' | '【' | '】' | '(' | ')' | '（' | '）' | '/' | '|' | '「' | '」' | '《' | '》'
+            )
+        })
+        .map(|seg| normalize(seg))
+        .any(|seg| !seg.is_empty() && seg == query_norm);
+    if has_exact_segment {
+        return 92;
     }
 
-    // Word-level token overlap ignoring common English stopwords
-    let tokens: Vec<String> = query_title
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2 && !STOPWORDS.contains(w))
+    // 2. Boundary-respecting phrase match (e.g. "尸鬼 01-22", "My Neighbor Totoro (1988)")
+    if has_bounded_phrase_match(&cand_lower, &query_trimmed)
+        || (query_norm != query_trimmed && has_bounded_phrase_match(&cand_lower, &query_norm))
+    {
+        return if query_chars <= 2 { 85 } else { 90 };
+    }
+
+    // 3. Space/punctuation-insensitive match for multi-word English titles (e.g. "My.Neighbor.Totoro")
+    let tokens: Vec<String> = query_trimmed
+        .split(|c: char| !is_title_word_char(c))
+        .filter(|w| w.chars().count() >= 2 && !STOPWORDS.contains(w))
         .map(ToString::to_string)
         .collect();
 
-    if !tokens.is_empty() {
+    if tokens.len() >= 2 {
         let matched = tokens
             .iter()
-            .filter(|t| cand_norm.contains(t.as_str()))
+            .filter(|t| has_bounded_phrase_match(&cand_lower, t.as_str()))
             .count();
         let ratio = (matched * 100) / tokens.len();
         if ratio >= 80 {
@@ -407,7 +474,12 @@ pub fn score_title_relevance(candidate_name: &str, query_title: &str) -> i32 {
         }
     }
 
-    15
+    // 4. Unbounded substring match ONLY for long titles (>= 5 chars) -> Gray Zone (never auto-accept short titles!)
+    if query_chars >= 5 && cand_norm.contains(&query_norm) {
+        return 68;
+    }
+
+    10
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,5 +1839,25 @@ mod tests {
             let s = String::from_utf8_lossy(&converted);
             assert!(s.contains("繁体字幕测试"), "got: {s}");
         }
+    }
+
+    #[test]
+    fn title_relevance_enforces_boundaries_and_rejects_tokyo_ghoul_for_shiki() {
+        // Must strictly reject Tokyo Ghoul ("东京食尸鬼") when searching for "尸鬼"
+        assert!(
+            score_title_relevance(
+                "【动漫国字幕组】[东京喰种√A / 东京食尸鬼√A][01-12][BDRip][1080P][MP4]",
+                "尸鬼"
+            ) <= 20
+        );
+        // Must reject partial English word collisions
+        assert!(score_title_relevance("Supergirl.S01E01.1080p.WEB-DL", "Up") <= 20);
+        assert!(score_title_relevance("Sherlock.S01E01.1080p.BluRay", "Her") <= 20);
+
+        // Must accept genuine delimited matches
+        assert!(score_title_relevance("[ANK-Raws] Shiki / 尸鬼 (BDrip 1920x1080)", "尸鬼") >= 85);
+        assert!(score_title_relevance("【龙猫】My Neighbor Totoro (1988)", "龙猫") >= 85);
+        assert!(score_title_relevance("Chernobyl - S01 (2019 2160p DV HDR)", "Chernobyl") >= 85);
+        assert!(score_title_relevance("My.Neighbor.Totoro.1988.1080p.BluRay", "My Neighbor Totoro") >= 85);
     }
 }

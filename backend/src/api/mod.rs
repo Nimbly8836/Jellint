@@ -2712,11 +2712,19 @@ async fn fulfill_request_in_background_with_job(
                             .max()
                             .unwrap_or(0);
                         let quality = score_candidate(item, &rules);
-                        // Combine title relevance + quality into a 0..100 confidence score
-                        if quality < 0 {
-                            item.score = quality;
+                        // Combine title relevance + quality + year check into a 0..100 confidence score
+                        if quality < 0 || rel < 45 {
+                            item.score = -1;
                         } else {
-                            let combined = (rel + (quality / 4).min(15)).min(100);
+                            let mut combined = (rel + (quality / 4).min(15)).min(100);
+                            if let (Some(my), Some(cy)) = (media.year, item.parsed.year.map(i64::from)) {
+                                let diff = (my - cy).abs();
+                                if diff == 0 {
+                                    combined = (combined + 5).min(100);
+                                } else if diff >= 2 {
+                                    combined = (combined - 40).max(0);
+                                }
+                            }
                             item.score = combined;
                             match classify_score_zone(combined, min_review_score, auto_accept_score) {
                                 ScoreZone::AutoAccept => all_candidates.push(item.clone()),
