@@ -293,6 +293,7 @@ export function LibraryPage() {
 
   const [subInput, setSubInput] = useState("")
   const [subQuery, setSubQuery] = useState("")
+  const [subLang, setSubLang] = useState<"zh" | "en" | "all">("zh")
   const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
   const [renameTarget, setRenameTarget] = useState<MediaItem | null>(null)
@@ -414,8 +415,8 @@ export function LibraryPage() {
     queryFn: api.listUnmatched,
   })
   const subtitlesQuery = useQuery({
-    queryKey: ["subtitle-search", subQuery, subTarget?.tmdb_id],
-    queryFn: () => api.searchSubtitles(subQuery, subTarget?.tmdb_id),
+    queryKey: ["subtitle-search", subQuery, subTarget?.tmdb_id, subLang],
+    queryFn: () => api.searchSubtitles(subQuery, subTarget?.tmdb_id, subLang),
     enabled: subQuery.trim().length > 0,
   })
 
@@ -427,9 +428,15 @@ export function LibraryPage() {
       download_url: string
       filename: string
       language: string
+      auto_translate?: boolean
     }) => api.downloadSubtitle(payload),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      if (vars.auto_translate) {
+        queryClient.invalidateQueries({ queryKey: ["tasks"] })
+        queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
+      }
       setBanner({ ok: true, text: res.message })
     },
     onError: (err) => setBanner({ ok: false, text: `下载字幕失败：${err.message}` }),
@@ -1227,7 +1234,7 @@ export function LibraryPage() {
                             ? "正在提交翻译任务..."
                             : isRunning
                               ? "后台翻译进行中..."
-                              : "LLM 翻译内封字幕 (.llm.zh-Hans.ass)"}
+                              : "LLM 翻译双语字幕（内封 / 自动搜英文）"}
                         </Button>
                         {isRunning && (
                           <Button
@@ -1255,13 +1262,39 @@ export function LibraryPage() {
             </Card>
           )}
 
-          <form onSubmit={handleSubSearch} className="flex gap-2">
+          <form onSubmit={handleSubSearch} className="flex flex-wrap gap-2">
             <Input
+              className="min-w-0 flex-1 rounded-xl bg-card/85"
               placeholder="输入中/英文片名搜索（TsukiHime + R3Sub + AnimeTosho 免 Key + OpenSubtitles + SubDL）..."
               value={subInput}
               onChange={(e) => setSubInput(e.target.value)}
             />
-            <Button type="submit" disabled={subtitlesQuery.isFetching}>
+            <Select
+              value={subLang}
+              onValueChange={(v) => setSubLang((v ?? "zh") as "zh" | "en" | "all")}
+            >
+              <SelectTrigger className="w-36 rounded-xl bg-card/85">
+                <SelectValue>
+                  {subLang === "en"
+                    ? "英文字幕（供翻译）"
+                    : subLang === "all"
+                      ? "中文 + 英文"
+                      : "中文字幕"}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem value="zh">中文字幕</SelectItem>
+                  <SelectItem value="en">英文字幕（供翻译）</SelectItem>
+                  <SelectItem value="all">中文 + 英文</SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <Button
+              type="submit"
+              className="rounded-xl"
+              disabled={subtitlesQuery.isFetching}
+            >
               <Search data-icon="inline-start" />
               {subtitlesQuery.isFetching ? "搜索中..." : "搜字幕"}
             </Button>
@@ -1303,23 +1336,49 @@ export function LibraryPage() {
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-1.5">
                             {subTarget ? (
-                              <Button
-                                size="sm"
-                                disabled={downloadSubMutation.isPending}
-                                onClick={() =>
-                                  downloadSubMutation.mutate({
-                                    media_id: subTarget.id,
-                                    provider: sub.provider,
-                                    candidate_id: sub.id,
-                                    download_url: sub.download_url,
-                                    filename: sub.filename,
-                                    language: sub.language,
-                                  })
-                                }
-                              >
-                                <Download data-icon="inline-start" />
-                                下载到媒体目录
-                              </Button>
+                              <>
+                                {/^en/i.test(sub.language) && (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    className="rounded-lg"
+                                    disabled={downloadSubMutation.isPending}
+                                    onClick={() =>
+                                      downloadSubMutation.mutate({
+                                        media_id: subTarget.id,
+                                        provider: sub.provider,
+                                        candidate_id: sub.id,
+                                        download_url: sub.download_url,
+                                        filename: sub.filename,
+                                        language: sub.language,
+                                        auto_translate: true,
+                                      })
+                                    }
+                                  >
+                                    <Sparkles data-icon="inline-start" />
+                                    下载并 LLM 翻译
+                                  </Button>
+                                )}
+                                <Button
+                                  size="sm"
+                                  variant={/^en/i.test(sub.language) ? "outline" : "default"}
+                                  className="rounded-lg"
+                                  disabled={downloadSubMutation.isPending}
+                                  onClick={() =>
+                                    downloadSubMutation.mutate({
+                                      media_id: subTarget.id,
+                                      provider: sub.provider,
+                                      candidate_id: sub.id,
+                                      download_url: sub.download_url,
+                                      filename: sub.filename,
+                                      language: sub.language,
+                                    })
+                                  }
+                                >
+                                  <Download data-icon="inline-start" />
+                                  下载到媒体目录
+                                </Button>
+                              </>
                             ) : (
                               <Button
                                 size="sm"
@@ -1347,9 +1406,22 @@ export function LibraryPage() {
                   <EmptyHeader>
                     <EmptyTitle>暂无字幕候选</EmptyTitle>
                     <EmptyDescription>
-                      从「已有媒体库」点击任意影片的「搜字幕」即可自动绑定保存目录；TsukiHime、R3Sub、AnimeTosho 均免 Key 开箱即用，电影/美剧建议在设置页填入 OpenSubtitles 或 SubDL API Key。
+                      {subQuery.trim() && subLang === "zh"
+                        ? "未搜到中文字幕，可切换为「英文字幕（供翻译）」下载并交给 LLM 翻译为双语 ASS。"
+                        : "从「已有媒体库」点击任意影片的「搜字幕」即可自动绑定保存目录；TsukiHime、R3Sub、AnimeTosho 均免 Key 开箱即用。"}
                     </EmptyDescription>
                   </EmptyHeader>
+                  {subQuery.trim() && subLang === "zh" && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="rounded-xl"
+                      onClick={() => setSubLang("en")}
+                    >
+                      <Sparkles data-icon="inline-start" />
+                      改搜英文字幕（供 LLM 翻译）
+                    </Button>
+                  )}
                 </Empty>
               )}
             </CardContent>

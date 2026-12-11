@@ -819,11 +819,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listUnmatched: () => request<UnmatchedFile[]>("/api/unmatched"),
-  searchSubtitles: (title: string, tmdbId?: number) =>
+  searchSubtitles: (
+    title: string,
+    tmdbId?: number,
+    lang: "zh" | "en" | "all" = "zh"
+  ) =>
     request<SubtitleCandidate[]>(
       `/api/subtitles/search?title=${encodeURIComponent(title)}${
         tmdbId ? `&tmdb_id=${tmdbId}` : ""
-      }`
+      }&lang=${encodeURIComponent(lang)}`
     ),
   downloadSubtitle: (payload: {
     media_id: number
@@ -833,6 +837,7 @@ export const api = {
     filename: string
     language: string
     episode?: number
+    auto_translate?: boolean
   }) =>
     request<DownloadSubtitleResponse>("/api/subtitles/download", {
       method: "POST",

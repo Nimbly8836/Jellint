@@ -64,6 +64,30 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn query_wants_languages(languages: &[String]) -> (bool, bool) {
+    if languages.is_empty() {
+        return (true, false);
+    }
+    let want_zh = languages.iter().any(|l| {
+        let lo = l.to_lowercase();
+        lo.starts_with("zh") || lo.contains("chi") || lo.contains("cn") || lo.contains("tw")
+    });
+    let want_en = languages.iter().any(|l| {
+        let lo = l.to_lowercase();
+        lo == "en" || lo.starts_with("en-") || lo == "eng" || lo == "english"
+    });
+    if !want_zh && !want_en {
+        (true, false)
+    } else {
+        (want_zh, want_en)
+    }
+}
+
+fn is_english_tsukihime_lang(lang: &str) -> bool {
+    let l = lang.trim().to_lowercase();
+    l == "en" || l == "eng" || l.starts_with("en-") || l.contains("english")
+}
+
 fn score_subtitle_entry(name: &str, preferred_episode: Option<i32>) -> Option<(i32, &'static str)> {
     let lower = name.to_lowercase();
     let ext = if lower.ends_with(".ass") {
@@ -610,19 +634,39 @@ impl SubtitleProvider for AnimeToshoProvider {
                 let track_name = info.name.unwrap_or_default();
                 let combined_lower =
                     format!("{} {} {}", lang_code, track_name, item.title).to_lowercase();
+                let (want_zh, want_en) = query_wants_languages(&query.languages);
 
-                let mut score = 40;
-                if combined_lower.contains("chi")
+                let is_zh_track = combined_lower.contains("chi")
                     || combined_lower.contains("zho")
                     || combined_lower.contains("zh")
                     || combined_lower.contains("chs")
+                    || combined_lower.contains("cht")
                     || combined_lower.contains("简")
-                {
-                    score += 50;
-                } else if combined_lower.contains("cht") || combined_lower.contains("繁") {
-                    score += 40;
-                } else if combined_lower.contains("eng") || combined_lower.contains("en") {
-                    score += 10;
+                    || combined_lower.contains("繁");
+                let is_en_track = lang_code.to_lowercase().starts_with("en")
+                    || track_name.to_lowercase().contains("eng");
+
+                if want_en && !want_zh && !is_en_track {
+                    continue;
+                }
+                if want_zh && !want_en && !is_zh_track {
+                    continue;
+                }
+
+                let rel = score_title_relevance(&item.title, &query.title);
+                if rel < 45 {
+                    continue;
+                }
+
+                let mut score = 40;
+                if is_zh_track && want_zh {
+                    if combined_lower.contains("cht") || combined_lower.contains("繁") {
+                        score += 40;
+                    } else {
+                        score += 50;
+                    }
+                } else if is_en_track && want_en {
+                    score += 45;
                 }
                 if ext == "ass" {
                     score += 10;
@@ -705,9 +749,15 @@ impl SubtitleProvider for SubDlProvider {
             return Ok(vec![]);
         }
 
+        let (want_zh, want_en) = query_wants_languages(&query.languages);
+        let subdl_langs = match (want_zh, want_en) {
+            (true, true) => "ZH,ZH_BG,EN",
+            (false, true) => "EN",
+            _ => "ZH,ZH_BG",
+        };
         let mut params: Vec<(&str, String)> = vec![
             ("api_key", self.api_key.trim().to_string()),
-            ("languages", "ZH,ZH_BG".to_string()),
+            ("languages", subdl_langs.to_string()),
             ("subs_per_page", "20".to_string()),
         ];
 
@@ -817,8 +867,14 @@ impl SubtitleProvider for OpenSubtitlesProvider {
             return Ok(vec![]);
         }
 
+        let (want_zh, want_en) = query_wants_languages(&query.languages);
+        let os_langs = match (want_zh, want_en) {
+            (true, true) => "zh-cn,zh-tw,en",
+            (false, true) => "en",
+            _ => "zh-cn,zh-tw",
+        };
         let mut params: Vec<(&str, String)> = vec![
-            ("languages", "zh-cn,zh-tw".to_string()),
+            ("languages", os_langs.to_string()),
             ("ai_translated", "exclude".to_string()),
             ("machine_translated", "exclude".to_string()),
             ("order_by", "download_count".to_string()),
@@ -1079,7 +1135,8 @@ impl SubtitleProvider for TsukiHimeProvider {
             return Ok(vec![]);
         };
 
-        // Pick top 3 completed torrents carrying Chinese subtitle tracks
+        let (want_zh, want_en) = query_wants_languages(&query.languages);
+        // Pick top 3 completed torrents carrying requested subtitle tracks
         let top_torrents: Vec<(i64, String, bool)> = results
             .iter()
             .filter(|e| e.get("state").and_then(Value::as_str) == Some("completed"))
@@ -1087,10 +1144,10 @@ impl SubtitleProvider for TsukiHimeProvider {
                 e.get("sublangs")
                     .and_then(Value::as_array)
                     .map(|langs| {
-                        langs
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(is_chinese_tsukihime_lang)
+                        langs.iter().filter_map(Value::as_str).any(|l| {
+                            (want_zh && is_chinese_tsukihime_lang(l))
+                                || (want_en && is_english_tsukihime_lang(l))
+                        })
                     })
                     .unwrap_or(false)
             })
@@ -1147,7 +1204,9 @@ impl SubtitleProvider for TsukiHimeProvider {
                             continue;
                         }
                         let lang = info.get("lang").and_then(Value::as_str).unwrap_or("");
-                        if !is_chinese_tsukihime_lang(lang) {
+                        let lang_ok = (want_zh && is_chinese_tsukihime_lang(lang))
+                            || (want_en && is_english_tsukihime_lang(lang));
+                        if !lang_ok {
                             continue;
                         }
                         let track_name = info.get("name").and_then(Value::as_str).unwrap_or("");
