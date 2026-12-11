@@ -39,6 +39,8 @@ import { api, formatBytes, type ReleaseCandidate } from "@/lib/api"
 export function DownloadsPage() {
   const [params] = useSearchParams()
   const initialQuery = params.get("q") ?? ""
+  const linkedMediaIdParam = params.get("media_id")
+  const linkedMediaId = linkedMediaIdParam ? Number(linkedMediaIdParam) || undefined : undefined
   const [tab, setTab] = useState(initialQuery ? "search" : "active")
   const [queryInput, setQueryInput] = useState(initialQuery)
   const [submittedQuery, setSubmittedQuery] = useState(initialQuery)
@@ -77,6 +79,7 @@ export function DownloadsPage() {
       api.grabRelease({
         download_url: c.download_url,
         raw_title: c.title,
+        media_id: linkedMediaId,
         season_number: c.parsed.season ?? undefined,
         episode_number: c.parsed.episode ?? undefined,
       }),

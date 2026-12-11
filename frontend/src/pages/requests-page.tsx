@@ -197,7 +197,7 @@ export function RequestsPage() {
                             navigate(
                               `/downloads?q=${encodeURIComponent(
                                 media?.original_title || title
-                              )}`
+                              )}&media_id=${req.media_id}`
                             )
                           }
                         >

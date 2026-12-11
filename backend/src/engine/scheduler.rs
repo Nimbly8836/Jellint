@@ -14,6 +14,7 @@ use crate::engine::parser::parse_release_title;
 use crate::providers::downloader::transmission::TransmissionClient;
 use crate::providers::downloader::{DownloadClient, TorrentInfo};
 use crate::providers::jellyfin::JellyfinClient;
+use crate::providers::tmdb::TmdbClient;
 
 /// Spawns lightweight background loops for syncing download progress, organizing completed torrents,
 /// and automatically grabbing high-scoring missing subtitles when enabled.
@@ -75,6 +76,163 @@ pub fn spawn_background_jobs(db: Database, config: AppConfig, http: Client) {
     });
 }
 
+fn normalize_match_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Attempts to resolve and persist `download_tasks.media_id` for manually grabbed torrents:
+/// 1) Matches parsed release title/year against existing `media_items` (preferring `wanted` / unlinked rows).
+/// 2) Falls back to TMDB search + upsert if configured.
+async fn resolve_or_bind_media_for_download(
+    db: &Database,
+    http: &Client,
+    settings: &AppSettings,
+    task: &DownloadTask,
+    torrent: &TorrentInfo,
+) -> crate::error::AppResult<Option<i64>> {
+    let parsed_raw = parse_release_title(&task.raw_title);
+    let parsed_tor = parse_release_title(&torrent.name);
+    let title_query = if !parsed_raw.title.trim().is_empty() {
+        parsed_raw.title.trim().to_string()
+    } else {
+        parsed_tor.title.trim().to_string()
+    };
+    if title_query.is_empty() {
+        return Ok(None);
+    }
+
+    let parsed_year = parsed_raw.year.or(parsed_tor.year).map(i64::from);
+    let looks_tv = parsed_raw.season.is_some()
+        || parsed_raw.episode.is_some()
+        || parsed_raw.is_season_pack
+        || parsed_tor.season.is_some()
+        || parsed_tor.episode.is_some()
+        || parsed_tor.is_season_pack
+        || torrent
+            .files
+            .iter()
+            .filter(|f| is_video_file(Path::new(&f.name)) && !is_sample_or_extra(Path::new(&f.name)))
+            .count()
+            > 1;
+
+    let norm_query = normalize_match_key(&title_query);
+    if !norm_query.is_empty() {
+        let all_media = db.list_media().await.unwrap_or_default();
+        let mut best: Option<(i32, i64)> = None;
+        for m in &all_media {
+            let mut score = 0i32;
+            let nt = normalize_match_key(&m.title);
+            let no = m
+                .original_title
+                .as_deref()
+                .map(normalize_match_key)
+                .unwrap_or_default();
+            if nt == norm_query || (!no.is_empty() && no == norm_query) {
+                score += 100;
+            } else if (!nt.is_empty() && (nt.contains(&norm_query) || norm_query.contains(&nt)))
+                || (!no.is_empty() && (no.contains(&norm_query) || norm_query.contains(&no)))
+            {
+                score += 65;
+            } else {
+                continue;
+            }
+            if let (Some(py), Some(my)) = (parsed_year, m.year) {
+                if py == my {
+                    score += 30;
+                } else if (py - my).abs() > 2 {
+                    score -= 40;
+                }
+            }
+            if (looks_tv && m.media_type == "tv") || (!looks_tv && m.media_type == "movie") {
+                score += 20;
+            }
+            if m.status == "wanted" || m.library_path.is_none() {
+                score += 15;
+            }
+            if score >= 80 && best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, m.id));
+            }
+        }
+
+        if let Some((_, media_id)) = best {
+            let _ = sqlx::query("UPDATE download_tasks SET media_id = ? WHERE id = ?")
+                .bind(media_id)
+                .bind(task.id)
+                .execute(db.pool())
+                .await;
+            tracing::info!(
+                task_id = task.id,
+                media_id,
+                title = %title_query,
+                "auto-bound manual download task to existing media item"
+            );
+            return Ok(Some(media_id));
+        }
+    }
+
+    // Fallback: search TMDB if API key is configured
+    if !settings.tmdb.api_key.trim().is_empty() {
+        let tmdb = TmdbClient::new(http.clone(), settings.tmdb.clone());
+        if let Ok(results) = tmdb.search_multi(&title_query, 1).await {
+            let expected_type = if looks_tv { "tv" } else { "movie" };
+            let chosen = results
+                .iter()
+                .find(|r| {
+                    r.media_type == expected_type
+                        && parsed_year.is_none_or(|py| {
+                            r.release_date
+                                .as_deref()
+                                .and_then(|d| d.get(0..4))
+                                .and_then(|y| y.parse::<i64>().ok())
+                                .is_none_or(|ry| (ry - py).abs() <= 1)
+                        })
+                })
+                .or_else(|| results.first());
+
+            if let Some(hit) = chosen {
+                let year = hit
+                    .release_date
+                    .as_deref()
+                    .and_then(|d| d.get(0..4))
+                    .and_then(|y| y.parse::<i64>().ok());
+                if let Ok(media) = db
+                    .upsert_media(
+                        hit.tmdb_id,
+                        &hit.media_type,
+                        &hit.title,
+                        hit.original_title.as_deref(),
+                        year,
+                        Some(&hit.overview),
+                        hit.poster_path.as_deref(),
+                        hit.backdrop_path.as_deref(),
+                        hit.is_anime,
+                    )
+                    .await
+                {
+                    let _ = sqlx::query("UPDATE download_tasks SET media_id = ? WHERE id = ?")
+                        .bind(media.id)
+                        .bind(task.id)
+                        .execute(db.pool())
+                        .await;
+                    tracing::info!(
+                        task_id = task.id,
+                        media_id = media.id,
+                        tmdb_id = hit.tmdb_id,
+                        title = %hit.title,
+                        "auto-bound manual download task via TMDB lookup"
+                    );
+                    return Ok(Some(media.id));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[derive(Debug, Clone)]
 pub struct OrganizeDownloadOutcome {
     pub state: String,
@@ -106,8 +264,13 @@ pub async fn organize_download_task(
         });
     }
 
-    // Torrent finished: organize if bound to a media item
-    let Some(media_id) = task.media_id else {
+    // Torrent finished: resolve media_id (or auto-match by title/TMDB for manual grabs!)
+    let resolved_media_id = match task.media_id {
+        Some(id) => Some(id),
+        None => resolve_or_bind_media_for_download(db, http, settings, task, torrent).await?,
+    };
+
+    let Some(media_id) = resolved_media_id else {
         db.update_download_progress(&task.torrent_hash, "completed", 1.0, None)
             .await?;
         return Ok(OrganizeDownloadOutcome {
@@ -115,7 +278,7 @@ pub async fn organize_download_task(
             organized_count: 0,
             link_mode: None,
             destination: None,
-            message: "下载已完成（未绑定媒体库条目，跳过自动重命名）".to_string(),
+            message: "下载已完成（未能自动匹配对应媒体条目，请在请求/发现页发起或手动入库）".to_string(),
         });
     };
 

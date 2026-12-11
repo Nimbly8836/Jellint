@@ -3035,12 +3035,14 @@ async fn retry_organize_download(
     )
     .await?;
 
-    if outcome.organized_count > 0
-        && settings.jellyfin.auto_refresh
-        && !settings.jellyfin.url.trim().is_empty()
-    {
-        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
-        let _ = jf.refresh_library().await;
+    if outcome.organized_count > 0 {
+        if let Ok(mut guard) = state.disk_stats_cache.lock() {
+            *guard = None;
+        }
+        if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+            let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+            let _ = jf.refresh_library().await;
+        }
     }
 
     Ok(Json(OrganizeDownloadResponse {
