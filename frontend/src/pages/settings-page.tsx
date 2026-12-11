@@ -1373,6 +1373,70 @@ export function SettingsPage() {
                     <FieldDescription>达到此分代码直接放行，0 次 LLM 调用</FieldDescription>
                   </Field>
                 </div>
+
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="llm-cb-enabled">开启 LLM 429 熔断保护</FieldLabel>
+                  <Switch
+                    id="llm-cb-enabled"
+                    checked={form.subtitles.llm_circuit_breaker_enabled}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          llm_circuit_breaker_enabled: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="llm-cooldown">429 默认熔断冷却（秒）</FieldLabel>
+                    <Input
+                      id="llm-cooldown"
+                      type="number"
+                      min={15}
+                      max={3600}
+                      value={form.subtitles.llm_cooldown_seconds}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_cooldown_seconds: Number(e.target.value) || 300,
+                          },
+                        })
+                      }
+                    />
+                    <FieldDescription>
+                      若上游返回 Retry-After / retryAtMs 将自动采用精确恢复时间；冷却期自动降级离线验轴或保存翻译断点
+                    </FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="llm-interval">LLM 请求最小间隔（毫秒）</FieldLabel>
+                    <Input
+                      id="llm-interval"
+                      type="number"
+                      min={0}
+                      max={30000}
+                      step={500}
+                      value={form.subtitles.llm_min_interval_ms}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_min_interval_ms: Math.max(0, Number(e.target.value) || 0),
+                          },
+                        })
+                      }
+                    />
+                    <FieldDescription>
+                      相邻两次 LLM 调用的限流间隔（默认 2000ms），设为 0 关闭节流
+                    </FieldDescription>
+                  </Field>
+                </div>
               </FieldGroup>
             </CardContent>
             <CardFooter className="flex flex-wrap gap-2">

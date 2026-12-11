@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use utoipa::ToSchema;
 
 use crate::domain::{MediaItem, ReleaseCandidate, SubtitleSettings};
+use crate::engine::llm_guard;
 use crate::error::{AppError, AppResult};
 use crate::providers::subtitle::SubtitleCandidate;
 
@@ -78,10 +79,15 @@ impl LlmReviewer {
             ));
         }
 
+        // Check circuit breaker before issuing any HTTP request
+        if let Err(msg) = llm_guard::check_available(&self.settings) {
+            return Err(AppError::Upstream(msg));
+        }
+
         // Attempt 1: standard OpenAI chat payload.
         // If upstream returns HTTP 400 (e.g. a routed model that rejects `temperature` or `system` role),
         // fall back to a minimal single-user-message payload without `temperature`.
-        // If upstream returns 429/502/503, retry once after a short backoff so routers can switch routes.
+        // On HTTP 429, trip the circuit breaker immediately and stop without hammering the endpoint.
         let mut last_err = String::new();
         let mut use_minimal = false;
 
@@ -89,6 +95,10 @@ impl LlmReviewer {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
+            if let Err(msg) = llm_guard::check_available(&self.settings) {
+                return Err(AppError::Upstream(msg));
+            }
+            llm_guard::pace_request(&self.settings).await;
 
             let body = if use_minimal {
                 json!({
@@ -123,7 +133,22 @@ impl LlmReviewer {
             let resp = req.send().await?;
             let status = resp.status();
             if !status.is_success() {
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
                 let raw_body = resp.text().await.unwrap_or_default();
+
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    let msg = llm_guard::trip_on_429(
+                        &self.settings,
+                        retry_after.as_deref(),
+                        &raw_body,
+                    );
+                    return Err(AppError::Upstream(msg));
+                }
+
                 let detail = serde_json::from_str::<Value>(&raw_body)
                     .ok()
                     .and_then(|v| {
@@ -144,11 +169,13 @@ impl LlmReviewer {
                     use_minimal = true;
                     continue;
                 }
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                if status.is_server_error() {
                     continue;
                 }
                 return Err(AppError::Upstream(last_err));
             }
+
+            llm_guard::record_success();
 
             let val: Value = resp.json().await?;
             let raw = val

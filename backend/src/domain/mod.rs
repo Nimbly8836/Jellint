@@ -164,6 +164,15 @@ pub struct SubtitleSettings {
     pub llm_auto_accept_score: i32,
     #[serde(default = "default_llm_review_min_score")]
     pub llm_review_min_score: i32,
+    /// Enable automatic circuit breaker cooldown when upstream LLM returns HTTP 429.
+    #[serde(default = "default_true")]
+    pub llm_circuit_breaker_enabled: bool,
+    /// Default cooldown duration in seconds after HTTP 429 (overridden by Retry-After / retryAtMs if provided).
+    #[serde(default = "default_llm_cooldown_seconds")]
+    pub llm_cooldown_seconds: u64,
+    /// Minimum spacing in milliseconds between consecutive LLM calls to smooth RPM spikes (0 disables).
+    #[serde(default = "default_llm_min_interval_ms")]
+    pub llm_min_interval_ms: u64,
     /// Enable offline audio/PGS timeline validation before saving downloaded subtitles.
     #[serde(default = "default_true")]
     pub timing_validation_enabled: bool,
@@ -186,6 +195,14 @@ fn default_llm_auto_accept_score() -> i32 {
 
 fn default_llm_review_min_score() -> i32 {
     40
+}
+
+fn default_llm_cooldown_seconds() -> u64 {
+    300
+}
+
+fn default_llm_min_interval_ms() -> u64 {
+    2000
 }
 
 fn default_llm_base_url() -> String {
@@ -215,6 +232,9 @@ impl Default for SubtitleSettings {
             llm_review_enabled: true,
             llm_auto_accept_score: default_llm_auto_accept_score(),
             llm_review_min_score: default_llm_review_min_score(),
+            llm_circuit_breaker_enabled: true,
+            llm_cooldown_seconds: default_llm_cooldown_seconds(),
+            llm_min_interval_ms: default_llm_min_interval_ms(),
             timing_validation_enabled: true,
             timing_auto_shift: true,
         }

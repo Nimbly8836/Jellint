@@ -13,6 +13,7 @@ use utoipa::ToSchema;
 
 use crate::domain::SubtitleSettings;
 use crate::engine::ass_cleaner::{clean_ass_dialogues, DialogueCue};
+use crate::engine::llm_guard;
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -1643,9 +1644,16 @@ impl OpenAiSubtitleTranslator {
 
             let mut last_err: Option<AppError> = None;
             for attempt in 0..3u32 {
+                if let Err(msg) = llm_guard::check_available(&self.settings) {
+                    return Err(AppError::Upstream(msg));
+                }
                 match self.translate_batch_once(media_title, cues).await {
                     Ok(()) => return Ok(()),
                     Err(err) => {
+                        // Stop immediately if HTTP 429 tripped the circuit breaker (preserve checkpoint!)
+                        if llm_guard::is_tripped(&self.settings) {
+                            return Err(err);
+                        }
                         tracing::warn!(
                             attempt = attempt + 1,
                             batch_len = cues.len(),
@@ -1662,7 +1670,7 @@ impl OpenAiSubtitleTranslator {
             }
 
             // If retries failed and batch can still be halved, split and translate each half independently
-            if cues.len() > 4 {
+            if cues.len() > 4 && !llm_guard::is_tripped(&self.settings) {
                 let mid = cues.len() / 2;
                 tracing::warn!(
                     batch_len = cues.len(),
@@ -1715,6 +1723,11 @@ impl OpenAiSubtitleTranslator {
             ]
         });
 
+        if let Err(msg) = llm_guard::check_available(&self.settings) {
+            return Err(AppError::Upstream(msg));
+        }
+        llm_guard::pace_request(&self.settings).await;
+
         let mut req = self
             .http
             .post(format!("{base}/chat/completions"))
@@ -1727,7 +1740,22 @@ impl OpenAiSubtitleTranslator {
         let resp = req.send().await?;
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
             let raw_body = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let msg = llm_guard::trip_on_429(
+                    &self.settings,
+                    retry_after.as_deref(),
+                    &raw_body,
+                );
+                return Err(AppError::Upstream(format!(
+                    "{msg}；已保留当前翻译断点，冷却结束后点「重试」可继续"
+                )));
+            }
             let preview: String = raw_body.trim().chars().take(200).collect();
             return Err(AppError::Upstream(if preview.is_empty() {
                 format!("LLM translation request failed with HTTP {status}")
@@ -1735,6 +1763,8 @@ impl OpenAiSubtitleTranslator {
                 format!("LLM translation request failed with HTTP {status} ({preview})")
             }));
         }
+
+        llm_guard::record_success();
 
         let parsed: ChatCompletionResponse = resp.json().await?;
         let raw_content = parsed

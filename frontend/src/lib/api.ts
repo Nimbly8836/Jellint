@@ -69,6 +69,9 @@ export interface SubtitleSettings {
   llm_review_enabled: boolean
   llm_auto_accept_score: number
   llm_review_min_score: number
+  llm_circuit_breaker_enabled: boolean
+  llm_cooldown_seconds: number
+  llm_min_interval_ms: number
   timing_validation_enabled: boolean
   timing_auto_shift: boolean
 }
