@@ -1,16 +1,19 @@
+import { useMemo } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { RefreshCw, Search } from "lucide-react"
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Inbox,
+  RefreshCw,
+  Search,
+} from "lucide-react"
 import { useNavigate } from "react-router-dom"
 
+import { BentoCardHeader, KpiStrip, PageHeader } from "@/components/page-chrome"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
+import { Card, CardContent } from "@/components/ui/card"
 import {
   Empty,
   EmptyDescription,
@@ -34,6 +37,7 @@ function requestStatusBadge(status: string) {
     case "downloading":
       return <Badge variant="secondary">已推种下载中</Badge>
     case "completed":
+    case "available":
       return <Badge variant="secondary">已入库</Badge>
     case "no_results":
       return <Badge variant="destructive">无可用种子</Badge>
@@ -68,41 +72,84 @@ export function RequestsPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["requests"] })
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
     },
   })
 
-  const mediaById = new Map((mediaQuery.data ?? []).map((m) => [m.id, m]))
+  const mediaById = useMemo(
+    () => new Map((mediaQuery.data ?? []).map((m) => [m.id, m])),
+    [mediaQuery.data]
+  )
   const requests = requestsQuery.data ?? []
 
-  return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">
-            请求与自动搜种
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            发起请求后会自动向 Prowlarr / Jackett / RSS 搜种并推给 Transmission；无可用种子或失败会清晰标出原因。
-          </p>
-        </div>
+  const kpis = useMemo(() => {
+    const downloading = requests.filter((r) => r.status === "downloading").length
+    const completed = requests.filter(
+      (r) => r.status === "completed" || r.status === "available"
+    ).length
+    const needsAttention = requests.filter(
+      (r) => r.status === "no_results" || r.status === "failed"
+    ).length
+    return [
+      {
+        label: "请求总数",
+        value: String(requests.length),
+        icon: Inbox,
+        tone: "bg-chart-1/15 text-chart-1",
+      },
+      {
+        label: "下载 / 搜种中",
+        value: String(
+          downloading + requests.filter((r) => r.status === "searching").length
+        ),
+        icon: Clock,
+        tone: "bg-info/15 text-info",
+      },
+      {
+        label: "已入库完成",
+        value: String(completed),
+        icon: CheckCircle2,
+        tone: "bg-success/15 text-success",
+      },
+      {
+        label: "缺种 / 失败",
+        value: String(needsAttention),
+        icon: AlertCircle,
+        tone: "bg-warning/15 text-warning",
+      },
+    ]
+  }, [requests])
 
-        <Button
-          className="w-full sm:w-auto"
-          variant="outline"
-          onClick={() => requestsQuery.refetch()}
-        >
-          <RefreshCw data-icon="inline-start" />
-          刷新状态
-        </Button>
-      </div>
+  return (
+    <div className="flex flex-col gap-5">
+      <PageHeader
+        icon={Inbox}
+        iconTone="bg-chart-4/15 text-chart-4 ring-chart-4/30"
+        eyebrow="自动追剧"
+        title="请求与自动搜种"
+        description="发起请求后自动向 Prowlarr / Jackett / RSS 搜种并推给 Transmission；无可用种子或失败会清晰标出原因。"
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            className="rounded-xl bg-card/80 backdrop-blur-sm"
+            onClick={() => requestsQuery.refetch()}
+          >
+            <RefreshCw data-icon="inline-start" />
+            刷新状态
+          </Button>
+        }
+      />
+
+      <KpiStrip items={kpis} />
 
       <Card>
-        <CardHeader>
-          <CardTitle>请求列表 ({requests.length})</CardTitle>
-          <CardDescription>
-            自动搜种不到时，可直接点「手动挑种」换关键词挑选资源。
-          </CardDescription>
-        </CardHeader>
+        <BentoCardHeader
+          icon={Inbox}
+          iconTone="bg-chart-4/15 text-chart-4"
+          title={`请求列表 (${requests.length})`}
+          description="自动搜种不到时，可直接点「手动挑种」换关键词挑选资源。"
+        />
         <CardContent>
           {requests.length > 0 ? (
             <>
@@ -114,7 +161,7 @@ export function RequestsPage() {
                   return (
                     <div
                       key={req.id}
-                      className="flex flex-col gap-2 rounded-lg border p-3"
+                      className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background/45 p-3"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <span className="text-sm font-medium">{title}</span>
@@ -133,6 +180,7 @@ export function RequestsPage() {
                         <Button
                           size="sm"
                           variant="secondary"
+                          className="rounded-lg"
                           disabled={
                             req.status === "searching" || retryMutation.isPending
                           }
@@ -144,6 +192,7 @@ export function RequestsPage() {
                         <Button
                           size="sm"
                           variant="outline"
+                          className="rounded-lg"
                           onClick={() =>
                             navigate(
                               `/downloads?q=${encodeURIComponent(
@@ -197,6 +246,7 @@ export function RequestsPage() {
                               <Button
                                 size="sm"
                                 variant="secondary"
+                                className="rounded-lg"
                                 disabled={
                                   req.status === "searching" || retryMutation.isPending
                                 }
@@ -208,6 +258,7 @@ export function RequestsPage() {
                               <Button
                                 size="sm"
                                 variant="outline"
+                                className="rounded-lg"
                                 onClick={() =>
                                   navigate(
                                     `/downloads?q=${encodeURIComponent(
@@ -233,7 +284,7 @@ export function RequestsPage() {
               <EmptyHeader>
                 <EmptyTitle>暂无请求</EmptyTitle>
                 <EmptyDescription>
-                  在「发现」页点击任意海报即可发起请求并自动搜种下载。
+                  在「发现影视」页点击任意海报即可发起请求并自动搜种下载。
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>

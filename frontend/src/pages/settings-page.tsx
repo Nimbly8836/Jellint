@@ -1,6 +1,21 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { CheckCircle2, Plug, Plus, RefreshCw, RotateCcw, Save, Trash2 } from "lucide-react"
+import {
+  Bot,
+  CheckCircle2,
+  Download,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Rss,
+  Save,
+  Settings,
+  Sparkles,
+  Trash2,
+} from "lucide-react"
+
+import { KpiStrip, PageHeader } from "@/components/page-chrome"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -146,31 +161,70 @@ export function SettingsPage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">系统设置</h1>
-          <p className="text-sm text-muted-foreground">
-            统一配置 TMDB、Jellyfin、Transmission、Prowlarr/Jackett 索引源、硬链接整理及内置字幕引擎。
-          </p>
-        </div>
-        <Button
-          className="w-full sm:w-auto"
-          disabled={saveMutation.isPending}
-          onClick={() => saveMutation.mutate(form)}
-        >
-          <Save data-icon="inline-start" />
-          {saveMutation.isPending ? "保存中..." : "保存全部设置"}
-        </Button>
-      </div>
+    <div className="flex flex-col gap-5">
+      <PageHeader
+        icon={Settings}
+        iconTone="bg-chart-3/15 text-chart-3 ring-chart-3/30"
+        eyebrow="系统配置"
+        title="系统设置"
+        description="统一配置 Autopilot 全自动托管、TMDB、Jellyfin、Transmission、Torznab/RSS 索引源、硬链接命名模板与内置字幕引擎。"
+        actions={
+          <Button
+            size="sm"
+            className="w-full rounded-xl sm:w-auto"
+            disabled={saveMutation.isPending}
+            onClick={() => saveMutation.mutate(form)}
+          >
+            <Save data-icon="inline-start" />
+            {saveMutation.isPending ? "保存中..." : "保存全部设置"}
+          </Button>
+        }
+      />
 
       {statusMsg && (
-        <Alert variant={statusMsg.ok ? "default" : "destructive"}>
+        <Alert variant={statusMsg.ok ? "default" : "destructive"} className="rounded-2xl">
           <CheckCircle2 className="size-4" />
           <AlertTitle>{statusMsg.ok ? "操作成功" : "错误"}</AlertTitle>
           <AlertDescription>{statusMsg.text}</AlertDescription>
         </Alert>
       )}
+
+      <KpiStrip
+        items={[
+          {
+            label: "Autopilot 托管",
+            value: form.autopilot.enabled
+              ? `每 ${form.autopilot.interval_minutes}m`
+              : "已关闭",
+            icon: Bot,
+            tone: form.autopilot.enabled
+              ? "bg-success/15 text-success"
+              : "bg-muted text-muted-foreground",
+          },
+          {
+            label: "索引源数量",
+            value: `${(indexersQuery.data ?? []).filter((i) => i.enabled).length} / ${(indexersQuery.data ?? []).length}`,
+            icon: Rss,
+            tone: "bg-chart-1/15 text-chart-1",
+          },
+          {
+            label: "下载器 RPC",
+            value: form.transmission.url ? "已配置" : "未配置",
+            icon: Download,
+            tone: "bg-chart-5/15 text-chart-5",
+          },
+          {
+            label: "LLM 双语引擎",
+            value: form.subtitles.llm_enabled
+              ? form.subtitles.llm_model || "已启用"
+              : "已关闭",
+            icon: Sparkles,
+            tone: form.subtitles.llm_enabled
+              ? "bg-chart-6/15 text-chart-6"
+              : "bg-muted text-muted-foreground",
+          },
+        ]}
+      />
 
       <Tabs defaultValue="autopilot">
         <div className="w-full overflow-x-auto pb-1">

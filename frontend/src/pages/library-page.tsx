@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -10,9 +11,11 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FolderKanban,
   FolderOpen,
   FolderSync,
   Layers,
+  Library,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -22,6 +25,8 @@ import {
   Wand2,
   X,
 } from "lucide-react"
+
+import { KpiStrip, PageHeader } from "@/components/page-chrome"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -592,85 +597,102 @@ export function LibraryPage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div className="flex flex-col gap-1">
-          <h1 className="text-2xl font-semibold tracking-tight">
-            已有媒体库整理与增强
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            同步现有 Jellyfin 媒体库，支持分页检索、多选批量安全重命名（自动附带外挂字幕）与中文字幕体检。
-          </p>
-        </div>
-
-        <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            disabled={autoGrabSubMutation.isPending}
-            onClick={() => autoGrabSubMutation.mutate(undefined)}
-          >
-            <Subtitles data-icon="inline-start" />
-            {autoGrabSubMutation.isPending ? "正在自动抓取字幕..." : "自动抓缺失字幕"}
-          </Button>
-          <Button
-            disabled={syncMutation.isPending}
-            onClick={() => syncMutation.mutate()}
-          >
-            <RefreshCw data-icon="inline-start" />
-            {syncMutation.isPending ? "正在同步 Jellyfin..." : "从 Jellyfin 同步已有库"}
-          </Button>
-        </div>
-      </div>
+    <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col gap-5">
+      <PageHeader
+        icon={Library}
+        iconTone="bg-chart-6/15 text-chart-6 ring-chart-6/30"
+        eyebrow="本地媒体库"
+        title="媒体库整理与字幕"
+        description="同步 Jellyfin 媒体库，支持多维度筛选、批量安全硬链/重命名、文件检查、离线字幕验轴与 LLM 双语翻译。"
+        inlineSlot={
+          <TabsList>
+            <TabsTrigger value="media">已有媒体库 ({allMedia.length})</TabsTrigger>
+            <TabsTrigger value="unmatched">
+              待确认 ({unmatchedQuery.data?.length ?? 0})
+            </TabsTrigger>
+            <TabsTrigger value="subtitles">字幕搜索</TabsTrigger>
+          </TabsList>
+        }
+        actions={
+          <>
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              disabled={autoGrabSubMutation.isPending}
+              onClick={() => autoGrabSubMutation.mutate(undefined)}
+            >
+              <Subtitles data-icon="inline-start" />
+              {autoGrabSubMutation.isPending ? "正在抓取..." : "自动抓缺失字幕"}
+            </Button>
+            <Button
+              size="sm"
+              className="rounded-xl"
+              disabled={syncMutation.isPending}
+              onClick={() => syncMutation.mutate()}
+            >
+              <RefreshCw data-icon="inline-start" />
+              {syncMutation.isPending ? "同步中..." : "同步 Jellyfin"}
+            </Button>
+          </>
+        }
+      />
 
       {banner && (
-        <Alert variant={banner.ok ? "default" : "destructive"}>
+        <Alert variant={banner.ok ? "default" : "destructive"} className="rounded-2xl">
           <CheckCircle2 className="size-4" />
           <AlertTitle>{banner.ok ? "同步 / 整理状态" : "操作提示"}</AlertTitle>
           <AlertDescription>{banner.text}</AlertDescription>
         </Alert>
       )}
 
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>已追踪 / 已入库</CardDescription>
-            <CardTitle className="text-2xl">{allMedia.length}</CardTitle>
-          </CardHeader>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>缺中文字幕</CardDescription>
-            <CardTitle className="text-2xl">{missingSubCount}</CardTitle>
-          </CardHeader>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>建议规范命名</CardDescription>
-            <CardTitle className="text-2xl">{needsRenameCount}</CardTitle>
-          </CardHeader>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>待人工确认文件</CardDescription>
-            <CardTitle className="text-2xl">
-              {unmatchedQuery.data?.length ?? 0}
-            </CardTitle>
-          </CardHeader>
-        </Card>
-      </div>
+      <KpiStrip
+        items={[
+          {
+            label: "已追踪 / 入库",
+            value: String(allMedia.length),
+            icon: Library,
+            tone: "bg-chart-1/15 text-chart-1",
+            active: activeTab === "media" && filter === "all",
+            onClick: () => {
+              setActiveTab("media")
+              handleFilterChange("all")
+            },
+          },
+          {
+            label: "缺中文字幕",
+            value: String(missingSubCount),
+            icon: Subtitles,
+            tone: "bg-warning/15 text-warning",
+            active: activeTab === "media" && filter === "missing_sub",
+            onClick: () => {
+              setActiveTab("media")
+              handleFilterChange("missing_sub")
+            },
+          },
+          {
+            label: "建议规范命名",
+            value: String(needsRenameCount),
+            icon: FolderKanban,
+            tone: "bg-info/15 text-info",
+            active: activeTab === "media" && filter === "needs_rename",
+            onClick: () => {
+              setActiveTab("media")
+              handleFilterChange("needs_rename")
+            },
+          },
+          {
+            label: "待人工确认",
+            value: String(unmatchedQuery.data?.length ?? 0),
+            icon: AlertTriangle,
+            tone: "bg-chart-2/15 text-chart-2",
+            active: activeTab === "unmatched",
+            onClick: () => setActiveTab("unmatched"),
+          },
+        ]}
+      />
 
-      <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <div className="w-full overflow-x-auto pb-1">
-          <TabsList className="w-max">
-            <TabsTrigger value="media">已有媒体库 ({allMedia.length})</TabsTrigger>
-            <TabsTrigger value="unmatched">
-              待人工确认 ({unmatchedQuery.data?.length ?? 0})
-            </TabsTrigger>
-            <TabsTrigger value="subtitles">内置字幕搜索</TabsTrigger>
-          </TabsList>
-        </div>
-
-        <TabsContent value="media" className="flex flex-col gap-4 pt-2">
+        <TabsContent value="media" className="mt-0 flex flex-col gap-4">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex flex-wrap gap-1.5">
               {(
@@ -687,6 +709,7 @@ export function LibraryPage() {
                 <Button
                   key={key}
                   size="sm"
+                  className="rounded-xl"
                   variant={filter === key ? "default" : "outline"}
                   onClick={() => handleFilterChange(key)}
                 >
@@ -699,6 +722,7 @@ export function LibraryPage() {
               <Input
                 placeholder="筛选片名、原名或路径..."
                 value={keyword}
+                className="rounded-xl bg-card/85"
                 onChange={(e) => {
                   setKeyword(e.target.value)
                   setPage(1)
@@ -707,8 +731,8 @@ export function LibraryPage() {
             </div>
           </div>
 
-          <Card className="bg-muted/30">
-            <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
+          <Card className="bg-card/70">
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 py-1">
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <Layers className="size-4 text-muted-foreground" />
                 <span>
@@ -1253,7 +1277,6 @@ export function LibraryPage() {
             </CardContent>
           </Card>
         </TabsContent>
-      </Tabs>
 
       {/* Single Rename Preview Dialog */}
       <Dialog
@@ -1970,7 +1993,7 @@ export function LibraryPage() {
         <div className="fixed right-4 bottom-20 z-50 w-[min(26rem,calc(100vw-2rem))] md:bottom-4">
           <Alert
             variant={banner.ok ? "default" : "destructive"}
-            className="bg-popover shadow-lg ring-1 ring-foreground/10"
+            className="rounded-2xl bg-popover/95 shadow-lg ring-1 ring-border/80 backdrop-blur-md"
           >
             <CheckCircle2 className="size-4" />
             <AlertTitle className="flex items-center justify-between gap-2">
@@ -2002,6 +2025,6 @@ export function LibraryPage() {
           </Alert>
         </div>
       )}
-    </div>
+    </Tabs>
   )
 }

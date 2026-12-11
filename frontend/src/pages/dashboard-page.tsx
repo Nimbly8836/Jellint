@@ -27,6 +27,7 @@ import {
   XCircle,
 } from "lucide-react"
 
+import { KpiStrip, PageHeader } from "@/components/page-chrome"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -799,78 +800,64 @@ export function DashboardPage() {
       onValueChange={setActiveTab}
       className="flex flex-col gap-5"
     >
-      {/* Top BookOrbit-style Atmospheric Header Row */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-3">
-            <div className="flex size-10 items-center justify-center rounded-2xl bg-primary/15 text-primary ring-1 ring-primary/30 backdrop-blur-sm">
-              <BarChart3 className="size-5" />
-            </div>
-            <div className="flex flex-col leading-tight">
-              <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                媒体库概览
-              </span>
-              <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">
-                总览统计
-              </h1>
-            </div>
-          </div>
-
-          <TabsList className="rounded-xl border border-border/70 bg-card/80 p-1 backdrop-blur-sm">
-            <TabsTrigger value="library" className="rounded-lg px-3.5 text-xs">
-              媒体库统计
-            </TabsTrigger>
-            <TabsTrigger value="ops" className="rounded-lg px-3.5 text-xs">
-              运维与任务
-            </TabsTrigger>
+      <PageHeader
+        icon={BarChart3}
+        iconTone="bg-primary/15 text-primary ring-primary/30"
+        eyebrow="媒体库概览"
+        title="总览统计"
+        inlineSlot={
+          <TabsList>
+            <TabsTrigger value="library">媒体库统计</TabsTrigger>
+            <TabsTrigger value="ops">运维与任务</TabsTrigger>
           </TabsList>
-        </div>
+        }
+        actions={
+          <>
+            <Select
+              value={scope}
+              onValueChange={(v) => setScope((v ?? "all") as DashboardScope)}
+            >
+              <SelectTrigger className="w-32 rounded-xl bg-card/85 backdrop-blur-sm">
+                <SelectValue>{SCOPE_LABELS[scope]}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem value="all">所有库</SelectItem>
+                  <SelectItem value="movie">电影库</SelectItem>
+                  <SelectItem value="anime_movie">动画电影</SelectItem>
+                  <SelectItem value="tv">剧集库</SelectItem>
+                  <SelectItem value="anime_tv">日漫番剧</SelectItem>
+                  <SelectItem value="anime">全部动画</SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Select
-            value={scope}
-            onValueChange={(v) => setScope((v ?? "all") as DashboardScope)}
-          >
-            <SelectTrigger className="w-32 rounded-xl bg-card/85 backdrop-blur-sm">
-              <SelectValue>{SCOPE_LABELS[scope]}</SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                <SelectItem value="all">所有库</SelectItem>
-                <SelectItem value="movie">电影库</SelectItem>
-                <SelectItem value="anime_movie">动画电影</SelectItem>
-                <SelectItem value="tv">剧集库</SelectItem>
-                <SelectItem value="anime_tv">日漫番剧</SelectItem>
-                <SelectItem value="anime">全部动画</SelectItem>
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={refreshDiskMutation.isPending}
+              onClick={() => refreshDiskMutation.mutate()}
+              className="rounded-xl bg-card/80 backdrop-blur-sm"
+            >
+              <RefreshCw
+                data-icon="inline-start"
+                className={refreshDiskMutation.isPending ? "animate-spin" : undefined}
+              />
+              刷新
+            </Button>
 
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={refreshDiskMutation.isPending}
-            onClick={() => refreshDiskMutation.mutate()}
-            className="rounded-xl bg-card/80 backdrop-blur-sm"
-          >
-            <RefreshCw
-              data-icon="inline-start"
-              className={refreshDiskMutation.isPending ? "animate-spin" : undefined}
-            />
-            刷新
-          </Button>
-
-          <Button
-            size="sm"
-            disabled={syncMutation.isPending}
-            onClick={() => syncMutation.mutate()}
-            className="rounded-xl"
-          >
-            <FolderSync data-icon="inline-start" />
-            {syncMutation.isPending ? "同步中..." : "同步 Jellyfin"}
-          </Button>
-        </div>
-      </div>
+            <Button
+              size="sm"
+              disabled={syncMutation.isPending}
+              onClick={() => syncMutation.mutate()}
+              className="rounded-xl"
+            >
+              <FolderSync data-icon="inline-start" />
+              {syncMutation.isPending ? "同步中..." : "同步 Jellyfin"}
+            </Button>
+          </>
+        }
+      />
 
       {notice ? (
         <Alert variant={notice.ok ? "default" : "destructive"} className="rounded-2xl">
@@ -883,33 +870,7 @@ export function DashboardPage() {
       {statsQuery.isLoading || !d ? (
         <Skeleton className="h-20 w-full rounded-2xl" />
       ) : (
-        <div className="rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-sm backdrop-blur-sm">
-          <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3 md:grid-cols-5 xl:grid-cols-10">
-            {kpiItems.map(({ label, value, icon: Icon, tone }) => (
-              <div
-                key={label}
-                className="flex min-w-0 items-center gap-2.5"
-              >
-                <div
-                  className={cn(
-                    "flex size-8 shrink-0 items-center justify-center rounded-full",
-                    tone
-                  )}
-                >
-                  <Icon className="size-3.5" />
-                </div>
-                <div className="flex min-w-0 flex-col leading-tight">
-                  <span className="truncate text-sm font-semibold tracking-tight tabular-nums">
-                    {value}
-                  </span>
-                  <span className="truncate text-[11px] text-muted-foreground">
-                    {label}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+        <KpiStrip items={kpiItems} />
       )}
 
       {/* Tab 1: Bento Library Analytics */}
