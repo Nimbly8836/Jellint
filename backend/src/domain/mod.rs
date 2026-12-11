@@ -144,6 +144,8 @@ pub struct SubtitleSettings {
     pub subdl_api_key: String,
     #[serde(default)]
     pub opensubtitles_api_key: String,
+    #[serde(default = "default_true")]
+    pub convert_trad_to_simp: bool,
     #[serde(default)]
     pub llm_enabled: bool,
     #[serde(default = "default_llm_base_url")]
@@ -203,6 +205,7 @@ impl Default for SubtitleSettings {
             skip_if_embedded_chinese: true,
             subdl_api_key: String::new(),
             opensubtitles_api_key: String::new(),
+            convert_trad_to_simp: true,
             llm_enabled: false,
             llm_base_url: default_llm_base_url(),
             llm_api_key: String::new(),

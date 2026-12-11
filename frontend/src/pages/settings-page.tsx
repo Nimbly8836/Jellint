@@ -1117,6 +1117,44 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-opencc">
+                    繁中字幕自动转简中（OpenCC，特别适合 R3Sub 港台官中）
+                  </FieldLabel>
+                  <Switch
+                    id="sub-opencc"
+                    checked={form.subtitles.convert_trad_to_simp ?? true}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          convert_trad_to_simp: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-opensub">
+                    OpenSubtitles REST v1 API Key（自动排除 AI/机翻字幕）
+                  </FieldLabel>
+                  <Input
+                    id="sub-opensub"
+                    type="password"
+                    placeholder="在 opensubtitles.com 免费申请 API Key"
+                    value={form.subtitles.opensubtitles_api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          opensubtitles_api_key: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
                 <Field>
                   <FieldLabel htmlFor="sub-subdl">SubDL API Key</FieldLabel>
                   <Input
@@ -1130,6 +1168,9 @@ export function SettingsPage() {
                       })
                     }
                   />
+                  <FieldDescription>
+                    TsukiHime（日漫字幕组原轨）、R3Sub（港台蓝光/流媒体官中）、AnimeTosho 均已内置且免 Key 开箱即用。
+                  </FieldDescription>
                 </Field>
               </FieldGroup>
             </CardContent>

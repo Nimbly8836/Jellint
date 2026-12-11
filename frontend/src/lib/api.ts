@@ -59,6 +59,7 @@ export interface SubtitleSettings {
   skip_if_embedded_chinese: boolean
   subdl_api_key: string
   opensubtitles_api_key: string
+  convert_trad_to_simp: boolean
   llm_enabled: boolean
   llm_base_url: string
   llm_api_key: string

@@ -41,10 +41,11 @@ use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClie
 use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
-    extract_best_subtitle, extract_embedded_text_cues_with_pid, load_cached_cues,
-    normalize_lang_tag, save_cached_cues, score_title_relevance, subtitle_cache_path,
-    AnimeToshoProvider, OpenAiSubtitleTranslator, SubDlProvider, SubtitleCandidate,
-    SubtitleProvider, SubtitleSearchQuery,
+    convert_trad_to_simp_bytes, extract_best_subtitle, extract_embedded_text_cues_with_pid,
+    load_cached_cues, normalize_lang_tag, save_cached_cues, score_title_relevance,
+    subtitle_cache_path, AnimeToshoProvider, OpenAiSubtitleTranslator, OpenSubtitlesProvider,
+    R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider, SubtitleSearchQuery,
+    TsukiHimeProvider,
 };
 use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbSummary};
 use crate::providers::torznab::search_torznab;
@@ -3068,12 +3069,30 @@ async fn search_subtitles(
     };
 
     let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key);
+    let opensub = OpenSubtitlesProvider::new(
+        state.http.clone(),
+        settings.subtitles.opensubtitles_api_key,
+    );
+    let tsukihime = TsukiHimeProvider::new(state.http.clone());
+    let r3sub = R3SubProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
 
-    let (subdl_res, tosho_res) = tokio::join!(subdl.search(&query), tosho.search(&query));
+    let (subdl_res, opensub_res, tsukihime_res, r3sub_res, tosho_res) = tokio::join!(
+        subdl.search(&query),
+        opensub.search(&query),
+        tsukihime.search(&query),
+        r3sub.search(&query),
+        tosho.search(&query)
+    );
 
     let mut results = Vec::new();
-    for (provider, res) in [("subdl", subdl_res), ("animetosho", tosho_res)] {
+    for (provider, res) in [
+        ("opensubtitles", opensub_res),
+        ("tsukihime", tsukihime_res),
+        ("r3sub", r3sub_res),
+        ("subdl", subdl_res),
+        ("animetosho", tosho_res),
+    ] {
         match res {
             Ok(items) => results.extend(items),
             Err(err) => tracing::warn!(provider, error = %err, "subtitle provider search failed"),
@@ -3133,6 +3152,20 @@ async fn download_subtitle(
         .ok();
 
     let raw_bytes = match match input.provider.as_str() {
+        "opensubtitles" => {
+            OpenSubtitlesProvider::new(
+                state.http.clone(),
+                settings.subtitles.opensubtitles_api_key.clone(),
+            )
+            .download(&candidate)
+            .await
+        }
+        "tsukihime" => TsukiHimeProvider::new(state.http.clone())
+            .download(&candidate)
+            .await,
+        "r3sub" => R3SubProvider::new(state.http.clone())
+            .download(&candidate)
+            .await,
         "subdl" => {
             SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone())
                 .download(&candidate)
@@ -3158,7 +3191,13 @@ async fn download_subtitle(
     };
 
     let (ext, mut sub_bytes) = extract_best_subtitle(&raw_bytes, &input.filename, input.episode)?;
-    let lang_tag = normalize_lang_tag(&input.language);
+    let mut lang_tag = normalize_lang_tag(&input.language);
+    if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
+        if let Some(converted) = convert_trad_to_simp_bytes(&sub_bytes) {
+            sub_bytes = converted;
+            lang_tag = "zh-Hans";
+        }
+    }
 
     let video_file = if local_media_path.is_file() {
         Some(local_media_path.clone())
@@ -3611,11 +3650,23 @@ async fn execute_auto_grab_subtitles(
         };
 
         let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
+        let opensub = OpenSubtitlesProvider::new(
+            state.http.clone(),
+            settings.subtitles.opensubtitles_api_key.clone(),
+        );
+        let tsukihime = TsukiHimeProvider::new(state.http.clone());
+        let r3sub = R3SubProvider::new(state.http.clone());
         let tosho = AnimeToshoProvider::new(state.http.clone());
-        let (r2, r3) = tokio::join!(subdl.search(&query), tosho.search(&query));
+        let (r1, r2, r3, r4, r5) = tokio::join!(
+            opensub.search(&query),
+            tsukihime.search(&query),
+            r3sub.search(&query),
+            subdl.search(&query),
+            tosho.search(&query)
+        );
 
         let mut candidates = Vec::new();
-        for r in [r2, r3].into_iter().flatten() {
+        for r in [r1, r2, r3, r4, r5].into_iter().flatten() {
             candidates.extend(r);
         }
         candidates.sort_by(|a, b| b.score.cmp(&a.score));
@@ -3795,12 +3846,18 @@ async fn execute_auto_grab_subtitles(
             let mut join_set = tokio::task::JoinSet::new();
             let auto_shift = settings.subtitles.timing_auto_shift;
             for (rank, cand) in race_pool.iter().cloned().enumerate() {
+                let opensub_c = opensub.clone();
+                let tsukihime_c = tsukihime.clone();
+                let r3sub_c = r3sub.clone();
                 let subdl_c = subdl.clone();
                 let tosho_c = tosho.clone();
                 let ref_c = reference.clone();
                 let vf_c = video_file.clone();
                 join_set.spawn(async move {
                     let dl_res = match cand.provider.as_str() {
+                        "opensubtitles" => opensub_c.download(&cand).await,
+                        "tsukihime" => tsukihime_c.download(&cand).await,
+                        "r3sub" => r3sub_c.download(&cand).await,
                         "subdl" => subdl_c.download(&cand).await,
                         "animetosho" => tosho_c.download(&cand).await,
                         other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),
@@ -3873,6 +3930,9 @@ async fn execute_auto_grab_subtitles(
                     .await;
             }
             let dl_res = match candidate.provider.as_str() {
+                "opensubtitles" => opensub.download(&candidate).await,
+                "tsukihime" => tsukihime.download(&candidate).await,
+                "r3sub" => r3sub.download(&candidate).await,
                 "subdl" => subdl.download(&candidate).await,
                 "animetosho" => tosho.download(&candidate).await,
                 other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),
@@ -3887,7 +3947,7 @@ async fn execute_auto_grab_subtitles(
             }
         }
 
-        let Some((candidate, ext, sub_bytes, timing_verdict)) = chosen_download else {
+        let Some((candidate, ext, mut sub_bytes, timing_verdict)) = chosen_download else {
             if !timing_reject_notes.is_empty() {
                 skipped += 1;
                 let msg = format!(
@@ -3949,7 +4009,13 @@ async fn execute_auto_grab_subtitles(
 
         {
             {
-                let lang_tag = normalize_lang_tag(&candidate.language);
+                let mut lang_tag = normalize_lang_tag(&candidate.language);
+                if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
+                    if let Some(converted) = convert_trad_to_simp_bytes(&sub_bytes) {
+                        sub_bytes = converted;
+                        lang_tag = "zh-Hans";
+                    }
+                }
                 let target_path = if local_path.is_file() {
                     let stem = local_path
                         .file_stem()

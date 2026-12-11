@@ -1115,7 +1115,7 @@ export function LibraryPage() {
 
           <form onSubmit={handleSubSearch} className="flex gap-2">
             <Input
-              placeholder="输入中/英文片名搜索（AnimeTosho 免 Key + SubDL）..."
+              placeholder="输入中/英文片名搜索（TsukiHime + R3Sub + AnimeTosho 免 Key + OpenSubtitles + SubDL）..."
               value={subInput}
               onChange={(e) => setSubInput(e.target.value)}
             />
@@ -1132,7 +1132,7 @@ export function LibraryPage() {
                 字幕候选结果 ({subtitlesQuery.data?.length ?? 0})
               </CardTitle>
               <CardDescription>
-                支持 AnimeTosho（免 Key）、SubDL 聚合搜索，下载时自动解压 ZIP/RAR/7z 并经离线时间轴校验后落盘。
+                聚合 TsukiHime（日漫原轨）、R3Sub（港台官中，支持 OpenCC 繁转简）、AnimeTosho、OpenSubtitles（屏蔽 AI 字幕）与 SubDL，下载时自动解压 ZIP/RAR/7z/XZ 并经离线时间轴校验后落盘。
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -1205,7 +1205,7 @@ export function LibraryPage() {
                   <EmptyHeader>
                     <EmptyTitle>暂无字幕候选</EmptyTitle>
                     <EmptyDescription>
-                      从「已有媒体库」点击任意影片的「搜字幕」即可自动绑定保存目录；AnimeTosho 免 Key 开箱即用，电影/美剧建议在设置页填入 SubDL API Key。
+                      从「已有媒体库」点击任意影片的「搜字幕」即可自动绑定保存目录；TsukiHime、R3Sub、AnimeTosho 均免 Key 开箱即用，电影/美剧建议在设置页填入 OpenSubtitles 或 SubDL API Key。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
