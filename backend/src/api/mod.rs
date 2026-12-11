@@ -5189,8 +5189,32 @@ async fn execute_auto_grab_subtitles(
                             }
                         }
                         Err(err) => {
-                            skip_reason = Some(format!("灰区 LLM 审核失败：{err}"));
-                            vec![]
+                            if s >= min_score && settings.subtitles.timing_validation_enabled {
+                                if let Some(jid) = job_id {
+                                    let _ = state
+                                        .db
+                                        .update_job_step(
+                                            jid,
+                                            ((idx as f64) + 0.6) / (total_targets.max(1) as f64),
+                                            &format!(
+                                                "({step_num}/{total_targets}) LLM 审核暂不可用，降级由离线验轴兜底..."
+                                            ),
+                                            &format!(
+                                                "({step_num}/{total_targets}) 灰区 LLM 审核失败（{err}），但最高分 {s} ≥ {min_score}，降级交由本地离线音频验轴把关"
+                                            ),
+                                        )
+                                        .await;
+                                }
+                                candidates
+                                    .iter()
+                                    .filter(|c| c.score >= min_score)
+                                    .take(3)
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                skip_reason = Some(format!("灰区 LLM 审核失败：{err}"));
+                                vec![]
+                            }
                         }
                     }
                 } else if s >= min_score {

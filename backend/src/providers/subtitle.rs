@@ -1726,10 +1726,14 @@ impl OpenAiSubtitleTranslator {
 
         let resp = req.send().await?;
         if !resp.status().is_success() {
-            return Err(AppError::Upstream(format!(
-                "LLM translation request failed with HTTP {}",
-                resp.status()
-            )));
+            let status = resp.status();
+            let raw_body = resp.text().await.unwrap_or_default();
+            let preview: String = raw_body.trim().chars().take(200).collect();
+            return Err(AppError::Upstream(if preview.is_empty() {
+                format!("LLM translation request failed with HTTP {status}")
+            } else {
+                format!("LLM translation request failed with HTTP {status} ({preview})")
+            }));
         }
 
         let parsed: ChatCompletionResponse = resp.json().await?;
