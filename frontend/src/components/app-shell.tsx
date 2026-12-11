@@ -28,8 +28,19 @@ const NAV_ITEMS = [
   { to: "/settings", label: "设置", shortLabel: "设置", icon: Settings, end: false },
 ] as const
 
+const THEME_STORAGE_KEY = "jellint-theme"
+
 export function AppShell() {
-  const [dark, setDark] = useState(true)
+  const [dark, setDark] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY)
+      if (saved === "light") return false
+      if (saved === "dark") return true
+    } catch {
+      // ignore storage errors
+    }
+    return true
+  })
   const healthQuery = useQuery({
     queryKey: ["health"],
     queryFn: api.health,
@@ -39,25 +50,41 @@ export function AppShell() {
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark)
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, dark ? "dark" : "light")
+    } catch {
+      // ignore storage errors
+    }
   }, [dark])
 
   return (
-    <div className="flex min-h-dvh flex-col overflow-x-hidden bg-background text-foreground md:flex-row">
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground md:flex">
-        <div className="flex items-center gap-2.5 px-5 py-4">
-          <div className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <Film className="size-4" />
+    <div className="flex min-h-dvh flex-col overflow-x-clip bg-background text-foreground md:flex-row">
+      {/* Desktop Sidebar (pinned to viewport height) */}
+      <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground md:flex">
+        <div className="flex items-center justify-between gap-2 px-4 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+              <Film className="size-4" />
+            </div>
+            <div className="flex flex-col">
+              <span className="text-sm font-semibold tracking-tight">Jellint</span>
+              <span className="text-xs text-muted-foreground">All-in-One Media</span>
+            </div>
           </div>
-          <div className="flex flex-col">
-            <span className="text-sm font-semibold tracking-tight">Jellint</span>
-            <span className="text-xs text-muted-foreground">All-in-One Media</span>
-          </div>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => setDark((prev) => !prev)}
+            aria-label="切换明暗主题"
+            title={dark ? "切换到浅色主题" : "切换到深色主题"}
+          >
+            {dark ? <Sun /> : <Moon />}
+          </Button>
         </div>
 
         <Separator />
 
-        <nav className="flex flex-1 flex-col gap-1 p-3">
+        <nav className="flex flex-1 flex-col gap-1 overflow-y-auto p-3">
           {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
@@ -86,14 +113,9 @@ export function AppShell() {
               ? `Rust v${healthQuery.data.version}`
               : "服务端未连接"}
           </Badge>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => setDark((prev) => !prev)}
-            aria-label="切换明暗主题"
-          >
-            {dark ? <Sun /> : <Moon />}
-          </Button>
+          <span className="text-[11px] text-muted-foreground">
+            {dark ? "深色" : "浅色"}
+          </span>
         </div>
       </aside>
 
