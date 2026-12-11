@@ -47,7 +47,7 @@ use crate::providers::subtitle::{
     R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider, SubtitleSearchQuery,
     TsukiHimeProvider,
 };
-use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbSummary};
+use crate::providers::tmdb::{TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbSummary};
 use crate::providers::torznab::search_torznab;
 
 struct RunningJobControl {
@@ -574,7 +574,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings", get(get_settings).put(save_settings))
         .route("/settings/test/{service}", post(test_connection))
         .route("/discover/trending", get(discover_trending))
+        .route("/discover/browse", get(discover_browse))
         .route("/discover/search", get(discover_search))
+        .route("/discover/recommendations", get(discover_recommendations))
+        .route(
+            "/discover/{media_type}/{tmdb_id}/recommendations",
+            get(discover_item_recommendations),
+        )
         .route("/discover/{media_type}/{tmdb_id}", get(discover_detail))
         .route("/indexers", get(list_indexers).post(create_indexer))
         .route("/indexers/{id}", delete(delete_indexer))
@@ -1303,6 +1309,153 @@ async fn test_connection(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct DiscoverBrowseQuery {
+    #[serde(default = "default_media_type")]
+    media_type: String,
+    #[serde(default)]
+    sort_by: Option<String>,
+    #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    year_from: Option<i32>,
+    #[serde(default)]
+    year_to: Option<i32>,
+    #[serde(default)]
+    min_rating: Option<f64>,
+    #[serde(default = "default_page")]
+    page: u32,
+}
+
+fn map_genre_for_kind(genre: Option<&str>, kind: &str) -> Option<String> {
+    let g = genre?.trim();
+    if g.is_empty() || g == "all" {
+        return None;
+    }
+    let mapped = match (g, kind) {
+        ("action", "movie") => "28",
+        ("action", "tv") => "10759",
+        ("scifi", "movie") => "878",
+        ("scifi", "tv") => "10765",
+        ("animation", _) => "16",
+        ("drama", _) => "18",
+        ("comedy", _) => "35",
+        ("mystery", _) => "9648",
+        ("crime", _) => "80",
+        ("thriller", "movie") => "53",
+        ("thriller", "tv") => "9648",
+        ("romance", _) => "10749",
+        ("documentary", _) => "99",
+        ("family", _) => "10751",
+        ("fantasy", "movie") => "14",
+        ("fantasy", "tv") => "10765",
+        (raw, _) => raw,
+    };
+    Some(mapped.to_string())
+}
+
+async fn discover_browse(
+    State(state): State<AppState>,
+    Query(query): Query<DiscoverBrowseQuery>,
+) -> AppResult<Json<Vec<TmdbSummary>>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let client = TmdbClient::new(state.http.clone(), settings.tmdb);
+
+    let has_filters = query
+        .genre
+        .as_deref()
+        .is_some_and(|g| !g.trim().is_empty() && g != "all")
+        || query
+            .language
+            .as_deref()
+            .is_some_and(|l| !l.trim().is_empty() && l != "all")
+        || query.year_from.is_some()
+        || query.year_to.is_some()
+        || query.min_rating.is_some_and(|r| r > 0.0)
+        || query
+            .sort_by
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s != "trending");
+
+    let mut items = if !has_filters {
+        client.trending(&query.media_type, query.page).await?
+    } else if query.media_type == "movie" || query.media_type == "tv" {
+        let filter = TmdbDiscoverFilter {
+            sort_by: query.sort_by.clone(),
+            genre: map_genre_for_kind(query.genre.as_deref(), &query.media_type),
+            language: query
+                .language
+                .as_deref()
+                .filter(|l| !l.is_empty() && *l != "all")
+                .map(ToString::to_string),
+            year_from: query.year_from,
+            year_to: query.year_to,
+            min_rating: query.min_rating,
+            page: query.page,
+        };
+        client.discover_filtered(&query.media_type, &filter).await?
+    } else {
+        // media_type == "all" with filters/sort: query movie + tv concurrently and interleave/sort
+        let movie_filter = TmdbDiscoverFilter {
+            sort_by: query.sort_by.clone(),
+            genre: map_genre_for_kind(query.genre.as_deref(), "movie"),
+            language: query
+                .language
+                .as_deref()
+                .filter(|l| !l.is_empty() && *l != "all")
+                .map(ToString::to_string),
+            year_from: query.year_from,
+            year_to: query.year_to,
+            min_rating: query.min_rating,
+            page: query.page,
+        };
+        let tv_filter = TmdbDiscoverFilter {
+            sort_by: query.sort_by.clone(),
+            genre: map_genre_for_kind(query.genre.as_deref(), "tv"),
+            language: movie_filter.language.clone(),
+            year_from: query.year_from,
+            year_to: query.year_to,
+            min_rating: query.min_rating,
+            page: query.page,
+        };
+        let (movies_res, tv_res) = tokio::join!(
+            client.discover_filtered("movie", &movie_filter),
+            client.discover_filtered("tv", &tv_filter)
+        );
+        let movies = movies_res.unwrap_or_default();
+        let tv = tv_res.unwrap_or_default();
+
+        let mut merged = Vec::with_capacity(movies.len() + tv.len());
+        let max_len = movies.len().max(tv.len());
+        for i in 0..max_len {
+            if let Some(m) = movies.get(i).cloned() {
+                merged.push(m);
+            }
+            if let Some(t) = tv.get(i).cloned() {
+                merged.push(t);
+            }
+        }
+
+        match query.sort_by.as_deref() {
+            Some("vote_average.desc") => merged.sort_by(|a, b| {
+                b.vote_average
+                    .partial_cmp(&a.vote_average)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            Some("release_date.desc") => merged.sort_by(|a, b| b.release_date.cmp(&a.release_date)),
+            Some("release_date.asc") => merged.sort_by(|a, b| a.release_date.cmp(&b.release_date)),
+            _ => {}
+        }
+        merged.truncate(20);
+        merged
+    };
+
+    enrich_discover_with_library(&state.db, &mut items).await;
+    Ok(Json(items))
+}
+
 #[utoipa::path(get, path = "/api/discover/trending", responses((status = 200, body = [TmdbSummary])))]
 async fn discover_trending(
     State(state): State<AppState>,
@@ -1353,6 +1506,315 @@ async fn discover_detail(
     let client = TmdbClient::new(state.http.clone(), settings.tmdb);
     let detail = client.detail(&media_type, tmdb_id).await?;
     Ok(Json(detail))
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscoverRecommendationsQuery {
+    #[serde(default)]
+    seed: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecommendedItem {
+    #[serde(flatten)]
+    pub summary: TmdbSummary,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecommendationShelf {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<RecommendedItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiscoverRecommendationsResponse {
+    pub seed: u32,
+    pub seed_titles: Vec<String>,
+    pub shelves: Vec<RecommendationShelf>,
+}
+
+async fn discover_item_recommendations(
+    State(state): State<AppState>,
+    Path((media_type, tmdb_id)): Path<(String, i64)>,
+) -> AppResult<Json<Vec<TmdbSummary>>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let client = TmdbClient::new(state.http.clone(), settings.tmdb);
+    let mut items = client.recommendations(&media_type, tmdb_id, 1).await?;
+    items.truncate(10);
+    enrich_discover_with_library(&state.db, &mut items).await;
+    Ok(Json(items))
+}
+
+async fn discover_recommendations(
+    State(state): State<AppState>,
+    Query(query): Query<DiscoverRecommendationsQuery>,
+) -> AppResult<Json<DiscoverRecommendationsResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    // Ensure TMDB key is configured early with a clean error message
+    if settings.tmdb.api_key.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "TMDB API key is not configured".to_string(),
+        ));
+    }
+    let client = TmdbClient::new(state.http.clone(), settings.tmdb);
+
+    let all_media = state.db.list_media().await.unwrap_or_default();
+    let library_map: HashMap<(i64, String), String> = all_media
+        .iter()
+        .map(|m| ((m.tmdb_id, m.media_type.clone()), m.status.clone()))
+        .collect();
+
+    // Pick up to 5 diverse seeds across user's library categories, rotated by `query.seed`
+    let mut buckets: [Vec<&MediaItem>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for m in &all_media {
+        if m.tmdb_id <= 0 {
+            continue;
+        }
+        let idx = match (m.media_type.as_str(), m.is_anime) {
+            ("movie", false) => 0,
+            ("movie", true) => 1,
+            ("tv", true) => 2,
+            ("tv", false) => 3,
+            _ => continue,
+        };
+        buckets[idx].push(m);
+    }
+
+    let mut chosen_seeds: Vec<(i64, String, String)> = Vec::new();
+    let mut chosen_keys: HashSet<(i64, String)> = HashSet::new();
+    let seed_offset = query.seed as usize;
+
+    // Take 1 from each non-empty bucket first, then fill up to 5
+    for round in 0..2 {
+        for bucket in &buckets {
+            if chosen_seeds.len() >= 5 || bucket.is_empty() {
+                continue;
+            }
+            let stride = 7usize;
+            let idx = (seed_offset * stride + round * 3) % bucket.len();
+            let m = bucket[idx];
+            let key = (m.tmdb_id, m.media_type.clone());
+            if chosen_keys.insert(key) {
+                chosen_seeds.push((m.tmdb_id, m.media_type.clone(), m.title.clone()));
+            }
+        }
+    }
+
+    let seed_titles: Vec<String> = chosen_seeds.iter().map(|(_, _, t)| t.clone()).collect();
+    let shelf_page = (query.seed % 5) + 1;
+
+    // Fan out all TMDB calls concurrently
+    enum RecTaskResult {
+        Seed {
+            seed_title: String,
+            items: Vec<TmdbSummary>,
+        },
+        AnimeTv(Vec<TmdbSummary>),
+        AnimeMovie(Vec<TmdbSummary>),
+        TopMovies(Vec<TmdbSummary>),
+        TopTv(Vec<TmdbSummary>),
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (tmdb_id, media_type, title) in chosen_seeds {
+        let c = client.clone();
+        join_set.spawn(async move {
+            let items = c.recommendations(&media_type, tmdb_id, 1).await.unwrap_or_default();
+            RecTaskResult::Seed {
+                seed_title: title,
+                items,
+            }
+        });
+    }
+    {
+        let c = client.clone();
+        join_set.spawn(async move {
+            RecTaskResult::AnimeTv(c.discover_anime("tv", shelf_page).await.unwrap_or_default())
+        });
+    }
+    {
+        let c = client.clone();
+        join_set.spawn(async move {
+            RecTaskResult::AnimeMovie(
+                c.discover_anime("movie", shelf_page).await.unwrap_or_default(),
+            )
+        });
+    }
+    {
+        let c = client.clone();
+        join_set.spawn(async move {
+            RecTaskResult::TopMovies(c.top_rated("movie", shelf_page).await.unwrap_or_default())
+        });
+    }
+    {
+        let c = client.clone();
+        join_set.spawn(async move {
+            RecTaskResult::TopTv(c.top_rated("tv", shelf_page).await.unwrap_or_default())
+        });
+    }
+
+    let mut personalized_map: HashMap<(i64, String), (TmdbSummary, Vec<String>)> = HashMap::new();
+    let mut anime_tv = Vec::new();
+    let mut anime_movie = Vec::new();
+    let mut top_movies = Vec::new();
+    let mut top_tv = Vec::new();
+
+    while let Some(res) = join_set.join_next().await {
+        let Ok(item) = res else { continue };
+        match item {
+            RecTaskResult::Seed { seed_title, items } => {
+                for s in items.into_iter().take(12) {
+                    if s.vote_average < 5.8 {
+                        continue;
+                    }
+                    let key = (s.tmdb_id, s.media_type.clone());
+                    let entry = personalized_map
+                        .entry(key)
+                        .or_insert_with(|| (s, Vec::new()));
+                    if !entry.1.contains(&seed_title) {
+                        entry.1.push(seed_title.clone());
+                    }
+                }
+            }
+            RecTaskResult::AnimeTv(v) => anime_tv = v,
+            RecTaskResult::AnimeMovie(v) => anime_movie = v,
+            RecTaskResult::TopMovies(v) => top_movies = v,
+            RecTaskResult::TopTv(v) => top_tv = v,
+        }
+    }
+
+    let mark_library = |mut s: TmdbSummary| -> TmdbSummary {
+        if let Some(status) = library_map.get(&(s.tmdb_id, s.media_type.clone())) {
+            s.in_library = status == "available" || status == "partial";
+            s.library_status = Some(status.clone());
+        }
+        s
+    };
+
+    // Rank personalized picks: prefer multi-seed matches, then high TMDB vote_average
+    let mut for_you_scored: Vec<(f64, RecommendedItem)> = personalized_map
+        .into_values()
+        .map(|(summary, reasons)| {
+            let s = mark_library(summary);
+            let reason = if reasons.len() >= 2 {
+                format!("关联《{}》等 {} 部藏品", reasons[0], reasons.len())
+            } else {
+                format!("因为你收藏了《{}》", reasons[0])
+            };
+            let score = (reasons.len() as f64) * 3.0 + s.vote_average;
+            (
+                score,
+                RecommendedItem {
+                    summary: s,
+                    reason: Some(reason),
+                },
+            )
+        })
+        .collect();
+    for_you_scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let for_you_items: Vec<RecommendedItem> = for_you_scored
+        .into_iter()
+        .take(20)
+        .map(|(_, item)| item)
+        .collect();
+
+    // Interleave anime TV and anime movies cleanly
+    let mut anime_combined: Vec<RecommendedItem> = Vec::new();
+    let mut anime_seen: HashSet<(i64, String)> = HashSet::new();
+    let max_anime_len = anime_tv.len().max(anime_movie.len());
+    for i in 0..max_anime_len {
+        if let Some(tv) = anime_tv.get(i).cloned() {
+            let key = (tv.tmdb_id, tv.media_type.clone());
+            if anime_seen.insert(key) {
+                anime_combined.push(RecommendedItem {
+                    summary: mark_library(tv),
+                    reason: Some("高分日漫番剧".to_string()),
+                });
+            }
+        }
+        if let Some(mv) = anime_movie.get(i).cloned() {
+            let key = (mv.tmdb_id, mv.media_type.clone());
+            if anime_seen.insert(key) {
+                anime_combined.push(RecommendedItem {
+                    summary: mark_library(mv),
+                    reason: Some("高分动画电影".to_string()),
+                });
+            }
+        }
+        if anime_combined.len() >= 15 {
+            break;
+        }
+    }
+
+    let top_movie_items: Vec<RecommendedItem> = top_movies
+        .into_iter()
+        .take(15)
+        .map(|s| RecommendedItem {
+            summary: mark_library(s),
+            reason: None,
+        })
+        .collect();
+
+    let top_tv_items: Vec<RecommendedItem> = top_tv
+        .into_iter()
+        .take(15)
+        .map(|s| RecommendedItem {
+            summary: mark_library(s),
+            reason: None,
+        })
+        .collect();
+
+    let mut shelves = Vec::new();
+    if !for_you_items.is_empty() {
+        let preview_seeds = seed_titles
+            .iter()
+            .take(3)
+            .map(|t| format!("《{t}》"))
+            .collect::<Vec<_>>()
+            .join("、");
+        shelves.push(RecommendationShelf {
+            id: "for_you".to_string(),
+            title: "猜你喜欢 · 基于你的片库".to_string(),
+            subtitle: format!("结合你库中的 {preview_seeds} 等作品智能关联匹配"),
+            items: for_you_items,
+        });
+    }
+    if !anime_combined.is_empty() {
+        shelves.push(RecommendationShelf {
+            id: "top_anime".to_string(),
+            title: "高分日漫与动画电影".to_string(),
+            subtitle: "按 TMDB 口碑精选的高分日本番剧与剧场版".to_string(),
+            items: anime_combined,
+        });
+    }
+    if !top_movie_items.is_empty() {
+        shelves.push(RecommendationShelf {
+            id: "top_movies".to_string(),
+            title: "高分口碑电影榜".to_string(),
+            subtitle: "影史高评分必看佳片，支持一键发起请求".to_string(),
+            items: top_movie_items,
+        });
+    }
+    if !top_tv_items.is_empty() {
+        shelves.push(RecommendationShelf {
+            id: "top_tv".to_string(),
+            title: "高分口碑剧集榜".to_string(),
+            subtitle: "高评价口碑剧集精选".to_string(),
+            items: top_tv_items,
+        });
+    }
+
+    Ok(Json(DiscoverRecommendationsResponse {
+        seed: query.seed,
+        seed_titles,
+        shelves,
+    }))
 }
 
 #[utoipa::path(get, path = "/api/indexers", responses((status = 200, body = [Indexer])))]

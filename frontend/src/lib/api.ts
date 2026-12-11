@@ -108,6 +108,34 @@ export interface TmdbSummary {
   library_status?: string | null
 }
 
+export interface RecommendedItem extends TmdbSummary {
+  reason?: string | null
+}
+
+export interface RecommendationShelf {
+  id: string
+  title: string
+  subtitle: string
+  items: RecommendedItem[]
+}
+
+export interface DiscoverBrowseParams {
+  media_type?: string
+  sort_by?: string
+  genre?: string
+  language?: string
+  year_from?: number
+  year_to?: number
+  min_rating?: number
+  page?: number
+}
+
+export interface DiscoverRecommendationsResponse {
+  seed: number
+  seed_titles: string[]
+  shelves: RecommendationShelf[]
+}
+
 export interface Indexer {
   id: number
   name: string
@@ -557,9 +585,29 @@ export const api = {
     request<TmdbSummary[]>(
       `/api/discover/trending?media_type=${encodeURIComponent(mediaType)}&page=${page}`
     ),
+  discoverBrowse: (params: DiscoverBrowseParams) => {
+    const qs = new URLSearchParams()
+    if (params.media_type) qs.set("media_type", params.media_type)
+    if (params.sort_by && params.sort_by !== "trending") qs.set("sort_by", params.sort_by)
+    if (params.genre && params.genre !== "all") qs.set("genre", params.genre)
+    if (params.language && params.language !== "all") qs.set("language", params.language)
+    if (params.year_from) qs.set("year_from", String(params.year_from))
+    if (params.year_to) qs.set("year_to", String(params.year_to))
+    if (params.min_rating && params.min_rating > 0) qs.set("min_rating", String(params.min_rating))
+    qs.set("page", String(params.page ?? 1))
+    return request<TmdbSummary[]>(`/api/discover/browse?${qs.toString()}`)
+  },
   discoverSearch: (q: string, page = 1) =>
     request<TmdbSummary[]>(
       `/api/discover/search?q=${encodeURIComponent(q)}&page=${page}`
+    ),
+  discoverRecommendations: (seed = 0) =>
+    request<DiscoverRecommendationsResponse>(
+      `/api/discover/recommendations?seed=${seed}`
+    ),
+  discoverItemRecommendations: (mediaType: string, tmdbId: number) =>
+    request<TmdbSummary[]>(
+      `/api/discover/${encodeURIComponent(mediaType)}/${tmdbId}/recommendations`
     ),
   listIndexers: () => request<Indexer[]>("/api/indexers"),
   createIndexer: (input: CreateIndexerInput) =>

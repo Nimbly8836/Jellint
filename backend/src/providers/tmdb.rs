@@ -109,6 +109,17 @@ struct RawDetail {
     seasons: Vec<RawSeason>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TmdbDiscoverFilter {
+    pub sort_by: Option<String>,
+    pub genre: Option<String>,
+    pub language: Option<String>,
+    pub year_from: Option<i32>,
+    pub year_to: Option<i32>,
+    pub min_rating: Option<f64>,
+    pub page: u32,
+}
+
 impl TmdbClient {
     pub fn new(http: Client, settings: TmdbSettings) -> Self {
         Self { http, settings }
@@ -264,6 +275,193 @@ impl TmdbClient {
                 })
                 .collect(),
         })
+    }
+
+    pub async fn recommendations(
+        &self,
+        media_type: &str,
+        tmdb_id: i64,
+        page: u32,
+    ) -> AppResult<Vec<TmdbSummary>> {
+        let key = self.require_key()?;
+        if media_type != "movie" && media_type != "tv" {
+            return Err(AppError::BadRequest(format!(
+                "invalid media_type: {media_type}"
+            )));
+        }
+
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/{media_type}/{tmdb_id}/recommendations"))
+            .query(&[
+                ("api_key", key),
+                ("language", &self.settings.language),
+                ("page", &page.to_string()),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB recommendations failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: RawListResponse = resp.json().await?;
+        Ok(body
+            .results
+            .into_iter()
+            .filter_map(|item| map_raw_item(item, Some(media_type)))
+            .collect())
+    }
+
+    pub async fn top_rated(&self, media_type: &str, page: u32) -> AppResult<Vec<TmdbSummary>> {
+        let key = self.require_key()?;
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/{kind}/top_rated"))
+            .query(&[
+                ("api_key", key),
+                ("language", &self.settings.language),
+                ("page", &page.to_string()),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB top_rated failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: RawListResponse = resp.json().await?;
+        Ok(body
+            .results
+            .into_iter()
+            .filter_map(|item| map_raw_item(item, Some(kind)))
+            .collect())
+    }
+
+    pub async fn discover_anime(&self, media_type: &str, page: u32) -> AppResult<Vec<TmdbSummary>> {
+        let key = self.require_key()?;
+        let kind = if media_type == "movie" { "movie" } else { "tv" };
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/discover/{kind}"))
+            .query(&[
+                ("api_key", key),
+                ("language", &self.settings.language),
+                ("with_genres", "16"),
+                ("with_original_language", "ja"),
+                ("sort_by", "vote_average.desc"),
+                ("vote_count.gte", if kind == "movie" { "300" } else { "200" }),
+                ("page", &page.to_string()),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB discover anime failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: RawListResponse = resp.json().await?;
+        Ok(body
+            .results
+            .into_iter()
+            .filter_map(|item| map_raw_item(item, Some(kind)))
+            .collect())
+    }
+
+    pub async fn discover_filtered(
+        &self,
+        media_type: &str,
+        filter: &TmdbDiscoverFilter,
+    ) -> AppResult<Vec<TmdbSummary>> {
+        let key = self.require_key()?;
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let date_field = if kind == "tv" {
+            "first_air_date"
+        } else {
+            "primary_release_date"
+        };
+
+        let sort_by = match filter.sort_by.as_deref() {
+            Some("vote_average.desc") => "vote_average.desc".to_string(),
+            Some("vote_count.desc") => "vote_count.desc".to_string(),
+            Some("release_date.desc") => format!("{date_field}.desc"),
+            Some("release_date.asc") => format!("{date_field}.asc"),
+            _ => "popularity.desc".to_string(),
+        };
+
+        let page_str = filter.page.max(1).to_string();
+        let mut params: Vec<(String, String)> = vec![
+            ("api_key".into(), key.to_string()),
+            ("language".into(), self.settings.language.clone()),
+            ("sort_by".into(), sort_by.clone()),
+            ("page".into(), page_str),
+            ("include_adult".into(), "false".into()),
+        ];
+
+        if let Some(ref genre) = filter.genre {
+            let trimmed = genre.trim();
+            if !trimmed.is_empty() {
+                params.push(("with_genres".into(), trimmed.to_string()));
+            }
+        }
+        if let Some(ref lang) = filter.language {
+            let trimmed = lang.trim();
+            if !trimmed.is_empty() {
+                params.push(("with_original_language".into(), trimmed.to_string()));
+            }
+        }
+        if let Some(yf) = filter.year_from {
+            params.push((format!("{date_field}.gte"), format!("{yf}-01-01")));
+        }
+        if let Some(yt) = filter.year_to {
+            params.push((format!("{date_field}.lte"), format!("{yt}-12-31")));
+        }
+        if let Some(mr) = filter.min_rating {
+            if mr > 0.0 {
+                params.push(("vote_average.gte".into(), format!("{mr:.1}")));
+            }
+        }
+
+        // Prevent obscure 1-vote titles from dominating rating/date sorts
+        let needs_min_votes = sort_by == "vote_average.desc"
+            || filter.min_rating.is_some_and(|r| r >= 6.0);
+        if needs_min_votes {
+            params.push((
+                "vote_count.gte".into(),
+                if kind == "tv" { "100" } else { "150" }.into(),
+            ));
+        }
+
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/discover/{kind}"))
+            .query(&params)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB discover failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: RawListResponse = resp.json().await?;
+        Ok(body
+            .results
+            .into_iter()
+            .filter_map(|item| map_raw_item(item, Some(kind)))
+            .collect())
     }
 }
 
