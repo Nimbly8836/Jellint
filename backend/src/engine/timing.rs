@@ -1167,6 +1167,13 @@ fn evaluate_rate(
     let strong_corr = best_score >= 0.25 && peak_z >= 4.0;
     let all_supported = supported.iter().all(|&b| b);
     let supported_count = supported.iter().filter(|&&b| b).count();
+    let supported_mean = window_scores
+        .iter()
+        .zip(&supported)
+        .filter(|(_, &ok)| ok)
+        .map(|(&s, _)| s)
+        .sum::<f64>()
+        / (supported_count.max(1) as f64);
     let interior_outlier_ok = supported.len() >= 4
         && supported_count == supported.len() - 1
         && *supported.first().unwrap_or(&false)
@@ -1177,16 +1184,18 @@ fn evaluate_rate(
             .zip(&supported)
             .filter(|(_, &ok)| ok)
             .all(|(&s, _)| s >= 0.18)
-        && (window_scores
-            .iter()
-            .zip(&supported)
-            .filter(|(_, &ok)| ok)
-            .map(|(&s, _)| s)
-            .sum::<f64>()
-            / (supported_count.max(1) as f64))
-            >= 0.25;
+        && supported_mean >= 0.25;
+    // Handles quiet dramas / silent epilogue or credits edge windows where 1-2 windows
+    // have sparse speech, while >=2/3 of windows lock onto the exact same offset with zero conflict.
+    let majority_strong_ok = supported.len() >= 5
+        && supported_count * 3 >= supported.len() * 2
+        && !conflicting.iter().any(|&c| c)
+        && best_score >= 0.25
+        && peak_z >= 5.5
+        && supported_mean >= 0.30;
 
-    let accepted = (strong_peak || strong_corr) && (all_supported || interior_outlier_ok);
+    let accepted =
+        (strong_peak || strong_corr) && (all_supported || interior_outlier_ok || majority_strong_ok);
 
     Some(RateEval {
         rate,

@@ -498,6 +498,7 @@ export interface SubtitlePreviewResponse {
 
 export interface DownloadSubtitleResponse {
   saved_path: string
+  saved_count?: number
   bytes: number
   message: string
   timing?: TimingVerdict | null
@@ -822,12 +823,16 @@ export const api = {
   searchSubtitles: (
     title: string,
     tmdbId?: number,
-    lang: "zh" | "en" | "all" = "zh"
+    lang: "zh" | "en" | "all" = "zh",
+    season?: number,
+    episode?: number
   ) =>
     request<SubtitleCandidate[]>(
       `/api/subtitles/search?title=${encodeURIComponent(title)}${
         tmdbId ? `&tmdb_id=${tmdbId}` : ""
-      }&lang=${encodeURIComponent(lang)}`
+      }&lang=${encodeURIComponent(lang)}${
+        season !== undefined ? `&season=${season}` : ""
+      }${episode !== undefined ? `&episode=${episode}` : ""}`
     ),
   downloadSubtitle: (payload: {
     media_id: number
@@ -837,6 +842,7 @@ export const api = {
     filename: string
     language: string
     episode?: number
+    relative_path?: string
     auto_translate?: boolean
   }) =>
     request<DownloadSubtitleResponse>("/api/subtitles/download", {
@@ -853,10 +859,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
     }),
-  translateSubtitle: (media_id: number) =>
+  translateSubtitle: (media_id: number, relative_path?: string) =>
     request<TranslateSubtitleResponse>("/api/subtitles/translate", {
       method: "POST",
-      body: JSON.stringify({ media_id }),
+      body: JSON.stringify(
+        relative_path ? { media_id, relative_path } : { media_id }
+      ),
     }),
 }
 

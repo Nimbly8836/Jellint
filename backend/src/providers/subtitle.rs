@@ -88,8 +88,30 @@ fn is_english_tsukihime_lang(lang: &str) -> bool {
     l == "en" || l == "eng" || l.starts_with("en-") || l.contains("english")
 }
 
-fn score_subtitle_entry(name: &str, preferred_episode: Option<i32>) -> Option<(i32, &'static str)> {
-    let lower = name.to_lowercase();
+#[derive(Debug, Clone)]
+pub struct ExtractedSubtitleFile {
+    pub filename: String,
+    pub ext: String,
+    pub bytes: Vec<u8>,
+    pub score: i32,
+}
+
+fn score_subtitle_entry_with_lang(
+    name: &str,
+    preferred_episode: Option<i32>,
+    prefer_english: bool,
+) -> Option<(i32, &'static str)> {
+    // Skip macOS archive junk (__MACOSX/._foo.srt)
+    let normalized = name.replace('\\', "/");
+    let lower = normalized.to_lowercase();
+    if lower.contains("__macosx/") {
+        return None;
+    }
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if basename.starts_with("._") {
+        return None;
+    }
+
     let ext = if lower.ends_with(".ass") {
         "ass"
     } else if lower.ends_with(".ssa") {
@@ -105,25 +127,57 @@ fn score_subtitle_entry(name: &str, preferred_episode: Option<i32>) -> Option<(i
     let mut score = 0i32;
     if ext == "ass" {
         score += 20;
+    } else if ext == "srt" {
+        score += 10;
     }
-    if lower.contains("chs")
+
+    let is_chs = lower.contains("chs")
         || lower.contains("zh-hans")
         || lower.contains(".sc.")
-        || lower.contains("简")
-    {
-        score += 50;
-    } else if lower.contains("cht")
+        || lower.contains("_sc.")
+        || lower.contains("简");
+    let is_cht = lower.contains("cht")
         || lower.contains("zh-hant")
         || lower.contains(".tc.")
-        || lower.contains("繁")
-    {
-        score += 35;
-    } else if lower.contains("zh") || lower.contains("chi") || lower.contains("中") {
-        score += 30;
+        || lower.contains("_tc.")
+        || lower.contains("繁");
+    let is_zh = is_chs || is_cht || lower.contains("zh") || lower.contains("chi") || lower.contains("中");
+    let is_en = lower.contains(".eng")
+        || lower.contains("_eng")
+        || lower.contains("-eng")
+        || lower.contains(".en.")
+        || lower.contains("_en.")
+        || lower.contains("-en.")
+        || lower.contains("english");
+
+    if prefer_english {
+        if is_en {
+            score += 50;
+        } else if !is_zh {
+            score += 15;
+        } else {
+            score += 5;
+        }
+    } else {
+        if is_chs {
+            score += 50;
+        } else if is_cht {
+            score += 35;
+        } else if is_zh {
+            score += 30;
+        }
+        if lower.contains("双语") || lower.contains("bilingual") || lower.contains("简英") {
+            score += 15;
+        }
     }
-    if lower.contains("双语") || lower.contains("bilingual") || lower.contains("简英") {
-        score += 15;
+
+    if lower.contains("signs") || lower.contains("songs") || lower.contains("commentary") {
+        score -= 25;
     }
+    if lower.contains("forced") || lower.contains(".sdh") || lower.contains("sdh.") {
+        score -= 10;
+    }
+
     if let Some(ep) = preferred_episode {
         let ep2 = format!("{ep:02}");
         if lower.contains(&format!("e{ep2}"))
@@ -134,6 +188,10 @@ fn score_subtitle_entry(name: &str, preferred_episode: Option<i32>) -> Option<(i
         }
     }
     Some((score, ext))
+}
+
+fn score_subtitle_entry(name: &str, preferred_episode: Option<i32>) -> Option<(i32, &'static str)> {
+    score_subtitle_entry_with_lang(name, preferred_episode, false)
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -316,6 +374,277 @@ pub fn extract_best_subtitle(
 
     let ext = sniff_subtitle_ext(raw, fallback_filename);
     Ok((ext.to_string(), raw.to_vec()))
+}
+
+fn extract_all_from_external_archive(
+    raw: &[u8],
+    archive_ext: &str,
+    prefer_english: bool,
+) -> AppResult<Vec<ExtractedSubtitleFile>> {
+    let work_dir = std::env::temp_dir().join(format!("jellint-sub-{}", uuid::Uuid::new_v4()));
+    let out_dir = work_dir.join("out");
+    std::fs::create_dir_all(&out_dir)?;
+    let _guard = TempDirGuard(work_dir.clone());
+
+    let archive_path = work_dir.join(format!("archive.{archive_ext}"));
+    std::fs::write(&archive_path, raw)?;
+
+    let extracted = Command::new("7z")
+        .arg("x")
+        .arg("-y")
+        .arg("-bd")
+        .arg(format!("-o{}", out_dir.display()))
+        .arg(&archive_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        || Command::new("bsdtar")
+            .arg("-xf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&out_dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+    if !extracted {
+        return Err(AppError::Upstream(format!(
+            "无法解压 .{archive_ext} 字幕压缩包（请确认本机已安装 7z 或 bsdtar）"
+        )));
+    }
+
+    let mut files = Vec::new();
+    collect_files_recursive(&out_dir, &mut files);
+
+    let mut results = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&out_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+        let Some((score, ext)) = score_subtitle_entry_with_lang(&rel, None, prefer_english) else {
+            continue;
+        };
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                results.push(ExtractedSubtitleFile {
+                    filename: rel,
+                    ext: ext.to_string(),
+                    bytes,
+                    score,
+                });
+            }
+        }
+    }
+
+    if !results.is_empty() {
+        results.sort_by(|a, b| b.score.cmp(&a.score));
+        return Ok(results);
+    }
+
+    if files.len() == 1 {
+        if let Ok(bytes) = std::fs::read(&files[0]) {
+            if let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(512)]) {
+                let ext = if text.contains("[Script Info]") {
+                    Some("ass")
+                } else if text.contains("-->") {
+                    Some("srt")
+                } else {
+                    None
+                };
+                if let Some(ext) = ext {
+                    let filename = files[0]
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("subtitle")
+                        .to_string();
+                    return Ok(vec![ExtractedSubtitleFile {
+                        filename,
+                        ext: ext.to_string(),
+                        bytes,
+                        score: 10,
+                    }]);
+                }
+            }
+        }
+    }
+
+    Err(AppError::Upstream(format!(
+        ".{archive_ext} 压缩包中未找到 .ass / .srt 字幕文件"
+    )))
+}
+
+/// Extracts ALL valid subtitle files from a ZIP / RAR / 7z / GZIP / XZ archive or raw subtitle payload.
+/// Sorted descending by quality/language score.
+pub fn extract_all_subtitles(
+    raw: &[u8],
+    fallback_filename: &str,
+    prefer_english: bool,
+) -> AppResult<Vec<ExtractedSubtitleFile>> {
+    // ZIP magic header: PK\x03\x04
+    if raw.len() >= 4 && &raw[..4] == b"PK\x03\x04" {
+        let reader = Cursor::new(raw);
+        let mut archive = zip::ZipArchive::new(reader)
+            .map_err(|e| AppError::Upstream(format!("failed to read subtitle ZIP archive: {e}")))?;
+
+        let mut results = Vec::new();
+        for idx in 0..archive.len() {
+            let Ok(mut entry) = archive.by_index(idx) else {
+                continue;
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            let Some((score, ext)) = score_subtitle_entry_with_lang(&name, None, prefer_english)
+            else {
+                continue;
+            };
+
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                results.push(ExtractedSubtitleFile {
+                    filename: name,
+                    ext: ext.to_string(),
+                    bytes: buf,
+                    score,
+                });
+            }
+        }
+
+        if !results.is_empty() {
+            results.sort_by(|a, b| b.score.cmp(&a.score));
+            return Ok(results);
+        }
+        return Err(AppError::Upstream(
+            "ZIP 压缩包中未找到 .ass / .srt 字幕文件".to_string(),
+        ));
+    }
+
+    if raw.len() >= 6 && &raw[..6] == b"Rar!\x1a\x07" {
+        return extract_all_from_external_archive(raw, "rar", prefer_english);
+    }
+    if raw.len() >= 6 && &raw[..6] == b"7z\xbc\xaf\x27\x1c" {
+        return extract_all_from_external_archive(raw, "7z", prefer_english);
+    }
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        return extract_all_from_external_archive(raw, "gz", prefer_english);
+    }
+    if raw.len() >= 6 && &raw[..6] == b"\xfd7zXZ\x00" {
+        if let Ok(mut child) = Command::new("xz")
+            .args(["-dc"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(raw);
+            }
+            if let Ok(out) = child.wait_with_output() {
+                if out.status.success() && !out.stdout.is_empty() {
+                    let ext = sniff_subtitle_ext(&out.stdout, fallback_filename);
+                    let score = score_subtitle_entry_with_lang(
+                        fallback_filename,
+                        None,
+                        prefer_english,
+                    )
+                    .map(|(s, _)| s)
+                    .unwrap_or(10);
+                    return Ok(vec![ExtractedSubtitleFile {
+                        filename: fallback_filename.to_string(),
+                        ext: ext.to_string(),
+                        bytes: out.stdout,
+                        score,
+                    }]);
+                }
+            }
+        }
+        return extract_all_from_external_archive(raw, "xz", prefer_english);
+    }
+
+    let ext = sniff_subtitle_ext(raw, fallback_filename);
+    let score = score_subtitle_entry_with_lang(fallback_filename, None, prefer_english)
+        .map(|(s, _)| s)
+        .unwrap_or(10);
+    Ok(vec![ExtractedSubtitleFile {
+        filename: fallback_filename.to_string(),
+        ext: ext.to_string(),
+        bytes: raw.to_vec(),
+        score,
+    }])
+}
+
+/// Parses `(season, episode)` from a subtitle filename or relative archive path
+/// (handles `S01E02`, `Chernobyl_S01E02`, `1x02`, `EP02`, `E02`, `第02集`, `[02]`, `02.chs.srt`,
+/// and season folder names like `Season 1/02.srt`).
+pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>) {
+    static RE_1X02: OnceLock<Regex> = OnceLock::new();
+    static RE_EP_ONLY: OnceLock<Regex> = OnceLock::new();
+    static RE_LEADING_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_SEASON_DIR: OnceLock<Regex> = OnceLock::new();
+
+    let normalized_path = name.replace('\\', "/");
+    let basename = normalized_path.rsplit('/').next().unwrap_or(&normalized_path);
+    // Replace underscores with dots so `\b` word-boundary regexes match `_S01E02_`
+    let clean_base = basename.replace('_', ".");
+    let parsed = crate::engine::parser::parse_release_title(&clean_base);
+
+    let mut season = parsed.season;
+    let mut episode = parsed.episode;
+
+    // Try `1x02`
+    if episode.is_none() {
+        let re = RE_1X02.get_or_init(|| {
+            Regex::new(r"(?i)(?:^|[^0-9a-z])(\d{1,2})x(\d{1,4})(?:[^0-9a-z]|$)").unwrap()
+        });
+        if let Some(caps) = re.captures(&clean_base) {
+            if season.is_none() {
+                season = caps[1].parse().ok();
+            }
+            episode = caps[2].parse().ok();
+        }
+    }
+
+    // Try standalone `E02` / `EP02` / `Episode.02`
+    if episode.is_none() {
+        let re = RE_EP_ONLY.get_or_init(|| {
+            Regex::new(r"(?i)(?:^|[^0-9a-z])(?:ep?|episode)[\s._-]*(\d{1,4})(?:[^0-9a-z]|$)")
+                .unwrap()
+        });
+        if let Some(caps) = re.captures(&clean_base) {
+            let n: Option<i32> = caps[1].parse().ok();
+            if matches!(n, Some(v) if (1..=999).contains(&v)) {
+                episode = n;
+            }
+        }
+    }
+
+    // Try leading episode number like `01.srt`, `02.chs.ass`, `03 - Title.srt`
+    if episode.is_none() {
+        let re = RE_LEADING_NUM
+            .get_or_init(|| Regex::new(r"^\s*(\d{1,3})(?:[.\s\-]|$)").unwrap());
+        if let Some(caps) = re.captures(&clean_base) {
+            let n: Option<i32> = caps[1].parse().ok();
+            if matches!(n, Some(v) if (1..=999).contains(&v) && !matches!(v, 264 | 265 | 480 | 720))
+            {
+                episode = n;
+            }
+        }
+    }
+
+    // Infer season from parent folder in archive path (e.g. `Season 1/02.srt` or `S02/E01.ass`)
+    if season.is_none() && normalized_path.contains('/') {
+        let parent = normalized_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let re = RE_SEASON_DIR
+            .get_or_init(|| Regex::new(r"(?i)(?:season|s)[\s._-]*(\d{1,2})(?:[^0-9]|$)").unwrap());
+        if let Some(caps) = re.captures(parent) {
+            season = caps[1].parse().ok();
+        }
+    }
+
+    (season, episode)
 }
 
 fn sniff_subtitle_ext(raw: &[u8], fallback_filename: &str) -> &'static str {
@@ -1952,5 +2281,58 @@ mod tests {
         assert!(score_title_relevance("【龙猫】My Neighbor Totoro (1988)", "龙猫") >= 85);
         assert!(score_title_relevance("Chernobyl - S01 (2019 2160p DV HDR)", "Chernobyl") >= 85);
         assert!(score_title_relevance("My.Neighbor.Totoro.1988.1080p.BluRay", "My Neighbor Totoro") >= 85);
+    }
+
+    #[test]
+    fn extracts_all_subtitles_from_multi_episode_zip_and_parses_episodes() {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            for ep in 1..=5 {
+                zip.start_file(format!("Chernobyl_S01E{ep:02}.chs.ass"), opts)
+                    .unwrap();
+                zip.write_all(format!("[Script Info]\nTitle: Ep{ep} CHS\n").as_bytes())
+                    .unwrap();
+                zip.start_file(format!("Chernobyl_S01E{ep:02}.eng.srt"), opts)
+                    .unwrap();
+                zip.write_all(format!("1\n00:00:01,000 --> 00:00:02,000\nEp{ep} EN\n").as_bytes())
+                    .unwrap();
+            }
+            // Add macOS junk file that should be ignored
+            zip.start_file("__MACOSX/._Chernobyl_S01E01.chs.ass", opts)
+                .unwrap();
+            zip.write_all(b"junk").unwrap();
+            zip.finish().unwrap();
+        }
+        let raw = cursor.into_inner();
+
+        let zh_all = extract_all_subtitles(&raw, "Chernobyl.S01.zip", false).unwrap();
+        assert_eq!(zh_all.len(), 10);
+        // Top 5 should be .chs.ass files
+        assert!(zh_all[0].filename.ends_with(".chs.ass"));
+
+        // Verify episode parsing across diverse conventions
+        assert_eq!(
+            parse_episode_key_from_filename("Chernobyl_S01E03.chs.ass"),
+            (Some(1), Some(3))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("Season 2/04.eng.srt"),
+            (Some(2), Some(4))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("Chernobyl.1x05.WEBRip.srt"),
+            (Some(1), Some(5))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("EP02.chs.srt"),
+            (None, Some(2))
+        );
+
+        // When prefer_english = true, .eng.srt scores higher than .chs.ass
+        let en_all = extract_all_subtitles(&raw, "Chernobyl.S01.zip", true).unwrap();
+        assert!(en_all[0].filename.ends_with(".eng.srt"));
     }
 }

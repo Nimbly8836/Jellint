@@ -24,6 +24,7 @@ use crate::engine::ass_cleaner::{
     decode_subtitle_bytes, llm_subtitle_filename, parse_subtitle_bytes_to_cues,
     parse_subtitle_preview, render_bilingual_ass, DialogueCue, SubtitlePreviewCue,
 };
+use crate::engine::llm_guard;
 use crate::engine::organizer::{
     apply_episode_offset, audit_existing_naming, build_destination_path, cleanup_empty_dirs,
     infer_season_from_path, is_sample_or_extra, is_video_file, map_jellyfin_path_to_local,
@@ -41,9 +42,10 @@ use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClie
 use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
-    convert_trad_to_simp_bytes, extract_best_subtitle, extract_embedded_text_cues_with_pid,
-    load_cached_cues, normalize_lang_tag, save_cached_cues, score_title_relevance,
-    subtitle_cache_path, AnimeToshoProvider, OpenAiSubtitleTranslator, OpenSubtitlesProvider,
+    convert_trad_to_simp_bytes, extract_all_subtitles, extract_best_subtitle,
+    extract_embedded_text_cues_with_pid, load_cached_cues, normalize_lang_tag,
+    parse_episode_key_from_filename, save_cached_cues, score_title_relevance, subtitle_cache_path,
+    AnimeToshoProvider, ExtractedSubtitleFile, OpenAiSubtitleTranslator, OpenSubtitlesProvider,
     R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider, SubtitleSearchQuery,
     TsukiHimeProvider,
 };
@@ -249,6 +251,9 @@ pub struct DownloadSubtitleInput {
     pub filename: String,
     pub language: String,
     pub episode: Option<i32>,
+    /// Optional relative path to a specific episode video inside a TV series directory.
+    #[serde(default)]
+    pub relative_path: Option<String>,
     #[serde(default)]
     pub skip_timing_check: bool,
     /// When true (typically for downloaded English subtitles), immediately launch LLM bilingual translation.
@@ -259,6 +264,7 @@ pub struct DownloadSubtitleInput {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DownloadSubtitleResponse {
     pub saved_path: String,
+    pub saved_count: usize,
     pub bytes: usize,
     pub message: String,
     pub timing: Option<TimingVerdict>,
@@ -331,6 +337,9 @@ pub struct AutoGrabSubtitlesResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct TranslateSubtitleInput {
     pub media_id: i64,
+    /// Optional relative path to translate a single specific episode inside a TV series directory.
+    #[serde(default)]
+    pub relative_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -3209,15 +3218,46 @@ async fn retry_job(
     }
 
     // 1. LLM bilingual subtitle translation -> restart same job_id in place
-    if let Some(media_title) = job.title.strip_prefix("LLM 双语翻译：") {
+    if let Some(raw_target) = job.title.strip_prefix("LLM 双语翻译：") {
         let all_media = state.db.list_media().await?;
-        let media = all_media
-            .into_iter()
-            .find(|m| m.title == media_title.trim())
-            .ok_or_else(|| AppError::NotFound(format!("媒体库中未找到《{media_title}》")))?;
+        let trimmed = raw_target.trim();
+        let (media, rel_path) = if let Some(m) = all_media.iter().find(|m| m.title == trimmed) {
+            (m.clone(), None)
+        } else if let Some((base_title, ep_tag)) = trimmed.rsplit_once(' ') {
+            let m = all_media
+                .iter()
+                .find(|m| m.title == base_title.trim())
+                .cloned()
+                .ok_or_else(|| AppError::NotFound(format!("媒体库中未找到《{trimmed}》")))?;
+            let (s_opt, e_opt) = parse_episode_key_from_filename(ep_tag);
+            let mut found_rel = None;
+            if let (Some(s), Some(e), Some(raw_p)) = (s_opt, e_opt, m.library_path.as_deref()) {
+                let settings = state.db.get_app_settings(&state.config).await?;
+                let local_p = PathBuf::from(map_jellyfin_path_to_local(
+                    raw_p,
+                    &settings.jellyfin.path_prefix,
+                    &settings.jellyfin.local_path_prefix,
+                ));
+                if local_p.is_dir() {
+                    let eps = tokio::task::spawn_blocking(move || scan_series_episodes(&local_p))
+                        .await
+                        .unwrap_or_default();
+                    found_rel = eps
+                        .into_iter()
+                        .find(|ep| ep.season == s && ep.episode == e)
+                        .map(|ep| ep.relative_path);
+                }
+            }
+            (m, found_rel)
+        } else {
+            return Err(AppError::NotFound(format!("媒体库中未找到《{trimmed}》")));
+        };
         let res = translate_subtitle_with_job(
             state,
-            TranslateSubtitleInput { media_id: media.id },
+            TranslateSubtitleInput {
+                media_id: media.id,
+                relative_path: rel_path,
+            },
             Some(id),
         )
         .await?;
@@ -3605,7 +3645,10 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
                 }
                 let _ = translate_subtitle(
                     State(state.clone()),
-                    Json(TranslateSubtitleInput { media_id: media.id }),
+                    Json(TranslateSubtitleInput {
+                        media_id: media.id,
+                        relative_path: None,
+                    }),
                 )
                 .await;
                 summary_parts.push(format!("启动 LLM 翻译《{}》", media.title));
@@ -4643,16 +4686,245 @@ async fn download_subtitle(
         }
     };
 
-    let (ext, mut sub_bytes) = extract_best_subtitle(&raw_bytes, &input.filename, input.episode)?;
+    let prefer_english = normalize_lang_tag(&input.language) == "en";
+
+    // TV Series Season-Pack / Multi-Episode Unpack Mode
+    if media.media_type == "tv"
+        && local_media_path.is_dir()
+        && input.relative_path.is_none()
+        && input.episode.is_none()
+    {
+        let raw_for_extract = raw_bytes.clone();
+        let fname_for_extract = input.filename.clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_all_subtitles(&raw_for_extract, &fname_for_extract, prefer_english)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("subtitle unpack join error: {e}")))??;
+
+        let dir_for_scan = local_media_path.clone();
+        let episodes = tokio::task::spawn_blocking(move || scan_series_episodes(&dir_for_scan))
+            .await
+            .unwrap_or_default();
+
+        let matched = match_extracted_to_episodes(&extracted, &episodes);
+        if !matched.is_empty() {
+            let total_matched = matched.len();
+            let mut saved_paths: Vec<String> = Vec::new();
+            let mut total_bytes = 0usize;
+            let mut first_verdict: Option<TimingVerdict> = None;
+            let mut rejected_notes: Vec<String> = Vec::new();
+
+            for (idx, (ep, cand_files)) in matched.into_iter().enumerate() {
+                let mut saved_ep = false;
+                let mut last_reject: Option<String> = None;
+
+                let timing_ref = if settings.subtitles.timing_validation_enabled
+                    && !input.skip_timing_check
+                {
+                    if let Some(jid) = job_id {
+                        let pct = 0.25 + 0.65 * ((idx + 1) as f64 / total_matched.max(1) as f64);
+                        let _ = state
+                            .db
+                            .update_job_step(
+                                jid,
+                                pct,
+                                &format!(
+                                    "季包拆解校验 ({}/{total_matched})：S{:02}E{:02}",
+                                    idx + 1,
+                                    ep.season,
+                                    ep.episode
+                                ),
+                                &format!(
+                                    "校验 S{:02}E{:02}（包内 {} 个候选字幕）",
+                                    ep.season,
+                                    ep.episode,
+                                    cand_files.len()
+                                ),
+                            )
+                            .await;
+                    }
+                    extract_or_load_reference(&ep.path, &state.config.timing_cache_dir())
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+
+                for mut file in cand_files {
+                    let mut lang_tag = normalize_lang_tag(&input.language);
+                    if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
+                        let b = file.bytes.clone();
+                        if let Ok(Some(converted)) =
+                            tokio::task::spawn_blocking(move || convert_trad_to_simp_bytes(&b))
+                                .await
+                        {
+                            file.bytes = converted;
+                            lang_tag = "zh-Hans";
+                        }
+                    }
+
+                    if let Some(ref reference) = timing_ref {
+                        let sub_text = decode_subtitle_bytes(&file.bytes);
+                        let (verdict, aligned) = validate_and_align_subtitle(
+                            reference,
+                            &sub_text,
+                            settings.subtitles.timing_auto_shift,
+                            Some(ep.path.as_path()),
+                        )
+                        .await;
+                        if !verdict.accepted {
+                            last_reject = Some(format!(
+                                "S{:02}E{:02}: {}",
+                                ep.season, ep.episode, verdict.summary
+                            ));
+                            continue;
+                        }
+                        if let Some(fixed) = aligned {
+                            file.bytes = fixed.into_bytes();
+                        }
+                        if first_verdict.is_none() {
+                            first_verdict = Some(verdict);
+                        }
+                    }
+
+                    let stem = ep
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("subtitle");
+                    let parent = ep.path.parent().unwrap_or(&local_media_path);
+                    let target_path = parent.join(format!("{stem}.{lang_tag}.{}", file.ext));
+                    std::fs::write(&target_path, &file.bytes)?;
+                    total_bytes += file.bytes.len();
+                    saved_paths.push(target_path.to_string_lossy().into_owned());
+                    saved_ep = true;
+                    break;
+                }
+
+                if !saved_ep {
+                    if let Some(r) = last_reject {
+                        rejected_notes.push(r);
+                    }
+                }
+            }
+
+            if saved_paths.is_empty() {
+                let err_msg = format!(
+                    "季包中匹配到 {total_matched} 集，但均未通过时间轴校验：{}",
+                    rejected_notes.join("；")
+                );
+                if let Some(jid) = job_id {
+                    let _ = state
+                        .db
+                        .finish_job(jid, "failed", None, Some(&err_msg))
+                        .await;
+                }
+                return Err(AppError::BadRequest(err_msg));
+            }
+
+            let saved_count = saved_paths.len();
+            if !prefer_english {
+                recompute_series_subtitle_status(
+                    &state.db,
+                    media.id,
+                    &local_media_path,
+                    Some(&format!("{} 写入 {} 集", input.provider, saved_count)),
+                )
+                .await;
+            }
+
+            if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+                let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+                let _ = jf.refresh_library().await;
+            }
+
+            let reject_note = if rejected_notes.is_empty() {
+                String::new()
+            } else {
+                format!("（跳过 {} 集验轴未通过）", rejected_notes.len())
+            };
+            let first_saved = saved_paths[0].clone();
+            let mut summary_msg = if saved_count > 1 {
+                format!(
+                    "季包拆解完成：已为 {saved_count}/{} 集写入字幕{reject_note}",
+                    episodes.len()
+                )
+            } else {
+                format!("已匹配并保存至 {first_saved}{reject_note}")
+            };
+
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .finish_job(jid, "completed", Some(&summary_msg), None)
+                    .await;
+            }
+
+            if input.auto_translate {
+                match translate_subtitle_with_job(
+                    state.clone(),
+                    TranslateSubtitleInput {
+                        media_id: media.id,
+                        relative_path: None,
+                    },
+                    None,
+                )
+                .await
+                {
+                    Ok(tr) => {
+                        summary_msg.push_str(&format!(
+                            "；已自动启动后台整季 LLM 双语翻译（{}）",
+                            tr.message
+                        ));
+                    }
+                    Err(err) => {
+                        summary_msg.push_str(&format!("；但自动启动 LLM 翻译失败：{err}"));
+                    }
+                }
+            }
+
+            return Ok(Json(DownloadSubtitleResponse {
+                saved_path: first_saved,
+                saved_count,
+                bytes: total_bytes,
+                message: summary_msg,
+                timing: first_verdict,
+            }));
+        }
+    }
+
+    let raw_for_extract = raw_bytes.clone();
+    let fname_for_extract = input.filename.clone();
+    let ep_hint = input.episode;
+    let (ext, mut sub_bytes) = tokio::task::spawn_blocking(move || {
+        if prefer_english && ep_hint.is_none() {
+            extract_all_subtitles(&raw_for_extract, &fname_for_extract, true)
+                .map(|mut all| {
+                    let top = all.remove(0);
+                    (top.ext, top.bytes)
+                })
+        } else {
+            extract_best_subtitle(&raw_for_extract, &fname_for_extract, ep_hint)
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("subtitle extract join error: {e}")))??;
+
     let mut lang_tag = normalize_lang_tag(&input.language);
     if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
-        if let Some(converted) = convert_trad_to_simp_bytes(&sub_bytes) {
+        let b = sub_bytes.clone();
+        if let Ok(Some(converted)) =
+            tokio::task::spawn_blocking(move || convert_trad_to_simp_bytes(&b)).await
+        {
             sub_bytes = converted;
             lang_tag = "zh-Hans";
         }
     }
 
-    let video_file = if local_media_path.is_file() {
+    let video_file = if let Some(ref rel) = input.relative_path {
+        Some(resolve_safe_relative_video(&local_media_path, rel)?)
+    } else if local_media_path.is_file() {
         Some(local_media_path.clone())
     } else {
         find_video_in_dir(&local_media_path, input.episode)
@@ -4686,7 +4958,7 @@ async fn download_subtitle(
             }
             match extract_or_load_reference(vf, &state.config.timing_cache_dir()).await {
                 Ok(reference) => {
-                    let sub_text = String::from_utf8_lossy(&sub_bytes).into_owned();
+                    let sub_text = decode_subtitle_bytes(&sub_bytes);
                     let (verdict, aligned) = validate_and_align_subtitle(
                         &reference,
                         &sub_text,
@@ -4730,16 +5002,25 @@ async fn download_subtitle(
         .as_ref()
         .map(|v| format!(" · {}", v.summary))
         .unwrap_or_default();
-    let is_english_sub = normalize_lang_tag(&input.language) == "en";
-    if !is_english_sub {
-        let summary = format!("已下载外挂字幕 ({}){timing_note}", input.provider);
-        let _ = sqlx::query(
-            "UPDATE media_items SET subtitle_status = 'external', subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
-        )
-        .bind(&summary)
-        .bind(media.id)
-        .execute(state.db.pool())
-        .await;
+    if !prefer_english {
+        if media.media_type == "tv" && local_media_path.is_dir() {
+            recompute_series_subtitle_status(
+                &state.db,
+                media.id,
+                &local_media_path,
+                Some(&format!("已下载 ({}){timing_note}", input.provider)),
+            )
+            .await;
+        } else {
+            let summary = format!("已下载外挂字幕 ({}){timing_note}", input.provider);
+            let _ = sqlx::query(
+                "UPDATE media_items SET subtitle_status = 'external', subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
+            )
+            .bind(&summary)
+            .bind(media.id)
+            .execute(state.db.pool())
+            .await;
+        }
     }
 
     if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
@@ -4765,6 +5046,7 @@ async fn download_subtitle(
             state.clone(),
             TranslateSubtitleInput {
                 media_id: media.id,
+                relative_path: input.relative_path.clone(),
             },
             None,
         )
@@ -4781,6 +5063,7 @@ async fn download_subtitle(
 
     Ok(Json(DownloadSubtitleResponse {
         saved_path: saved_str.clone(),
+        saved_count: 1,
         bytes: sub_bytes.len(),
         message: format!("字幕已保存到 {saved_str}{timing_note}{extra_note}"),
         timing: timing_verdict,
@@ -5002,6 +5285,7 @@ async fn execute_auto_grab_subtitles(
     let limit = input.limit.unwrap_or(15).clamp(1, 50);
 
     let all_media = state.db.list_media().await?;
+    let explicit_ids = input.ids.as_ref().is_some_and(|v| !v.is_empty());
     let targets: Vec<MediaItem> = if let Some(ids) = input.ids.filter(|v| !v.is_empty()) {
         let id_set: HashSet<i64> = ids.into_iter().collect();
         all_media
@@ -5105,6 +5389,30 @@ async fn execute_auto_grab_subtitles(
                 saved_path: None,
                 message: "本机路径不存在".into(),
             });
+            continue;
+        }
+
+        // TV Series / Anime: Season-pack unpack + per-episode fallback
+        if media.media_type == "tv" && local_path.is_dir() {
+            let tv_res = auto_grab_tv_series_subtitles(
+                &state,
+                &settings,
+                &media,
+                &local_path,
+                min_score,
+                explicit_ids,
+                job_id,
+                step_num,
+                total_targets,
+                idx,
+            )
+            .await;
+            match tv_res.status.as_str() {
+                "downloaded" => downloaded += 1,
+                "failed" => failed += 1,
+                _ => skipped += 1,
+            }
+            items.push(tv_res);
             continue;
         }
 
@@ -5646,12 +5954,718 @@ async fn execute_auto_grab_subtitles(
     })
 }
 
+async fn download_candidate_bytes(
+    state: &AppState,
+    settings: &AppSettings,
+    cand: &SubtitleCandidate,
+) -> AppResult<Vec<u8>> {
+    match cand.provider.as_str() {
+        "opensubtitles" => {
+            OpenSubtitlesProvider::new(
+                state.http.clone(),
+                settings.subtitles.opensubtitles_api_key.clone(),
+            )
+            .download(cand)
+            .await
+        }
+        "tsukihime" => TsukiHimeProvider::new(state.http.clone()).download(cand).await,
+        "r3sub" => R3SubProvider::new(state.http.clone()).download(cand).await,
+        "subdl" => {
+            SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone())
+                .download(cand)
+                .await
+        }
+        "animetosho" => AnimeToshoProvider::new(state.http.clone()).download(cand).await,
+        other => Err(AppError::BadRequest(format!(
+            "unsupported subtitle provider: {other}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn auto_grab_tv_series_subtitles(
+    state: &AppState,
+    settings: &AppSettings,
+    media: &MediaItem,
+    local_path: &std::path::Path,
+    min_score: i32,
+    explicit_ids: bool,
+    job_id: Option<i64>,
+    step_num: usize,
+    total_targets: usize,
+    idx: usize,
+) -> AutoGrabItemResult {
+    let pct_base = (idx as f64) / (total_targets.max(1) as f64);
+    let pct_span = 1.0 / (total_targets.max(1) as f64);
+
+    let dir_scan = local_path.to_path_buf();
+    let episodes = tokio::task::spawn_blocking(move || scan_series_episodes(&dir_scan))
+        .await
+        .unwrap_or_default();
+
+    if episodes.is_empty() {
+        return AutoGrabItemResult {
+            media_id: media.id,
+            title: media.title.clone(),
+            status: "skipped".into(),
+            provider: None,
+            score: None,
+            saved_path: None,
+            message: "剧集目录中未找到可识别分集的视频文件".into(),
+        };
+    }
+
+    let total_eps = episodes.len();
+    let mut missing_eps: Vec<EpisodeVideoEntry> = episodes
+        .into_iter()
+        .filter(|e| !e.has_chinese_sub)
+        .collect();
+
+    if missing_eps.is_empty() {
+        recompute_series_subtitle_status(&state.db, media.id, local_path, None).await;
+        return AutoGrabItemResult {
+            media_id: media.id,
+            title: media.title.clone(),
+            status: "skipped".into(),
+            provider: None,
+            score: None,
+            saved_path: None,
+            message: format!("全 {total_eps} 集均已有中文字幕，已跳过"),
+        };
+    }
+
+    let initial_missing = missing_eps.len();
+    let search_title = media
+        .original_title
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| media.title.clone());
+
+    let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
+    let opensub = OpenSubtitlesProvider::new(
+        state.http.clone(),
+        settings.subtitles.opensubtitles_api_key.clone(),
+    );
+    let tsukihime = TsukiHimeProvider::new(state.http.clone());
+    let r3sub = R3SubProvider::new(state.http.clone());
+    let tosho = AnimeToshoProvider::new(state.http.clone());
+
+    let mut saved_total = 0usize;
+    let mut last_provider: Option<String> = None;
+    let mut first_saved_path: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+
+    // ---------------- Phase A: Try Season Pack first ----------------
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                pct_base + pct_span * 0.15,
+                &format!(
+                    "({step_num}/{total_targets}) 《{}》缺 {initial_missing}/{total_eps} 集，先尝试整季字幕包...",
+                    media.title
+                ),
+                &format!(
+                    "({step_num}/{total_targets}) 剧集《{}》待补 {initial_missing}/{total_eps} 集，先检索整季包（关键词：{search_title}）",
+                    media.title
+                ),
+            )
+            .await;
+    }
+
+    let pack_query = SubtitleSearchQuery {
+        tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+        title: search_title.clone(),
+        season: None,
+        episode: None,
+        languages: settings.subtitles.languages.clone(),
+    };
+    let (r1, r2, r3, r4, r5) = tokio::join!(
+        opensub.search(&pack_query),
+        tsukihime.search(&pack_query),
+        r3sub.search(&pack_query),
+        subdl.search(&pack_query),
+        tosho.search(&pack_query)
+    );
+    let mut pack_candidates = Vec::new();
+    for r in [r1, r2, r3, r4, r5].into_iter().flatten() {
+        pack_candidates.extend(r);
+    }
+    pack_candidates.sort_by(|a, b| b.score.cmp(&a.score));
+    let mut best_score = pack_candidates.first().map(|c| c.score);
+
+    // Try up to top 2 candidates that pass min_score (preferring archives / high scores)
+    for cand in pack_candidates
+        .into_iter()
+        .filter(|c| c.score >= min_score)
+        .take(2)
+    {
+        if missing_eps.is_empty() {
+            break;
+        }
+        let Ok(raw_bytes) = download_candidate_bytes(state, settings, &cand).await else {
+            continue;
+        };
+        let fname = cand.filename.clone();
+        let Ok(Ok(extracted)) = tokio::task::spawn_blocking(move || {
+            extract_all_subtitles(&raw_bytes, &fname, false)
+        })
+        .await
+        else {
+            continue;
+        };
+
+        let matched = match_extracted_to_episodes(&extracted, &missing_eps);
+        if matched.is_empty() {
+            continue;
+        }
+
+        let mut saved_keys: HashSet<(i32, i32)> = HashSet::new();
+        for (ep, cand_files) in matched {
+            let timing_ref = if settings.subtitles.timing_validation_enabled {
+                extract_or_load_reference(&ep.path, &state.config.timing_cache_dir())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let mut ep_saved = false;
+            for mut file in cand_files {
+                let mut lang_tag = normalize_lang_tag(&cand.language);
+                if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
+                    let b = file.bytes.clone();
+                    if let Ok(Some(converted)) =
+                        tokio::task::spawn_blocking(move || convert_trad_to_simp_bytes(&b)).await
+                    {
+                        file.bytes = converted;
+                        lang_tag = "zh-Hans";
+                    }
+                }
+
+                if let Some(ref reference) = timing_ref {
+                    let sub_text = decode_subtitle_bytes(&file.bytes);
+                    let (verdict, aligned) = validate_and_align_subtitle(
+                        reference,
+                        &sub_text,
+                        settings.subtitles.timing_auto_shift,
+                        Some(ep.path.as_path()),
+                    )
+                    .await;
+                    if !verdict.accepted {
+                        continue;
+                    }
+                    if let Some(fixed) = aligned {
+                        file.bytes = fixed.into_bytes();
+                    }
+                }
+
+                let stem = ep
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("subtitle");
+                let dest = ep
+                    .path
+                    .parent()
+                    .unwrap_or(local_path)
+                    .join(format!("{stem}.{lang_tag}.{}", file.ext));
+                if std::fs::write(&dest, &file.bytes).is_ok() {
+                    saved_total += 1;
+                    saved_keys.insert((ep.season, ep.episode));
+                    last_provider = Some(cand.provider.clone());
+                    if first_saved_path.is_none() {
+                        first_saved_path = Some(dest.to_string_lossy().into_owned());
+                    }
+                    ep_saved = true;
+                    break;
+                }
+            }
+            if !ep_saved {
+                notes.push(format!("S{:02}E{:02} 季包验轴拒绝", ep.season, ep.episode));
+            }
+        }
+
+        if !saved_keys.is_empty() {
+            missing_eps.retain(|e| !saved_keys.contains(&(e.season, e.episode)));
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct_base + pct_span * 0.45,
+                        &format!(
+                            "({step_num}/{total_targets}) 《{}》季包拆解写入 {} 集，剩余 {} 集待补",
+                            media.title,
+                            saved_keys.len(),
+                            missing_eps.len()
+                        ),
+                        &format!(
+                            "({step_num}/{total_targets}) 季包 {} 命中并写入 {} 集（剩余 {} 集）",
+                            cand.filename,
+                            saved_keys.len(),
+                            missing_eps.len()
+                        ),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    // ---------------- Phase B: Per-Episode Fallback ----------------
+    if !missing_eps.is_empty() {
+        let ep_cap = if explicit_ids { missing_eps.len() } else { 10 };
+        let to_search: Vec<EpisodeVideoEntry> = missing_eps.into_iter().take(ep_cap).collect();
+        let to_search_len = to_search.len();
+
+        for (ep_idx, ep) in to_search.into_iter().enumerate() {
+            if let Some(jid) = job_id {
+                let ep_pct = pct_base
+                    + pct_span * (0.45 + 0.50 * ((ep_idx + 1) as f64 / to_search_len.max(1) as f64));
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        ep_pct,
+                        &format!(
+                            "({step_num}/{total_targets}) 《{}》逐集搜字幕 S{:02}E{:02} ({}/{to_search_len})...",
+                            media.title,
+                            ep.season,
+                            ep.episode,
+                            ep_idx + 1
+                        ),
+                        &format!(
+                            "({step_num}/{total_targets}) 逐集搜索《{}》S{:02}E{:02}",
+                            media.title, ep.season, ep.episode
+                        ),
+                    )
+                    .await;
+            }
+
+            let ep_query = SubtitleSearchQuery {
+                tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+                title: search_title.clone(),
+                season: Some(ep.season),
+                episode: Some(ep.episode),
+                languages: settings.subtitles.languages.clone(),
+            };
+            let (e1, e2, e3, e4, e5) = tokio::join!(
+                opensub.search(&ep_query),
+                tsukihime.search(&ep_query),
+                r3sub.search(&ep_query),
+                subdl.search(&ep_query),
+                tosho.search(&ep_query)
+            );
+            let mut ep_cands = Vec::new();
+            for r in [e1, e2, e3, e4, e5].into_iter().flatten() {
+                ep_cands.extend(r);
+            }
+            ep_cands.sort_by(|a, b| b.score.cmp(&a.score));
+            if let Some(top) = ep_cands.first().map(|c| c.score) {
+                best_score = Some(best_score.map_or(top, |b| b.max(top)));
+            }
+
+            let ep_pool: Vec<SubtitleCandidate> = ep_cands
+                .into_iter()
+                .filter(|c| c.score >= min_score)
+                .take(3)
+                .collect();
+            if ep_pool.is_empty() {
+                continue;
+            }
+
+            let timing_ref = if settings.subtitles.timing_validation_enabled {
+                extract_or_load_reference(&ep.path, &state.config.timing_cache_dir())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            for cand in ep_pool {
+                let Ok(raw_bytes) = download_candidate_bytes(state, settings, &cand).await else {
+                    continue;
+                };
+                let fname = cand.filename.clone();
+                let target_s = ep.season;
+                let target_e = ep.episode;
+                let picked = tokio::task::spawn_blocking(move || {
+                    let all = extract_all_subtitles(&raw_bytes, &fname, false)?;
+                    // Prefer an entry explicitly matching this episode, else top entry
+                    let exact = all.iter().find(|f| {
+                        let (fs, fe) = parse_episode_key_from_filename(&f.filename);
+                        fe == Some(target_e) && (fs.is_none() || fs == Some(target_s))
+                    });
+                    if let Some(m) = exact {
+                        Ok((m.ext.clone(), m.bytes.clone()))
+                    } else {
+                        all.into_iter()
+                            .next()
+                            .map(|f| (f.ext, f.bytes))
+                            .ok_or_else(|| AppError::NotFound("no subtitle in archive".into()))
+                    }
+                })
+                .await;
+
+                let Ok(Ok((ext, mut sub_bytes))) = picked else {
+                    continue;
+                };
+
+                if let Some(ref reference) = timing_ref {
+                    let sub_text = decode_subtitle_bytes(&sub_bytes);
+                    let (verdict, aligned) = validate_and_align_subtitle(
+                        reference,
+                        &sub_text,
+                        settings.subtitles.timing_auto_shift,
+                        Some(ep.path.as_path()),
+                    )
+                    .await;
+                    if !verdict.accepted {
+                        continue;
+                    }
+                    if let Some(fixed) = aligned {
+                        sub_bytes = fixed.into_bytes();
+                    }
+                }
+
+                let mut lang_tag = normalize_lang_tag(&cand.language);
+                if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
+                    let b = sub_bytes.clone();
+                    if let Ok(Some(converted)) =
+                        tokio::task::spawn_blocking(move || convert_trad_to_simp_bytes(&b)).await
+                    {
+                        sub_bytes = converted;
+                        lang_tag = "zh-Hans";
+                    }
+                }
+
+                let stem = ep
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("subtitle");
+                let dest = ep
+                    .path
+                    .parent()
+                    .unwrap_or(local_path)
+                    .join(format!("{stem}.{lang_tag}.{ext}"));
+                if std::fs::write(&dest, &sub_bytes).is_ok() {
+                    saved_total += 1;
+                    last_provider = Some(cand.provider.clone());
+                    if first_saved_path.is_none() {
+                        first_saved_path = Some(dest.to_string_lossy().into_owned());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    recompute_series_subtitle_status(
+        &state.db,
+        media.id,
+        local_path,
+        last_provider.as_deref(),
+    )
+    .await;
+
+    if saved_total > 0 {
+        let msg = format!(
+            "剧集补齐 {saved_total}/{initial_missing} 集缺字分集（总计 {total_eps} 集）"
+        );
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    pct_base + pct_span,
+                    &format!("({step_num}/{total_targets}) 《{}》{msg}", media.title),
+                    &format!("({step_num}/{total_targets}) ✓ 《{}》{msg}", media.title),
+                )
+                .await;
+        }
+        AutoGrabItemResult {
+            media_id: media.id,
+            title: media.title.clone(),
+            status: "downloaded".into(),
+            provider: last_provider,
+            score: best_score,
+            saved_path: first_saved_path,
+            message: msg,
+        }
+    } else {
+        let detail = if notes.is_empty() {
+            format!(
+                "整季包与逐集搜索均未命中合格中文字幕（待补 {initial_missing}/{total_eps} 集，可改用英字搜刮 + LLM 整季翻译）"
+            )
+        } else {
+            format!("未能保存字幕：{}", notes.join("；"))
+        };
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    pct_base + pct_span,
+                    &format!("({step_num}/{total_targets}) 跳过《{}》：{detail}", media.title),
+                    &format!("({step_num}/{total_targets}) 跳过《{}》：{detail}", media.title),
+                )
+                .await;
+        }
+        AutoGrabItemResult {
+            media_id: media.id,
+            title: media.title.clone(),
+            status: "skipped".into(),
+            provider: None,
+            score: best_score,
+            saved_path: None,
+            message: detail,
+        }
+    }
+}
+
 #[utoipa::path(post, path = "/api/subtitles/translate", request_body = TranslateSubtitleInput, responses((status = 200, body = TranslateSubtitleResponse)))]
 async fn translate_subtitle(
     State(state): State<AppState>,
     Json(input): Json<TranslateSubtitleInput>,
 ) -> AppResult<Json<TranslateSubtitleResponse>> {
     Ok(Json(translate_subtitle_with_job(state, input, None).await?))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn translate_single_video_to_ass(
+    state: &AppState,
+    settings: &AppSettings,
+    media: &MediaItem,
+    video_path: &std::path::Path,
+    season: Option<i32>,
+    episode: Option<i32>,
+    prefix_label: &str,
+    pct_base: f64,
+    pct_span: f64,
+    job_id: Option<i64>,
+    child_pid: &Arc<AtomicU32>,
+) -> Result<(PathBuf, usize), String> {
+    let cache_dir = state.config.subtitle_cache_dir();
+    let cache_path = subtitle_cache_path(&cache_dir, media.id, video_path);
+
+    let mut cues = if let Some(cached) = load_cached_cues(&cache_path) {
+        let already_done = cached
+            .iter()
+            .filter(|c| c.translated_text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+            .count();
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    pct_base + pct_span * 0.16,
+                    &format!("{prefix_label}命中缓存（{already_done}/{} 条已翻译）", cached.len()),
+                    &format!(
+                        "{prefix_label}命中项目缓存：{}（共 {} 条，已续传 {} 条）",
+                        cache_path.display(),
+                        cached.len(),
+                        already_done
+                    ),
+                )
+                .await;
+        }
+        cached
+    } else {
+        // Priority 1: Local external English subtitle beside this video
+        let local_en = find_local_english_subtitle(video_path).and_then(|en_path| {
+            let bytes = std::fs::read(&en_path).ok()?;
+            let parsed = parse_subtitle_bytes_to_cues(&bytes);
+            (parsed.len() >= 10).then_some((en_path, parsed))
+        });
+
+        let extracted = if let Some((en_path, parsed)) = local_en {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct_base + pct_span * 0.14,
+                        &format!("{prefix_label}使用本地外挂英文字幕（{} 条对白）", parsed.len()),
+                        &format!("{prefix_label}直接读取本地英文字幕：{}", en_path.display()),
+                    )
+                    .await;
+            }
+            parsed
+        } else {
+            // Priority 2: Extract embedded text subtitle track via ffmpeg
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct_base + pct_span * 0.08,
+                        &format!("{prefix_label}正在提取内封文本字幕..."),
+                        &format!("{prefix_label}开始处理视频：{}", video_path.display()),
+                    )
+                    .await;
+            }
+
+            let video_for_extract = video_path.to_path_buf();
+            let pid_for_extract = child_pid.clone();
+            let embedded_res = tokio::task::spawn_blocking(move || {
+                extract_embedded_text_cues_with_pid(&video_for_extract, Some(&pid_for_extract))
+            })
+            .await;
+
+            match embedded_res {
+                Ok(Ok(c)) if c.len() >= 10 => c,
+                embedded_err => {
+                    let reason = match embedded_err {
+                        Ok(Ok(c)) => format!("内封字幕过短（仅 {} 条）", c.len()),
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => format!("提取任务异常：{e}"),
+                    };
+                    // Priority 3: Search & download online English subtitle -> timing-align -> translate!
+                    if let Some(jid) = job_id {
+                        let _ = state
+                            .db
+                            .update_job_step(
+                                jid,
+                                pct_base + pct_span * 0.11,
+                                &format!("{prefix_label}无可用内封字幕，自动搜索在线英文字幕..."),
+                                &format!("{prefix_label}内封字幕不可用（{reason}），切换为搜索在线英文字幕"),
+                            )
+                            .await;
+                    }
+                    match fetch_online_english_cues(
+                        state,
+                        settings,
+                        media,
+                        video_path,
+                        season,
+                        episode,
+                        job_id,
+                    )
+                    .await
+                    {
+                        Ok(en_cues) => en_cues,
+                        Err(en_err) => {
+                            return Err(format!(
+                                "{prefix_label}无法获取源字幕：内封提取失败（{reason}），在线英文字幕也失败（{en_err}）"
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Err(err) = save_cached_cues(&cache_path, &extracted) {
+            tracing::warn!(path = %cache_path.display(), error = %err, "failed to write subtitle cue cache");
+        } else if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    pct_base + pct_span * 0.16,
+                    &format!("{prefix_label}源字幕已就绪并缓存（{} 条对白）", extracted.len()),
+                    &format!("{prefix_label}已缓存源字幕至：{}", cache_path.display()),
+                )
+                .await;
+        }
+        extracted
+    };
+
+    const BATCH_SIZE: usize = 15;
+    let total_batches = cues.len().div_ceil(BATCH_SIZE).max(1);
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                pct_base + pct_span * 0.18,
+                &format!(
+                    "{prefix_label}共 {} 条有效对白，分 {} 批 LLM 翻译...",
+                    cues.len(),
+                    total_batches
+                ),
+                &format!(
+                    "{prefix_label}准备翻译：共 {} 条对白，每批 {} 条，共 {} 批，模型 {}",
+                    cues.len(),
+                    BATCH_SIZE,
+                    total_batches,
+                    settings.subtitles.llm_model
+                ),
+            )
+            .await;
+    }
+
+    let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone());
+    let total_cues = cues.len();
+    for batch_idx in 0..total_batches {
+        let start = batch_idx * BATCH_SIZE;
+        let end = (start + BATCH_SIZE).min(total_cues);
+        let chunk = &mut cues[start..end];
+
+        let already_translated = chunk
+            .iter()
+            .all(|c| c.translated_text.as_deref().is_some_and(|t| !t.trim().is_empty()));
+        if already_translated {
+            if let Some(jid) = job_id {
+                let pct = pct_base
+                    + pct_span * (0.18 + 0.77 * ((batch_idx + 1) as f64 / total_batches as f64));
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct,
+                        &format!("{prefix_label}跳过已缓存的第 {}/{total_batches} 批...", batch_idx + 1),
+                        &format!("{prefix_label}第 {}/{total_batches} 批已从缓存断点恢复", batch_idx + 1),
+                    )
+                    .await;
+            }
+            continue;
+        }
+
+        if let Some(jid) = job_id {
+            let pct = pct_base
+                + pct_span * (0.18 + 0.77 * ((batch_idx + 1) as f64 / total_batches as f64));
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    pct,
+                    &format!("{prefix_label}正在 LLM 翻译第 {}/{total_batches} 批...", batch_idx + 1),
+                    &format!(
+                        "{prefix_label}翻译第 {}/{total_batches} 批（{} 条对白）",
+                        batch_idx + 1,
+                        chunk.len()
+                    ),
+                )
+                .await;
+        }
+
+        if let Err(err) = translator.translate_batch(&media.title, chunk).await {
+            let _ = save_cached_cues(&cache_path, &cues);
+            return Err(format!("{prefix_label}{err}（已保存当前翻译断点，重试可秒级续翻）"));
+        }
+
+        let _ = save_cached_cues(&cache_path, &cues);
+    }
+
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let dest = video_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(llm_subtitle_filename(stem, "zh-Hans"));
+
+    let ass_output = render_bilingual_ass(
+        &media.title,
+        &cues,
+        settings.subtitles.llm_bilingual_ass,
+    );
+    std::fs::write(&dest, ass_output.as_bytes())
+        .map_err(|err| format!("{prefix_label}写入 ASS 失败：{err}"))?;
+
+    Ok((dest, cues.len()))
 }
 
 async fn translate_subtitle_with_job(
@@ -5685,12 +6699,199 @@ async fn translate_subtitle_with_job(
         &settings.jellyfin.local_path_prefix,
     ));
 
-    let video_path = if local_path.is_file() {
-        local_path
+    // Whole TV Series sequential translation mode (when no specific relative_path is provided)
+    if media.media_type == "tv" && local_path.is_dir() && input.relative_path.is_none() {
+        let dir_for_scan = local_path.clone();
+        let all_eps = tokio::task::spawn_blocking(move || scan_series_episodes(&dir_for_scan))
+            .await
+            .unwrap_or_default();
+        if all_eps.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "目录中未找到视频文件：{}",
+                local_path.display()
+            )));
+        }
+        let missing_eps: Vec<EpisodeVideoEntry> = all_eps
+            .iter()
+            .filter(|e| !e.has_chinese_sub)
+            .cloned()
+            .collect();
+        if missing_eps.is_empty() {
+            return Err(AppError::BadRequest(
+                "该剧集所有分集均已有中文字幕，如需重翻某集请在「文件」列表中点击单集「LLM 翻译」"
+                    .into(),
+            ));
+        }
+
+        let total_missing = missing_eps.len();
+        let job_title = format!("LLM 双语翻译：{}", media.title);
+        if let Ok(jobs) = state.db.list_jobs(30).await {
+            if let Some(existing) = jobs
+                .into_iter()
+                .find(|j| j.status == "running" && j.title == job_title && Some(j.id) != reuse_job_id)
+            {
+                return Ok(TranslateSubtitleResponse {
+                    job_id: Some(existing.id),
+                    saved_path: local_path.to_string_lossy().into_owned(),
+                    cue_count: 0,
+                    message: format!(
+                        "《{}》已在后台逐集翻译中（任务 #{}），可前往「任务中心」查看进度。",
+                        media.title, existing.id
+                    ),
+                });
+            }
+        }
+
+        let job_id = acquire_or_reset_job(&state.db, reuse_job_id, "subtitle", &job_title).await;
+        let state_bg = state.clone();
+        let media_bg = media.clone();
+        let local_path_bg = local_path.clone();
+        let child_pid = Arc::new(AtomicU32::new(0));
+        let child_pid_bg = child_pid.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut completed_eps = 0usize;
+            let mut total_cues = 0usize;
+            for (ep_idx, ep) in missing_eps.into_iter().enumerate() {
+                if let Err(cooldown_msg) = llm_guard::check_available(&settings.subtitles) {
+                    let msg = format!(
+                        "已完成 {completed_eps}/{total_missing} 集，{cooldown_msg}；冷却结束后点击「重试」可从 S{:02}E{:02} 自动续翻",
+                        ep.season, ep.episode
+                    );
+                    if let Some(jid) = job_id {
+                        let _ = state_bg
+                            .db
+                            .finish_job(jid, "failed", None, Some(&msg))
+                            .await;
+                        state_bg.jobs.unregister(jid);
+                    }
+                    return;
+                }
+
+                let pct_base = (ep_idx as f64) / (total_missing.max(1) as f64);
+                let pct_span = 1.0 / (total_missing.max(1) as f64);
+                let prefix = format!(
+                    "[S{:02}E{:02} {}/{total_missing}] ",
+                    ep.season,
+                    ep.episode,
+                    ep_idx + 1
+                );
+
+                match translate_single_video_to_ass(
+                    &state_bg,
+                    &settings,
+                    &media_bg,
+                    &ep.path,
+                    Some(ep.season),
+                    Some(ep.episode),
+                    &prefix,
+                    pct_base,
+                    pct_span,
+                    job_id,
+                    &child_pid_bg,
+                )
+                .await
+                {
+                    Ok((dest, cue_count)) => {
+                        completed_eps += 1;
+                        total_cues += cue_count;
+                        recompute_series_subtitle_status(
+                            &state_bg.db,
+                            media_bg.id,
+                            &local_path_bg,
+                            Some(&format!("LLM 已翻 {completed_eps}/{total_missing} 集")),
+                        )
+                        .await;
+                        if let Some(jid) = job_id {
+                            let _ = state_bg
+                                .db
+                                .update_job_step(
+                                    jid,
+                                    pct_base + pct_span,
+                                    &format!(
+                                        "{prefix}完成（{cue_count} 条对白）"
+                                    ),
+                                    &format!(
+                                        "{prefix}✓ 已写入 {}（{cue_count} 条对白）",
+                                        dest.display()
+                                    ),
+                                )
+                                .await;
+                        }
+                    }
+                    Err(err_msg) => {
+                        let msg = if completed_eps > 0 {
+                            format!("已完成 {completed_eps}/{total_missing} 集；{err_msg}")
+                        } else {
+                            err_msg
+                        };
+                        if let Some(jid) = job_id {
+                            let _ = state_bg
+                                .db
+                                .finish_job(jid, "failed", None, Some(&msg))
+                                .await;
+                            state_bg.jobs.unregister(jid);
+                        }
+                        return;
+                    }
+                }
+            }
+
+            if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+                let jf = JellyfinClient::new(state_bg.http.clone(), settings.jellyfin);
+                let _ = jf.refresh_library().await;
+            }
+            if let Some(jid) = job_id {
+                let _ = state_bg
+                    .db
+                    .finish_job(
+                        jid,
+                        "completed",
+                        Some(&format!(
+                            "整季 LLM 翻译完成：共 {completed_eps} 集 / {total_cues} 条对白"
+                        )),
+                        None,
+                    )
+                    .await;
+                state_bg.jobs.unregister(jid);
+            }
+        });
+
+        if let Some(jid) = job_id {
+            state.jobs.register(jid, handle.abort_handle(), child_pid);
+        }
+
+        return Ok(TranslateSubtitleResponse {
+            job_id,
+            saved_path: local_path.to_string_lossy().into_owned(),
+            cue_count: 0,
+            message: format!(
+                "已启动后台整季 LLM 双语翻译（待翻 {total_missing} 集，按集自动断点缓存），可到「任务中心」查看进度。"
+            ),
+        });
+    }
+
+    // Single video mode (Movie OR specific TV episode via relative_path)
+    let video_path = if let Some(ref rel) = input.relative_path {
+        resolve_safe_relative_video(&local_path, rel)?
+    } else if local_path.is_file() {
+        local_path.clone()
     } else {
         find_video_in_dir(&local_path, None).ok_or_else(|| {
             AppError::BadRequest(format!("目录中未找到视频文件：{}", local_path.display()))
         })?
+    };
+
+    let (ep_season, ep_number) = if media.media_type == "tv" {
+        let rel_for_parse = input
+            .relative_path
+            .as_deref()
+            .or_else(|| video_path.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("");
+        let (s, e) = parse_episode_key_from_filename(rel_for_parse);
+        (s.or_else(|| infer_season_from_path(&video_path).map(|v| v as i32)), e)
+    } else {
+        (None, None)
     };
 
     let stem = video_path
@@ -5703,7 +6904,11 @@ async fn translate_subtitle_with_job(
         .join(llm_subtitle_filename(stem, "zh-Hans"));
     let saved_str = dest.to_string_lossy().into_owned();
 
-    let job_title = format!("LLM 双语翻译：{}", media.title);
+    let job_title = match (ep_season, ep_number) {
+        (Some(s), Some(e)) => format!("LLM 双语翻译：{} S{:02}E{:02}", media.title, s, e),
+        (_, Some(e)) => format!("LLM 双语翻译：{} E{:02}", media.title, e),
+        _ => format!("LLM 双语翻译：{}", media.title),
+    };
     if let Ok(jobs) = state.db.list_jobs(30).await {
         if let Some(existing) = jobs
             .into_iter()
@@ -5725,263 +6930,72 @@ async fn translate_subtitle_with_job(
 
     let state_bg = state.clone();
     let media_for_bg = media.clone();
-    let media_title = media.title.clone();
+    let local_path_bg = local_path.clone();
     let media_id = media.id;
     let saved_str_bg = saved_str.clone();
     let child_pid = Arc::new(AtomicU32::new(0));
     let child_pid_bg = child_pid.clone();
     let handle = tokio::spawn(async move {
-        let cache_dir = state_bg.config.subtitle_cache_dir();
-        let cache_path = subtitle_cache_path(&cache_dir, media_id, &video_path);
-
-        let mut cues = if let Some(cached) = load_cached_cues(&cache_path) {
-            let already_done = cached
-                .iter()
-                .filter(|c| c.translated_text.as_deref().is_some_and(|t| !t.trim().is_empty()))
-                .count();
-            if let Some(jid) = job_id {
-                let _ = state_bg
-                    .db
-                    .update_job_step(
-                        jid,
-                        0.16,
-                        &format!("命中本地字幕缓存（{already_done}/{} 条已翻译）", cached.len()),
-                        &format!(
-                            "命中项目缓存：{}（共 {} 条，已续传 {} 条，跳过 ffmpeg 全盘扫描）",
-                            cache_path.display(),
-                            cached.len(),
-                            already_done
-                        ),
+        match translate_single_video_to_ass(
+            &state_bg,
+            &settings,
+            &media_for_bg,
+            &video_path,
+            ep_season,
+            ep_number,
+            "",
+            0.0,
+            1.0,
+            job_id,
+            &child_pid_bg,
+        )
+        .await
+        {
+            Ok((_, cue_count)) => {
+                if media_for_bg.media_type == "tv" && local_path_bg.is_dir() {
+                    recompute_series_subtitle_status(
+                        &state_bg.db,
+                        media_id,
+                        &local_path_bg,
+                        Some("LLM 双语 ASS"),
                     )
                     .await;
-            }
-            cached
-        } else {
-            // Priority 1: Check for an existing local external English subtitle beside the video
-            let local_en = find_local_english_subtitle(&video_path).and_then(|en_path| {
-                let bytes = std::fs::read(&en_path).ok()?;
-                let parsed = parse_subtitle_bytes_to_cues(&bytes);
-                (parsed.len() >= 10).then_some((en_path, parsed))
-            });
-
-            let extracted = if let Some((en_path, parsed)) = local_en {
-                if let Some(jid) = job_id {
-                    let _ = state_bg
-                        .db
-                        .update_job_step(
-                            jid,
-                            0.14,
-                            &format!("使用本地外挂英文字幕（{} 条对白）", parsed.len()),
-                            &format!("直接读取本地英文字幕作为翻译源：{}", en_path.display()),
-                        )
-                        .await;
-                }
-                parsed
-            } else {
-                // Priority 2: Extract embedded text subtitle track via ffmpeg
-                if let Some(jid) = job_id {
-                    let _ = state_bg
-                        .db
-                        .update_job_step(
-                            jid,
-                            0.08,
-                            "正在检测并提取内封文本字幕（无内封时将自动搜索在线英文字幕）...",
-                            &format!("开始处理视频：{}", video_path.display()),
-                        )
-                        .await;
-                }
-
-                let video_for_extract = video_path.clone();
-                let pid_for_extract = child_pid_bg.clone();
-                let embedded_res = tokio::task::spawn_blocking(move || {
-                    extract_embedded_text_cues_with_pid(&video_for_extract, Some(&pid_for_extract))
-                })
-                .await;
-
-                match embedded_res {
-                    Ok(Ok(c)) if c.len() >= 10 => c,
-                    embedded_err => {
-                        let reason = match embedded_err {
-                            Ok(Ok(c)) => format!("内封字幕过短（仅 {} 条）", c.len()),
-                            Ok(Err(e)) => e.to_string(),
-                            Err(e) => format!("提取任务异常：{e}"),
-                        };
-                        // Priority 3: Search & download online English subtitle -> timing-align -> translate!
-                        if let Some(jid) = job_id {
-                            let _ = state_bg
-                                .db
-                                .update_job_step(
-                                    jid,
-                                    0.11,
-                                    "无可用内封文本字幕，自动搜索在线英文字幕...",
-                                    &format!("内封字幕不可用（{reason}），切换为搜索在线英文字幕后进行 LLM 双语翻译"),
-                                )
-                                .await;
-                        }
-                        match fetch_online_english_cues(
-                            &state_bg,
-                            &settings,
-                            &media_for_bg,
-                            &video_path,
-                            job_id,
-                        )
-                        .await
-                        {
-                            Ok(en_cues) => en_cues,
-                            Err(en_err) => {
-                                let final_err = format!(
-                                    "无法获取源字幕：内封提取失败（{reason}），在线搜索英文字幕也失败（{en_err}）"
-                                );
-                                if let Some(jid) = job_id {
-                                    let _ = state_bg
-                                        .db
-                                        .finish_job(jid, "failed", None, Some(&final_err))
-                                        .await;
-                                    state_bg.jobs.unregister(jid);
-                                }
-                                return;
-                            }
-                        }
-                    }
-                }
-            };
-
-            if let Err(err) = save_cached_cues(&cache_path, &extracted) {
-                tracing::warn!(path = %cache_path.display(), error = %err, "failed to write subtitle cue cache");
-            } else if let Some(jid) = job_id {
-                let _ = state_bg
-                    .db
-                    .update_job_step(
-                        jid,
-                        0.16,
-                        &format!("源字幕准备完成并已缓存（{} 条对白）", extracted.len()),
-                        &format!("已缓存源字幕至：{}", cache_path.display()),
+                } else {
+                    let _ = sqlx::query(
+                        "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
                     )
+                    .bind(media_id)
+                    .execute(state_bg.db.pool())
                     .await;
-            }
-            extracted
-        };
-
-        const BATCH_SIZE: usize = 15;
-        let total_batches = cues.len().div_ceil(BATCH_SIZE).max(1);
-        if let Some(jid) = job_id {
-            let _ = state_bg
-                .db
-                .update_job_step(
-                    jid,
-                    0.18,
-                    &format!("清洗出 {} 条有效对白，分 {} 批 LLM 翻译...", cues.len(), total_batches),
-                    &format!(
-                        "准备翻译：共 {} 条对白，每批 {} 条，共 {} 批，模型 {}",
-                        cues.len(),
-                        BATCH_SIZE,
-                        total_batches,
-                        settings.subtitles.llm_model
-                    ),
-                )
-                .await;
-        }
-
-        let translator = OpenAiSubtitleTranslator::new(state_bg.http.clone(), settings.subtitles.clone());
-        let total_cues = cues.len();
-        for batch_idx in 0..total_batches {
-            let start = batch_idx * BATCH_SIZE;
-            let end = (start + BATCH_SIZE).min(total_cues);
-            let chunk = &mut cues[start..end];
-
-            // Breakpoint resume: skip batches that were already translated & saved to cache
-            let already_translated = chunk
-                .iter()
-                .all(|c| c.translated_text.as_deref().is_some_and(|t| !t.trim().is_empty()));
-            if already_translated {
-                if let Some(jid) = job_id {
-                    let pct = 0.18 + 0.77 * ((batch_idx + 1) as f64 / total_batches as f64);
-                    let _ = state_bg
-                        .db
-                        .update_job_step(
-                            jid,
-                            pct,
-                            &format!("跳过已缓存的第 {}/{total_batches} 批...", batch_idx + 1),
-                            &format!("第 {}/{total_batches} 批已从缓存断点恢复", batch_idx + 1),
-                        )
-                        .await;
                 }
-                continue;
-            }
 
-            if let Some(jid) = job_id {
-                let pct = 0.18 + 0.77 * ((batch_idx + 1) as f64 / total_batches as f64);
-                let _ = state_bg
-                    .db
-                    .update_job_step(
-                        jid,
-                        pct,
-                        &format!("正在 LLM 翻译第 {}/{total_batches} 批...", batch_idx + 1),
-                        &format!("翻译第 {}/{total_batches} 批（{} 条对白）", batch_idx + 1, chunk.len()),
-                    )
-                    .await;
-            }
+                if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+                    let jf = JellyfinClient::new(state_bg.http.clone(), settings.jellyfin);
+                    let _ = jf.refresh_library().await;
+                }
 
-            if let Err(err) = translator.translate_batch(&media_title, chunk).await {
-                let _ = save_cached_cues(&cache_path, &cues);
                 if let Some(jid) = job_id {
                     let _ = state_bg
                         .db
                         .finish_job(
                             jid,
-                            "failed",
+                            "completed",
+                            Some(&format!("翻译 {cue_count} 条对白 → {saved_str_bg}")),
                             None,
-                            Some(&format!("{err}（已保存当前翻译断点，重试可秒级续翻）")),
                         )
                         .await;
                     state_bg.jobs.unregister(jid);
                 }
-                return;
             }
-
-            // Persist translation progress after every batch for instant resume
-            let _ = save_cached_cues(&cache_path, &cues);
-        }
-
-        let ass_output = render_bilingual_ass(
-            &media_title,
-            &cues,
-            settings.subtitles.llm_bilingual_ass,
-        );
-        if let Err(err) = std::fs::write(&dest, ass_output.as_bytes()) {
-            if let Some(jid) = job_id {
-                let _ = state_bg
-                    .db
-                    .finish_job(jid, "failed", None, Some(&format!("写入 ASS 失败：{err}")))
-                    .await;
-                state_bg.jobs.unregister(jid);
+            Err(err_msg) => {
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "failed", None, Some(&err_msg))
+                        .await;
+                    state_bg.jobs.unregister(jid);
+                }
             }
-            return;
-        }
-
-        let _ = sqlx::query(
-            "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
-        )
-        .bind(media_id)
-        .execute(state_bg.db.pool())
-        .await;
-
-        if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
-            let jf = JellyfinClient::new(state_bg.http.clone(), settings.jellyfin);
-            let _ = jf.refresh_library().await;
-        }
-
-        if let Some(jid) = job_id {
-            let _ = state_bg
-                .db
-                .finish_job(
-                    jid,
-                    "completed",
-                    Some(&format!("翻译 {} 条对白 → {saved_str_bg}", cues.len())),
-                    None,
-                )
-                .await;
-            state_bg.jobs.unregister(jid);
         }
     });
 
@@ -6045,6 +7059,8 @@ async fn fetch_online_english_cues(
     settings: &AppSettings,
     media: &MediaItem,
     video_path: &std::path::Path,
+    season: Option<i32>,
+    episode: Option<i32>,
     job_id: Option<i64>,
 ) -> AppResult<Vec<DialogueCue>> {
     let search_title = media
@@ -6056,8 +7072,8 @@ async fn fetch_online_english_cues(
     let query = SubtitleSearchQuery {
         tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
         title: search_title.clone(),
-        season: None,
-        episode: None,
+        season,
+        episode,
         languages: vec!["en".to_string()],
     };
 
@@ -6129,8 +7145,29 @@ async fn fetch_online_english_cues(
                 continue;
             }
         };
-        let (ext, mut sub_bytes) = match extract_best_subtitle(&raw_bytes, &cand.filename, None) {
-            Ok(v) => v,
+        let fname = cand.filename.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            let all = extract_all_subtitles(&raw_bytes, &fname, true)?;
+            if let Some(target_e) = episode {
+                if let Some(m) = all.iter().find(|f| {
+                    let (fs, fe) = parse_episode_key_from_filename(&f.filename);
+                    fe == Some(target_e) && (fs.is_none() || season.is_none() || fs == season)
+                }) {
+                    return Ok((m.ext.clone(), m.bytes.clone()));
+                }
+            }
+            all.into_iter()
+                .next()
+                .map(|f| (f.ext, f.bytes))
+                .ok_or_else(|| AppError::NotFound("no subtitle in archive".into()))
+        })
+        .await;
+        let (ext, mut sub_bytes) = match picked {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                last_err = e.to_string();
+                continue;
+            }
             Err(e) => {
                 last_err = e.to_string();
                 continue;
@@ -6197,6 +7234,202 @@ async fn fetch_online_english_cues(
     } else {
         last_err
     }))
+}
+
+#[derive(Debug, Clone)]
+struct EpisodeVideoEntry {
+    path: PathBuf,
+    relative_path: String,
+    season: i32,
+    episode: i32,
+    has_chinese_sub: bool,
+    has_llm_sub: bool,
+}
+
+fn video_sidecar_chinese_status(video_path: &std::path::Path) -> (bool, bool) {
+    let Some(parent) = video_path.parent() else {
+        return (false, false);
+    };
+    let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
+        return (false, false);
+    };
+    let stem_lower = stem.to_lowercase();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return (false, false);
+    };
+    let mut has_zh = false;
+    let mut has_llm = false;
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "ass" | "ssa" | "srt" | "vtt") {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_lowercase())
+            .unwrap_or_default();
+        if !name.starts_with(&stem_lower) {
+            continue;
+        }
+        let tail = &name[stem_lower.len()..];
+        if !tail.starts_with('.') {
+            continue;
+        }
+        if tail.contains(".llm.") {
+            has_zh = true;
+            has_llm = true;
+        } else if tail.contains(".zh")
+            || tail.contains(".chi")
+            || tail.contains(".chs")
+            || tail.contains(".cht")
+            || tail.contains(".sc.")
+            || tail.contains(".tc.")
+            || tail.contains(".cn.")
+            || tail.contains("简")
+            || tail.contains("繁")
+            || tail.contains("中")
+        {
+            has_zh = true;
+        }
+    }
+    (has_zh, has_llm)
+}
+
+fn scan_series_episodes(series_dir: &std::path::Path) -> Vec<EpisodeVideoEntry> {
+    let videos = collect_all_videos(series_dir);
+    let mut out = Vec::new();
+    for path in videos {
+        let relative_path = path
+            .strip_prefix(series_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let (parsed_s, parsed_e) = parse_episode_key_from_filename(&relative_path);
+        let Some(episode) = parsed_e else {
+            continue;
+        };
+        let season = parsed_s
+            .or_else(|| infer_season_from_path(&path).map(|v| v as i32))
+            .unwrap_or(1);
+        let (has_chinese_sub, has_llm_sub) = video_sidecar_chinese_status(&path);
+        out.push(EpisodeVideoEntry {
+            path,
+            relative_path,
+            season,
+            episode,
+            has_chinese_sub,
+            has_llm_sub,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.season
+            .cmp(&b.season)
+            .then_with(|| a.episode.cmp(&b.episode))
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+    out
+}
+
+fn match_extracted_to_episodes(
+    extracted: &[ExtractedSubtitleFile],
+    episodes: &[EpisodeVideoEntry],
+) -> Vec<(EpisodeVideoEntry, Vec<ExtractedSubtitleFile>)> {
+    let unique_seasons: HashSet<i32> = episodes.iter().map(|e| e.season).collect();
+    let single_season = unique_seasons.len() == 1;
+
+    let mut matched = Vec::new();
+    for ep in episodes {
+        let mut cands: Vec<ExtractedSubtitleFile> = Vec::new();
+        for file in extracted {
+            let (fs, fe) = parse_episode_key_from_filename(&file.filename);
+            let Some(file_ep) = fe else {
+                continue;
+            };
+            if file_ep != ep.episode {
+                continue;
+            }
+            let season_ok = match fs {
+                Some(s) => s == ep.season,
+                None => single_season || ep.season == 1,
+            };
+            if !season_ok {
+                continue;
+            }
+            cands.push(file.clone());
+        }
+        cands.sort_by(|a, b| b.score.cmp(&a.score));
+        cands.truncate(3);
+        if !cands.is_empty() {
+            matched.push((ep.clone(), cands));
+        }
+    }
+    matched
+}
+
+async fn recompute_series_subtitle_status(
+    db: &Database,
+    media_id: i64,
+    series_dir: &std::path::Path,
+    note: Option<&str>,
+) {
+    let dir = series_dir.to_path_buf();
+    let eps = tokio::task::spawn_blocking(move || scan_series_episodes(&dir))
+        .await
+        .unwrap_or_default();
+    if eps.is_empty() {
+        return;
+    }
+    let total = eps.len();
+    let covered = eps.iter().filter(|e| e.has_chinese_sub).count();
+    let llm_count = eps.iter().filter(|e| e.has_llm_sub).count();
+    let suffix = note.map(|n| format!(" · {n}")).unwrap_or_default();
+
+    let (status, summary) = if covered >= total {
+        let st = if llm_count == total { "llm" } else { "external" };
+        (st, format!("已覆盖 {covered}/{total} 集{suffix}"))
+    } else {
+        (
+            "missing",
+            format!(
+                "缺中字 {}/{total} 集（已覆盖 {covered} 集）{suffix}",
+                total - covered
+            ),
+        )
+    };
+
+    let _ = sqlx::query(
+        "UPDATE media_items SET subtitle_status = ?, subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(status)
+    .bind(&summary)
+    .bind(media_id)
+    .execute(db.pool())
+    .await;
+}
+
+fn resolve_safe_relative_video(base_dir: &std::path::Path, rel: &str) -> AppResult<PathBuf> {
+    let trimmed = rel.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
+        return Err(AppError::BadRequest("无效的分集相对路径".into()));
+    }
+    let candidate = base_dir.join(&trimmed);
+    if !candidate.exists() || !candidate.is_file() {
+        return Err(AppError::NotFound(format!(
+            "未找到指定分集视频：{}",
+            candidate.display()
+        )));
+    }
+    Ok(candidate)
 }
 
 fn find_video_in_dir(dir: &std::path::Path, episode: Option<i32>) -> Option<PathBuf> {

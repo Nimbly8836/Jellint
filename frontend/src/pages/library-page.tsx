@@ -109,18 +109,65 @@ function subtitleBadge(status: string) {
   }
 }
 
+function parseEpisodeFromRelPath(relPath: string): {
+  season?: number
+  episode?: number
+  label: string
+} {
+  const normalized = relPath.replace(/\\/g, "/")
+  const base = normalized.split("/").pop() ?? normalized
+  const sxe = base.match(/S(\d{1,2})\s*E(\d{1,4})/i)
+  if (sxe) {
+    const season = Number(sxe[1])
+    const episode = Number(sxe[2])
+    return {
+      season,
+      episode,
+      label: `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`,
+    }
+  }
+  const oneX = base.match(/(?:^|[^0-9a-z])(\d{1,2})x(\d{1,4})(?:[^0-9a-z]|$)/i)
+  if (oneX) {
+    const season = Number(oneX[1])
+    const episode = Number(oneX[2])
+    return {
+      season,
+      episode,
+      label: `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`,
+    }
+  }
+  const seasonDir = normalized.match(/(?:Season|S)[\s._-]*(\d{1,2})\//i)
+  const epOnly = base.match(/(?:^|[^0-9a-z])(?:EP?|第)[\s._-]*(\d{1,4})(?:[^0-9a-z]|$)/i)
+  if (epOnly) {
+    const season = seasonDir ? Number(seasonDir[1]) : 1
+    const episode = Number(epOnly[1])
+    return {
+      season,
+      episode,
+      label: `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`,
+    }
+  }
+  return { label: base }
+}
+
 function CategorizedFilesList({
   files,
   exists,
   verifyingPath,
   onVerifySubtitle,
   onPreviewSubtitle,
+  onSearchEpisodeSub,
+  onTranslateEpisode,
+  translatingEpisode,
 }: {
   files: DiskFileEntry[]
   exists: boolean
   verifyingPath?: string | null
   onVerifySubtitle?: (relativePath: string) => void
   onPreviewSubtitle?: (relativePath: string) => void
+  onSearchEpisodeSub?: (relativePath: string) => void
+  onTranslateEpisode?: (relativePath: string) => void
+  translatingEpisode?: boolean
 }) {
   const groups = useMemo(() => {
     const videos = files.filter((f) => f.kind === "video")
@@ -207,6 +254,27 @@ function CategorizedFilesList({
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
+                        {group.key === "video" && onSearchEpisodeSub && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => onSearchEpisodeSub(f.relative_path)}
+                          >
+                            <Subtitles data-icon="inline-start" />
+                            搜本集字幕
+                          </Button>
+                        )}
+                        {group.key === "video" && onTranslateEpisode && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={translatingEpisode}
+                            onClick={() => onTranslateEpisode(f.relative_path)}
+                          >
+                            <Sparkles data-icon="inline-start" />
+                            LLM 翻译
+                          </Button>
+                        )}
                         {group.key === "subtitle" &&
                           onPreviewSubtitle &&
                           /\.(ass|ssa|srt|vtt)$/i.test(f.relative_path) && (
@@ -295,6 +363,12 @@ export function LibraryPage() {
   const [subQuery, setSubQuery] = useState("")
   const [subLang, setSubLang] = useState<"zh" | "en" | "all">("zh")
   const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
+  const [subEpisodeTarget, setSubEpisodeTarget] = useState<{
+    season?: number
+    episode?: number
+    relativePath: string
+    label: string
+  } | null>(null)
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
   const [renameTarget, setRenameTarget] = useState<MediaItem | null>(null)
   const [renamePreview, setRenamePreview] = useState<RenameMediaResponse | null>(null)
@@ -415,8 +489,22 @@ export function LibraryPage() {
     queryFn: api.listUnmatched,
   })
   const subtitlesQuery = useQuery({
-    queryKey: ["subtitle-search", subQuery, subTarget?.tmdb_id, subLang],
-    queryFn: () => api.searchSubtitles(subQuery, subTarget?.tmdb_id, subLang),
+    queryKey: [
+      "subtitle-search",
+      subQuery,
+      subTarget?.tmdb_id,
+      subLang,
+      subEpisodeTarget?.season,
+      subEpisodeTarget?.episode,
+    ],
+    queryFn: () =>
+      api.searchSubtitles(
+        subQuery,
+        subTarget?.tmdb_id,
+        subLang,
+        subEpisodeTarget?.season,
+        subEpisodeTarget?.episode
+      ),
     enabled: subQuery.trim().length > 0,
   })
 
@@ -428,10 +516,13 @@ export function LibraryPage() {
       download_url: string
       filename: string
       language: string
+      episode?: number
+      relative_path?: string
       auto_translate?: boolean
     }) => api.downloadSubtitle(payload),
     onSuccess: (res, vars) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["media-files"] })
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       if (vars.auto_translate) {
         queryClient.invalidateQueries({ queryKey: ["tasks"] })
@@ -443,12 +534,21 @@ export function LibraryPage() {
   })
 
   const translateSubMutation = useMutation({
-    mutationFn: (mediaId: number) => api.translateSubtitle(mediaId),
-    onSuccess: (res, mediaId) => {
-      setSubmittedTranslateIds((prev) =>
-        prev.includes(mediaId) ? prev : [...prev, mediaId]
-      )
+    mutationFn: ({
+      mediaId,
+      relativePath,
+    }: {
+      mediaId: number
+      relativePath?: string
+    }) => api.translateSubtitle(mediaId, relativePath),
+    onSuccess: (res, vars) => {
+      if (!vars.relativePath) {
+        setSubmittedTranslateIds((prev) =>
+          prev.includes(vars.mediaId) ? prev : [...prev, vars.mediaId]
+        )
+      }
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
       setBanner({ ok: true, text: res.message })
@@ -636,9 +736,26 @@ export function LibraryPage() {
 
   function jumpToSubtitleSearch(item: MediaItem) {
     setSubTarget(item)
+    setSubEpisodeTarget(null)
     const searchTerm = item.original_title || item.title
     setSubInput(searchTerm)
     setSubQuery(searchTerm)
+    setActiveTab("subtitles")
+  }
+
+  function jumpToEpisodeSubtitleSearch(item: MediaItem, relativePath: string) {
+    const parsed = parseEpisodeFromRelPath(relativePath)
+    setSubTarget(item)
+    setSubEpisodeTarget({
+      season: parsed.season,
+      episode: parsed.episode,
+      relativePath,
+      label: parsed.label,
+    })
+    const searchTerm = item.original_title || item.title
+    setSubInput(searchTerm)
+    setSubQuery(searchTerm)
+    setInspectMediaId(null)
     setActiveTab("subtitles")
   }
 
@@ -1206,35 +1323,67 @@ export function LibraryPage() {
             <Card className="bg-muted/30">
               <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
                 <div className="flex flex-col gap-0.5">
-                  <span className="text-sm font-medium">
-                    当前目标影片：{subTarget.title}{" "}
-                    {subTarget.year ? `(${subTarget.year})` : ""}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">
+                      当前目标影片：{subTarget.title}{" "}
+                      {subTarget.year ? `(${subTarget.year})` : ""}
+                    </span>
+                    {subEpisodeTarget ? (
+                      <Badge variant="secondary" className="gap-1">
+                        定向分集：{subEpisodeTarget.label}
+                        <button
+                          type="button"
+                          className="ml-0.5 rounded-sm opacity-70 hover:opacity-100"
+                          title="清除单集限定，切回整季搜刮/拆包模式"
+                          onClick={() => setSubEpisodeTarget(null)}
+                        >
+                          <X className="size-3" />
+                        </button>
+                      </Badge>
+                    ) : subTarget.media_type === "tv" ? (
+                      <Badge variant="outline">
+                        整季模式（下载压缩包将自动按集拆解匹配）
+                      </Badge>
+                    ) : null}
+                  </div>
                   {subTarget.library_path && (
                     <span className="font-mono text-xs text-muted-foreground">
-                      保存目录：{subTarget.library_path}
+                      保存目录：
+                      {subEpisodeTarget
+                        ? `${subTarget.library_path}/${subEpisodeTarget.relativePath}`
+                        : subTarget.library_path}
                     </span>
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {(() => {
                     const isRunning =
-                      runningTranslateTitles.has(subTarget.title) ||
-                      submittedTranslateIds.includes(subTarget.id)
+                      !subEpisodeTarget &&
+                      (runningTranslateTitles.has(subTarget.title) ||
+                        submittedTranslateIds.includes(subTarget.id))
                     return (
                       <>
                         <Button
                           size="sm"
                           variant={isRunning ? "outline" : "secondary"}
                           disabled={translateSubMutation.isPending || isRunning}
-                          onClick={() => translateSubMutation.mutate(subTarget.id)}
+                          onClick={() =>
+                            translateSubMutation.mutate({
+                              mediaId: subTarget.id,
+                              relativePath: subEpisodeTarget?.relativePath,
+                            })
+                          }
                         >
                           <Sparkles data-icon="inline-start" />
                           {translateSubMutation.isPending
                             ? "正在提交翻译任务..."
                             : isRunning
                               ? "后台翻译进行中..."
-                              : "LLM 翻译双语字幕（内封 / 自动搜英文）"}
+                              : subEpisodeTarget
+                                ? `LLM 翻译本集（${subEpisodeTarget.label}）`
+                                : subTarget.media_type === "tv"
+                                  ? "LLM 整季逐集翻译（缺中字分集）"
+                                  : "LLM 翻译双语字幕（内封 / 自动搜英文）"}
                         </Button>
                         {isRunning && (
                           <Button
@@ -1252,7 +1401,10 @@ export function LibraryPage() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => setSubTarget(null)}
+                    onClick={() => {
+                      setSubTarget(null)
+                      setSubEpisodeTarget(null)
+                    }}
                   >
                     <X data-icon="inline-start" />
                     解绑目标
@@ -1307,7 +1459,7 @@ export function LibraryPage() {
                 字幕候选结果 ({subtitlesQuery.data?.length ?? 0})
               </CardTitle>
               <CardDescription>
-                聚合 TsukiHime（日漫原轨）、R3Sub（港台官中，支持 OpenCC 繁转简）、AnimeTosho、OpenSubtitles（屏蔽 AI 字幕）与 SubDL，下载时自动解压 ZIP/RAR/7z/XZ 并经离线时间轴校验后落盘。
+                聚合 TsukiHime（日漫原轨）、R3Sub（港台官中）、AnimeTosho、OpenSubtitles（屏蔽 AI 字幕）与 SubDL；下载剧集整季压缩包自动按集拆解匹配、离线验轴并落盘。
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -1351,6 +1503,8 @@ export function LibraryPage() {
                                         download_url: sub.download_url,
                                         filename: sub.filename,
                                         language: sub.language,
+                                        episode: subEpisodeTarget?.episode,
+                                        relative_path: subEpisodeTarget?.relativePath,
                                         auto_translate: true,
                                       })
                                     }
@@ -1372,6 +1526,8 @@ export function LibraryPage() {
                                       download_url: sub.download_url,
                                       filename: sub.filename,
                                       language: sub.language,
+                                      episode: subEpisodeTarget?.episode,
+                                      relative_path: subEpisodeTarget?.relativePath,
                                     })
                                   }
                                 >
@@ -1856,6 +2012,28 @@ export function LibraryPage() {
                   files={inspectFilesQuery.data.files}
                   exists={inspectFilesQuery.data.exists}
                   verifyingPath={verifyingSubPath}
+                  translatingEpisode={translateSubMutation.isPending}
+                  onSearchEpisodeSub={
+                    inspectMediaId !== null
+                      ? (relPath) => {
+                          const targetItem = allMedia.find(
+                            (x) => x.id === inspectMediaId
+                          )
+                          if (targetItem) {
+                            jumpToEpisodeSubtitleSearch(targetItem, relPath)
+                          }
+                        }
+                      : undefined
+                  }
+                  onTranslateEpisode={
+                    inspectMediaId !== null
+                      ? (relPath) =>
+                          translateSubMutation.mutate({
+                            mediaId: inspectMediaId,
+                            relativePath: relPath,
+                          })
+                      : undefined
+                  }
                   onPreviewSubtitle={(relPath) => {
                     setPreviewSubPath(relPath)
                     setPreviewSearch("")
