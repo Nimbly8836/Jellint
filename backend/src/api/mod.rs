@@ -424,6 +424,57 @@ pub struct MediaFilesResponse {
     pub embedded_subtitles: Vec<EmbeddedSubtitleStream>,
     pub duplicate_groups: Vec<DuplicateVideoGroup>,
     pub reclaimable_bytes: u64,
+    pub duplicate_subtitle_count: usize,
+    pub duplicate_subtitle_bytes: u64,
+    pub duplicate_subtitle_samples: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetSubtitleIgnoreInput {
+    pub ignored: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BatchSubtitleIgnoreInput {
+    pub ids: Vec<i64>,
+    pub ignored: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SubtitleIgnoreResponse {
+    pub updated: usize,
+    pub ignored: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DedupeSubtitlesInput {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DedupeMediaSummary {
+    pub media_id: i64,
+    pub title: String,
+    pub duplicate_files: usize,
+    pub reclaimable_bytes: u64,
+    pub kept_files: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DedupeSubtitlesResponse {
+    pub dry_run: bool,
+    pub affected_media: usize,
+    pub duplicate_files: usize,
+    pub deleted_files: usize,
+    pub reclaimed_bytes: u64,
+    pub message: String,
+    pub details: Vec<DedupeMediaSummary>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -568,6 +619,12 @@ pub struct TasksOverview {
         DuplicateVideoCandidate,
         DuplicateVideoGroup,
         MediaFilesResponse,
+        SetSubtitleIgnoreInput,
+        BatchSubtitleIgnoreInput,
+        SubtitleIgnoreResponse,
+        DedupeSubtitlesInput,
+        DedupeMediaSummary,
+        DedupeSubtitlesResponse,
         LlmReviewVerdict,
         CleanupFilesInput,
         CleanupFilesResponse,
@@ -649,6 +706,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/{id}/files", get(get_media_files))
         .route("/media/{id}/review", post(review_media_files))
         .route("/media/{id}/cleanup", post(cleanup_media_files))
+        .route("/media/{id}/subtitle-ignore", post(set_media_subtitle_ignore))
+        .route("/media/batch-subtitle-ignore", post(batch_set_media_subtitle_ignore))
+        .route("/media/{id}/subtitles/dedupe", post(dedupe_media_subtitles))
         .route(
             "/media/{id}/subtitles/verify",
             post(verify_media_subtitle_timing),
@@ -676,6 +736,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/subtitles/search", get(search_subtitles))
         .route("/subtitles/download", post(download_subtitle))
         .route("/subtitles/auto-grab", post(auto_grab_subtitles))
+        .route("/subtitles/dedupe-all", post(dedupe_all_subtitles))
         .route("/subtitles/translate", post(translate_subtitle))
         .route("/unmatched", get(list_unmatched));
 
@@ -1112,7 +1173,7 @@ async fn dashboard_stats(
 
         match m.subtitle_status.as_str() {
             "external" => sub_external_count += 1,
-            "embedded" => sub_embedded_count += 1,
+            "embedded" | "ignored" => sub_embedded_count += 1,
             "llm" => sub_llm_count += 1,
             "missing" => sub_missing_count += 1,
             _ => sub_unknown_count += 1,
@@ -1154,6 +1215,7 @@ async fn dashboard_stats(
             "external" => ("ext", "外挂中字", None),
             "embedded" => ("emb", "内封中字", None),
             "llm" => ("llm", "LLM 双语", None),
+            "ignored" => ("ign", "无需字幕", None),
             "missing" => ("miss", "缺中字", Some("missing_sub".to_string())),
             _ => ("unk", "待检测", None),
         };
@@ -2238,27 +2300,56 @@ async fn get_media_files(
     let inspect_dir_clone = inspect_dir.clone();
     let media_type_clone = media.media_type.clone();
 
-    let (files, embedded_subtitles, duplicate_groups, reclaimable_bytes) =
-        tokio::task::spawn_blocking(move || {
-            let entries = collect_disk_entries(&inspect_dir_clone, &primary_clone);
-            let dup_groups =
-                detect_duplicate_video_groups(&media_type_clone, &inspect_dir_clone, &entries);
-            let reclaimable: u64 = dup_groups.iter().map(|g| g.reclaimable_bytes).sum();
+    let (
+        files,
+        embedded_subtitles,
+        duplicate_groups,
+        reclaimable_bytes,
+        duplicate_subtitle_count,
+        duplicate_subtitle_bytes,
+        duplicate_subtitle_samples,
+    ) = tokio::task::spawn_blocking(move || {
+        let entries = collect_disk_entries(&inspect_dir_clone, &primary_clone);
+        let dup_groups =
+            detect_duplicate_video_groups(&media_type_clone, &inspect_dir_clone, &entries);
+        let reclaimable: u64 = dup_groups.iter().map(|g| g.reclaimable_bytes).sum();
 
-            let probe_target = if primary_clone.is_file() {
-                Some(primary_clone)
-            } else {
-                None
-            };
-            let embedded = probe_target
-                .as_deref()
-                .map(probe_embedded_subtitle_streams)
-                .unwrap_or_default();
+        let (_, dup_subs) = scan_duplicate_subtitles_in_dir(&inspect_dir_clone);
+        let dup_sub_count = dup_subs.len();
+        let dup_sub_bytes: u64 = dup_subs.iter().map(|(_, sz)| *sz).sum();
+        let dup_sub_samples: Vec<String> = dup_subs
+            .iter()
+            .take(10)
+            .map(|(p, _)| {
+                p.strip_prefix(&inspect_dir_clone)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
 
-            (entries, embedded, dup_groups, reclaimable)
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("file inspection task failed: {e}")))?;
+        let probe_target = if primary_clone.is_file() {
+            Some(primary_clone)
+        } else {
+            None
+        };
+        let embedded = probe_target
+            .as_deref()
+            .map(probe_embedded_subtitle_streams)
+            .unwrap_or_default();
+
+        (
+            entries,
+            embedded,
+            dup_groups,
+            reclaimable,
+            dup_sub_count,
+            dup_sub_bytes,
+            dup_sub_samples,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("file inspection task failed: {e}")))?;
 
     Ok(Json(MediaFilesResponse {
         media_id: media.id,
@@ -2272,6 +2363,9 @@ async fn get_media_files(
         embedded_subtitles,
         duplicate_groups,
         reclaimable_bytes,
+        duplicate_subtitle_count,
+        duplicate_subtitle_bytes,
+        duplicate_subtitle_samples,
     }))
 }
 
@@ -2566,6 +2660,434 @@ async fn cleanup_media_files(
         deleted,
         skipped,
         message,
+    }))
+}
+
+#[utoipa::path(post, path = "/api/media/{id}/subtitle-ignore", request_body = SetSubtitleIgnoreInput, responses((status = 200, body = SubtitleIgnoreResponse)))]
+async fn set_media_subtitle_ignore(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<SetSubtitleIgnoreInput>,
+) -> AppResult<Json<SubtitleIgnoreResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+
+    if input.ignored {
+        let summary = input
+            .reason
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "已标记无需外挂字幕（国语/硬字幕）".to_string());
+        sqlx::query(
+            "UPDATE media_items SET subtitle_status = 'ignored', subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(&summary)
+        .bind(id)
+        .execute(state.db.pool())
+        .await?;
+        Ok(Json(SubtitleIgnoreResponse {
+            updated: 1,
+            ignored: true,
+            message: format!("已将《{}》标记为无需外挂字幕（同步 Jellyfin 时将自动保留此设置）", media.title),
+        }))
+    } else {
+        sqlx::query(
+            "UPDATE media_items SET subtitle_status = 'missing', subtitle_summary = '已恢复字幕检测，请重新同步 Jellyfin 或抓取字幕', updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(id)
+        .execute(state.db.pool())
+        .await?;
+        Ok(Json(SubtitleIgnoreResponse {
+            updated: 1,
+            ignored: false,
+            message: format!("已恢复《{}》的缺字检测", media.title),
+        }))
+    }
+}
+
+#[utoipa::path(post, path = "/api/media/batch-subtitle-ignore", request_body = BatchSubtitleIgnoreInput, responses((status = 200, body = SubtitleIgnoreResponse)))]
+async fn batch_set_media_subtitle_ignore(
+    State(state): State<AppState>,
+    Json(input): Json<BatchSubtitleIgnoreInput>,
+) -> AppResult<Json<SubtitleIgnoreResponse>> {
+    if input.ids.is_empty() {
+        return Err(AppError::BadRequest("未选择任何媒体项".into()));
+    }
+    let summary = if input.ignored {
+        input
+            .reason
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "已标记无需外挂字幕（国语/硬字幕）".to_string())
+    } else {
+        "已恢复字幕检测，请重新同步 Jellyfin 或抓取字幕".to_string()
+    };
+    let status = if input.ignored { "ignored" } else { "missing" };
+    let mut updated = 0usize;
+    for id in &input.ids {
+        let res = sqlx::query(
+            "UPDATE media_items SET subtitle_status = ?, subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(status)
+        .bind(&summary)
+        .bind(*id)
+        .execute(state.db.pool())
+        .await?;
+        updated += res.rows_affected() as usize;
+    }
+    let message = if input.ignored {
+        format!("已批量将 {updated} 部作品标记为「无需外挂字幕」（后续同步自动保留）")
+    } else {
+        format!("已恢复 {updated} 部作品的缺字检测")
+    };
+    Ok(Json(SubtitleIgnoreResponse {
+        updated,
+        ignored: input.ignored,
+        message,
+    }))
+}
+
+fn score_subtitle_keeper(path: &std::path::Path) -> (i32, isize) {
+    static RE_NUMBERED_SUB: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let lower = fname.to_lowercase();
+    let re_num = RE_NUMBERED_SUB
+        .get_or_init(|| regex::Regex::new(r"\.\d+\.(?:ass|ssa|srt|vtt)$").unwrap());
+
+    let mut score = 0i32;
+    if re_num.is_match(&lower) {
+        score -= 100;
+    } else {
+        score += 40;
+    }
+    if lower.contains(".llm.") {
+        score += 50;
+    } else if lower.contains(".zh-hans.") || lower.contains(".zh-hant.") {
+        score += 40;
+    } else if lower.contains(".zh.") || lower.contains(".chi.") || lower.contains(".zho.") {
+        score += 30;
+    } else if lower.contains(".chs.") || lower.contains(".cht.") || lower.contains(".sc.") || lower.contains(".tc.") {
+        score += 20;
+    }
+    // Prefer shorter, cleaner filename as tie-breaker
+    (score, -(fname.len() as isize))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Scans `dir` recursively for 100% byte-for-byte identical subtitle files inside the same directory
+/// (such as legacy Bazarr `.chi.0.ass` .. `.chi.200.ass` spam copies).
+/// Returns `(kept_group_count, Vec<(duplicate_path_to_delete, size_bytes)>)`.
+fn scan_duplicate_subtitles_in_dir(dir: &std::path::Path) -> (usize, Vec<(PathBuf, u64)>) {
+    if !dir.is_dir() {
+        return (0, vec![]);
+    }
+    let mut by_dir_size: HashMap<(PathBuf, u64), Vec<PathBuf>> = HashMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(ext.as_str(), "ass" | "ssa" | "srt" | "vtt") {
+                    continue;
+                }
+                let size = item.metadata().map(|m| m.len()).unwrap_or(0);
+                if size == 0 {
+                    continue;
+                }
+                by_dir_size
+                    .entry((cur.clone(), size))
+                    .or_default()
+                    .push(p);
+            }
+        }
+    }
+
+    let mut kept_groups = 0usize;
+    let mut duplicates: Vec<(PathBuf, u64)> = Vec::new();
+
+    for ((_, size), paths) in by_dir_size {
+        if paths.len() < 2 {
+            continue;
+        }
+        // Bucket by fast 64-bit hash, then verify exact byte equality against each subgroup's representative
+        let mut by_hash: HashMap<u64, Vec<(PathBuf, Vec<u8>)>> = HashMap::new();
+        for p in paths {
+            let Ok(bytes) = std::fs::read(&p) else {
+                continue;
+            };
+            let h = fnv1a_64(&bytes);
+            by_hash.entry(h).or_default().push((p, bytes));
+        }
+
+        for (_, bucket) in by_hash {
+            if bucket.len() < 2 {
+                continue;
+            }
+            // Partition into exact byte-identical equivalence classes (zero hash-collision risk)
+            let mut classes: Vec<(Vec<u8>, Vec<PathBuf>)> = Vec::new();
+            for (p, bytes) in bucket {
+                if let Some((_, members)) = classes.iter_mut().find(|(rep, _)| *rep == bytes) {
+                    members.push(p);
+                } else {
+                    classes.push((bytes, vec![p]));
+                }
+            }
+            for (_, mut members) in classes {
+                if members.len() < 2 {
+                    continue;
+                }
+                members.sort_by(|a, b| score_subtitle_keeper(b).cmp(&score_subtitle_keeper(a)));
+                kept_groups += 1;
+                // Keep members[0], mark members[1..] as safe exact duplicates
+                for dup in members.into_iter().skip(1) {
+                    duplicates.push((dup, size));
+                }
+            }
+        }
+    }
+
+    duplicates.sort_by(|a, b| a.0.cmp(&b.0));
+    (kept_groups, duplicates)
+}
+
+#[utoipa::path(post, path = "/api/media/{id}/subtitles/dedupe", request_body = DedupeSubtitlesInput, responses((status = 200, body = DedupeSubtitlesResponse)))]
+async fn dedupe_media_subtitles(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<DedupeSubtitlesInput>,
+) -> AppResult<Json<DedupeSubtitlesResponse>> {
+    let media = state
+        .db
+        .get_media(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let raw_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体没有已记录的本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    let inspect_dir = if local_path.is_file() {
+        local_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| local_path.clone())
+    } else {
+        local_path.clone()
+    };
+    if !inspect_dir.is_dir() {
+        return Err(AppError::BadRequest("本机目录不存在".into()));
+    }
+
+    let dry_run = input.dry_run;
+    let dir_clone = inspect_dir.clone();
+    let (kept_files, dup_count, deleted_files, reclaimed_bytes) =
+        tokio::task::spawn_blocking(move || {
+            let (kept, dups) = scan_duplicate_subtitles_in_dir(&dir_clone);
+            let total_dups = dups.len();
+            let mut deleted = 0usize;
+            let mut bytes = 0u64;
+            if dry_run {
+                bytes = dups.iter().map(|(_, s)| *s).sum();
+            } else {
+                for (p, s) in dups {
+                    if std::fs::remove_file(&p).is_ok() {
+                        deleted += 1;
+                        bytes += s;
+                    }
+                }
+            }
+            (kept, total_dups, deleted, bytes)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("subtitle dedupe task failed: {e}")))?;
+
+    if !dry_run && deleted_files > 0 && settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    let message = if dry_run {
+        format!(
+            "预检完成：《{}》共有 {dup_count} 个字节完全相同的重复字幕副本（保留 {kept_files} 份主字幕）",
+            media.title
+        )
+    } else {
+        format!(
+            "已安全去重《{}》的 {deleted_files} 个重复字幕副本（每组均保留 1 份主字幕，共 {kept_files} 组）",
+            media.title
+        )
+    };
+
+    Ok(Json(DedupeSubtitlesResponse {
+        dry_run,
+        affected_media: usize::from(dup_count > 0),
+        duplicate_files: dup_count,
+        deleted_files,
+        reclaimed_bytes,
+        message,
+        details: if dup_count > 0 {
+            vec![DedupeMediaSummary {
+                media_id: media.id,
+                title: media.title,
+                duplicate_files: dup_count,
+                reclaimable_bytes: reclaimed_bytes,
+                kept_files,
+            }]
+        } else {
+            vec![]
+        },
+    }))
+}
+
+#[utoipa::path(post, path = "/api/subtitles/dedupe-all", request_body = DedupeSubtitlesInput, responses((status = 200, body = DedupeSubtitlesResponse)))]
+async fn dedupe_all_subtitles(
+    State(state): State<AppState>,
+    Json(input): Json<DedupeSubtitlesInput>,
+) -> AppResult<Json<DedupeSubtitlesResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let all_media = state.db.list_media().await?;
+    let dry_run = input.dry_run;
+
+    let job_id = if !dry_run {
+        state
+            .db
+            .start_job("organize", "全库清理重复字幕副本（字节去重）")
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    let targets: Vec<(i64, String, PathBuf)> = all_media
+        .into_iter()
+        .filter_map(|m| {
+            let raw = m.library_path.as_deref()?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let local = PathBuf::from(map_jellyfin_path_to_local(
+                raw,
+                &settings.jellyfin.path_prefix,
+                &settings.jellyfin.local_path_prefix,
+            ));
+            let dir = if local.is_file() {
+                local.parent().map(PathBuf::from)?
+            } else {
+                local
+            };
+            dir.is_dir().then_some((m.id, m.title, dir))
+        })
+        .collect();
+
+    let (details, total_dups, total_deleted, total_bytes) =
+        tokio::task::spawn_blocking(move || {
+            let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+            let mut details = Vec::new();
+            let mut total_dups = 0usize;
+            let mut total_deleted = 0usize;
+            let mut total_bytes = 0u64;
+
+            for (mid, title, dir) in targets {
+                let canon = std::fs::canonicalize(&dir).unwrap_or(dir.clone());
+                if !visited_dirs.insert(canon) {
+                    continue;
+                }
+                let (kept, dups) = scan_duplicate_subtitles_in_dir(&dir);
+                if dups.is_empty() {
+                    continue;
+                }
+                let dup_cnt = dups.len();
+                let mut media_bytes = 0u64;
+                if dry_run {
+                    media_bytes = dups.iter().map(|(_, s)| *s).sum();
+                } else {
+                    for (p, s) in dups {
+                        if std::fs::remove_file(&p).is_ok() {
+                            total_deleted += 1;
+                            media_bytes += s;
+                        }
+                    }
+                }
+                total_dups += dup_cnt;
+                total_bytes += media_bytes;
+                details.push(DedupeMediaSummary {
+                    media_id: mid,
+                    title,
+                    duplicate_files: dup_cnt,
+                    reclaimable_bytes: media_bytes,
+                    kept_files: kept,
+                });
+            }
+            details.sort_by(|a, b| b.duplicate_files.cmp(&a.duplicate_files));
+            (details, total_dups, total_deleted, total_bytes)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("batch subtitle dedupe failed: {e}")))?;
+
+    let affected_media = details.len();
+    let message = if dry_run {
+        format!(
+            "全库扫描完成：在 {affected_media} 部作品中发现 {total_dups} 个字节完全相同的重复字幕副本，清理后可释放约 {:.1} MB",
+            (total_bytes as f64) / (1024.0 * 1024.0)
+        )
+    } else {
+        if total_deleted > 0
+            && settings.jellyfin.auto_refresh
+            && !settings.jellyfin.url.trim().is_empty()
+        {
+            let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+            let _ = jf.refresh_library().await;
+        }
+        format!(
+            "全库字幕去重完成：已从 {affected_media} 部作品安全清理 {total_deleted} 个重复字幕副本，释放 {:.1} MB（每组均保留最优主字幕）",
+            (total_bytes as f64) / (1024.0 * 1024.0)
+        )
+    };
+
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .finish_job(jid, "completed", Some(&message), None)
+            .await;
+    }
+
+    Ok(Json(DedupeSubtitlesResponse {
+        dry_run,
+        affected_media,
+        duplicate_files: total_dups,
+        deleted_files: total_deleted,
+        reclaimed_bytes: total_bytes,
+        message,
+        details,
     }))
 }
 
@@ -4495,7 +5017,7 @@ async fn sync_jellyfin_library_with_job(
             }
         }
 
-        state
+        let saved = state
             .db
             .upsert_jellyfin_media(
                 item.tmdb_id,
@@ -4519,7 +5041,7 @@ async fn sync_jellyfin_library_with_job(
         } else {
             series += 1;
         }
-        if effective_sub_status == "missing" {
+        if saved.subtitle_status == "missing" {
             missing_subtitles += 1;
         }
         if !compliant {
@@ -8634,5 +9156,30 @@ mod tests {
             mk_entry("[ReinForce] Steins;Gate - 23 β (BDRip 1920x1080).mkv", 1720, "video"),
         ];
         assert!(detect_duplicate_video_groups("tv", root, &files_sg).is_empty());
+    }
+
+    #[test]
+    fn dedupes_byte_identical_bazarr_subtitles_and_keeps_canonical_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"[Script Info]\nTitle: Demo\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello\n";
+        let en_body = b"1\n00:00:01,000 --> 00:00:03,000\nDifferent English Subtitle Content!\n";
+        std::fs::write(dir.path().join("S01E01.chi.ass"), body).unwrap();
+        std::fs::write(dir.path().join("S01E01.chi.0.ass"), body).unwrap();
+        std::fs::write(dir.path().join("S01E01.chi.1.ass"), body).unwrap();
+        std::fs::write(dir.path().join("S01E01.ass"), body).unwrap();
+        std::fs::write(dir.path().join("S01E01.en.srt"), en_body).unwrap();
+
+        let (kept, dups) = scan_duplicate_subtitles_in_dir(dir.path());
+        assert_eq!(kept, 1);
+        assert_eq!(dups.len(), 3);
+        // Must keep canonical `S01E01.chi.ass` and never touch `S01E01.en.srt`
+        let dup_names: Vec<String> = dups
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(!dup_names.contains(&"S01E01.chi.ass".to_string()));
+        assert!(!dup_names.contains(&"S01E01.en.srt".to_string()));
+        assert!(dup_names.contains(&"S01E01.chi.0.ass".to_string()));
+        assert!(dup_names.contains(&"S01E01.chi.1.ass".to_string()));
     }
 }

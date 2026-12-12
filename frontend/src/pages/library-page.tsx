@@ -11,6 +11,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  EyeOff,
   FolderKanban,
   FolderOpen,
   FolderSync,
@@ -77,6 +78,7 @@ import {
   formatBytes,
   type AutoGrabSubtitlesResponse,
   type BatchRenameMediaResponse,
+  type DedupeSubtitlesResponse,
   type DiskFileEntry,
   type DuplicateVideoGroup,
   type LlmReviewVerdict,
@@ -103,6 +105,12 @@ function subtitleBadge(status: string) {
       return <Badge variant="secondary">外挂中字</Badge>
     case "llm":
       return <Badge variant="outline">LLM 双语</Badge>
+    case "ignored":
+      return (
+        <Badge variant="outline" className="text-muted-foreground">
+          无需字幕
+        </Badge>
+      )
     case "missing":
       return <Badge variant="destructive">缺中字</Badge>
     default:
@@ -584,6 +592,7 @@ export function LibraryPage() {
   const [submittedTranslateIds, setSubmittedTranslateIds] = useState<number[]>([])
   const [deleteTargets, setDeleteTargets] = useState<MediaItem[] | null>(null)
   const [deleteFilesOnDisk, setDeleteFilesOnDisk] = useState(false)
+  const [dedupePreview, setDedupePreview] = useState<DedupeSubtitlesResponse | null>(null)
   const queryClient = useQueryClient()
 
   const runningTasksQuery = useQuery({
@@ -665,6 +674,57 @@ export function LibraryPage() {
       setBanner({ ok: true, text: res.message })
     },
     onError: (err) => setBanner({ ok: false, text: `清理文件失败：${err.message}` }),
+  })
+
+  const setIgnoreSubMutation = useMutation({
+    mutationFn: ({ id, ignored }: { id: number; ignored: boolean }) =>
+      api.setSubtitleIgnore(id, ignored),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `设置失败：${err.message}` }),
+  })
+
+  const batchIgnoreSubMutation = useMutation({
+    mutationFn: ({ ids, ignored }: { ids: number[]; ignored: boolean }) =>
+      api.batchSetSubtitleIgnore(ids, ignored),
+    onSuccess: (res) => {
+      setSelectedIds([])
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `批量设置失败：${err.message}` }),
+  })
+
+  const dedupeMediaSubsMutation = useMutation({
+    mutationFn: (id: number) => api.dedupeMediaSubtitles(id, false),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media-files", inspectMediaId] })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `字幕去重失败：${err.message}` }),
+  })
+
+  const dedupeAllSubsMutation = useMutation({
+    mutationFn: (dryRun: boolean) => api.dedupeAllSubtitles(dryRun),
+    onSuccess: (res, dryRun) => {
+      if (dryRun) {
+        setDedupePreview(res)
+      } else {
+        setDedupePreview(null)
+        queryClient.invalidateQueries({ queryKey: ["media"] })
+        queryClient.invalidateQueries({ queryKey: ["media-files"] })
+        queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+        queryClient.invalidateQueries({ queryKey: ["tasks"] })
+        setBanner({ ok: true, text: res.message })
+      }
+    },
+    onError: (err) => setBanner({ ok: false, text: `全库字幕去重失败：${err.message}` }),
   })
 
   const verifyTimingMutation = useMutation({
@@ -1013,6 +1073,16 @@ export function LibraryPage() {
               size="sm"
               variant="outline"
               className="rounded-xl bg-card/80 backdrop-blur-sm"
+              disabled={dedupeAllSubsMutation.isPending}
+              onClick={() => dedupeAllSubsMutation.mutate(true)}
+            >
+              <Layers data-icon="inline-start" />
+              {dedupeAllSubsMutation.isPending ? "扫描重复字幕..." : "清理重复字幕"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-xl bg-card/80 backdrop-blur-sm"
               disabled={autoGrabSubMutation.isPending}
               onClick={() => autoGrabSubMutation.mutate({ fallbackLlm: false })}
             >
@@ -1187,6 +1257,17 @@ export function LibraryPage() {
                 >
                   <Sparkles data-icon="inline-start" />
                   抓取 + LLM 兜底 ({selectedIds.length})
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={selectedIds.length === 0 || batchIgnoreSubMutation.isPending}
+                  onClick={() =>
+                    batchIgnoreSubMutation.mutate({ ids: selectedIds, ignored: true })
+                  }
+                >
+                  <EyeOff data-icon="inline-start" />
+                  标记无需字幕 ({selectedIds.length})
                 </Button>
                 <Button
                   size="sm"
@@ -2258,6 +2339,45 @@ export function LibraryPage() {
                 </Card>
               )}
 
+              {inspectFilesQuery.data.duplicate_subtitle_count > 0 &&
+                inspectMediaId !== null && (
+                  <Card className="border-info/40 bg-info/5">
+                    <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
+                      <div className="flex min-w-0 flex-1 flex-col gap-1">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                          <Layers className="size-4 text-info" />
+                          <span>
+                            检测到{" "}
+                            <span className="tabular-nums">
+                              {inspectFilesQuery.data.duplicate_subtitle_count}
+                            </span>{" "}
+                            个字节完全相同的重复字幕副本
+                          </span>
+                          <Badge variant="outline" className="tabular-nums">
+                            可释放 {formatBytes(inspectFilesQuery.data.duplicate_subtitle_bytes)}
+                          </Badge>
+                        </div>
+                        {inspectFilesQuery.data.duplicate_subtitle_samples.length > 0 && (
+                          <span className="truncate font-mono text-xs text-muted-foreground">
+                            示例：{inspectFilesQuery.data.duplicate_subtitle_samples.slice(0, 3).join(" · ")}
+                          </span>
+                        )}
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={dedupeMediaSubsMutation.isPending}
+                        onClick={() => dedupeMediaSubsMutation.mutate(inspectMediaId)}
+                      >
+                        <Trash2 data-icon="inline-start" />
+                        {dedupeMediaSubsMutation.isPending
+                          ? "去重中..."
+                          : "一键去重重复字幕"}
+                      </Button>
+                    </CardContent>
+                  </Card>
+                )}
+
               {inspectFilesQuery.data.duplicate_groups &&
                 inspectFilesQuery.data.duplicate_groups.length > 0 &&
                 inspectMediaId !== null && (
@@ -2337,6 +2457,25 @@ export function LibraryPage() {
               if (!targetItem) return null
               return (
                 <>
+                  <Button
+                    variant="outline"
+                    disabled={setIgnoreSubMutation.isPending}
+                    onClick={() =>
+                      setIgnoreSubMutation.mutate({
+                        id: targetItem.id,
+                        ignored: targetItem.subtitle_status !== "ignored",
+                      })
+                    }
+                  >
+                    {targetItem.subtitle_status === "ignored" ? (
+                      <Eye data-icon="inline-start" />
+                    ) : (
+                      <EyeOff data-icon="inline-start" />
+                    )}
+                    {targetItem.subtitle_status === "ignored"
+                      ? "恢复缺字检测"
+                      : "标记无需字幕"}
+                  </Button>
                   <Button
                     variant="outline"
                     onClick={() => {
@@ -2715,6 +2854,86 @@ export function LibraryPage() {
 
           <DialogFooter>
             <Button onClick={() => setPreviewSubPath(null)}>关闭预览</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={dedupePreview !== null}
+        onOpenChange={(open) => {
+          if (!open) setDedupePreview(null)
+        }}
+      >
+        <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Layers className="size-4 text-info" />
+              全库重复字幕去重预览（字节级校验）
+            </DialogTitle>
+            <DialogDescription>
+              仅清理同一目录下字节 100% 完全相同的重复字幕副本（如旧工具生成的 .chi.0.ass ~ .chi.200.ass），每组强制保留最规范的 1 份主字幕。
+            </DialogDescription>
+          </DialogHeader>
+
+          {dedupePreview && (
+            <div className="flex min-h-0 flex-1 flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs">
+                <Badge variant="secondary" className="tabular-nums">
+                  涉及 {dedupePreview.affected_media} 部作品
+                </Badge>
+                <Badge variant="outline" className="tabular-nums">
+                  可清理 {dedupePreview.duplicate_files} 个重复字幕
+                </Badge>
+                <Badge variant="outline" className="tabular-nums">
+                  可释放 {formatBytes(dedupePreview.reclaimed_bytes)}
+                </Badge>
+              </div>
+
+              {dedupePreview.details.length === 0 ? (
+                <p className="rounded-xl border border-border/70 p-4 text-center text-sm text-muted-foreground">
+                  太干净了！全库未发现字节完全相同的重复字幕副本。
+                </p>
+              ) : (
+                <ScrollArea className="min-h-0 flex-1 rounded-xl border border-border/70 p-2">
+                  <div className="flex flex-col gap-1.5">
+                    {dedupePreview.details.map((item) => (
+                      <div
+                        key={item.media_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-xs"
+                      >
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="truncate font-medium">{item.title}</span>
+                          <span className="text-muted-foreground tabular-nums">
+                            保留 {item.kept_files} 份主字幕 · 删除 {item.duplicate_files} 份重复副本
+                          </span>
+                        </div>
+                        <Badge variant="secondary" className="tabular-nums">
+                          {formatBytes(item.reclaimable_bytes)}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                </ScrollArea>
+              )}
+            </div>
+          )}
+
+          <DialogFooter className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => setDedupePreview(null)}>
+              取消
+            </Button>
+            {dedupePreview && dedupePreview.duplicate_files > 0 && (
+              <Button
+                variant="destructive"
+                disabled={dedupeAllSubsMutation.isPending}
+                onClick={() => dedupeAllSubsMutation.mutate(false)}
+              >
+                <Trash2 data-icon="inline-start" />
+                {dedupeAllSubsMutation.isPending
+                  ? "正在全库去重..."
+                  : `确认一键清理 (${dedupePreview.duplicate_files} 个)`}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

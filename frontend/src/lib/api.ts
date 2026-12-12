@@ -328,6 +328,33 @@ export interface MediaFilesResponse {
   embedded_subtitles: EmbeddedSubtitleStream[]
   duplicate_groups: DuplicateVideoGroup[]
   reclaimable_bytes: number
+  duplicate_subtitle_count: number
+  duplicate_subtitle_bytes: number
+  duplicate_subtitle_samples: string[]
+}
+
+export interface SubtitleIgnoreResponse {
+  updated: number
+  ignored: boolean
+  message: string
+}
+
+export interface DedupeMediaSummary {
+  media_id: number
+  title: string
+  duplicate_files: number
+  reclaimable_bytes: number
+  kept_files: number
+}
+
+export interface DedupeSubtitlesResponse {
+  dry_run: boolean
+  affected_media: number
+  duplicate_files: number
+  deleted_files: number
+  reclaimed_bytes: number
+  message: string
+  details: DedupeMediaSummary[]
 }
 
 export interface LlmReviewVerdict {
@@ -762,6 +789,26 @@ export const api = {
         migrate_subs_to: options?.migrate_subs_to ?? {},
         remove_sibling_subs: options?.remove_sibling_subs ?? false,
       }),
+    }),
+  setSubtitleIgnore: (id: number, ignored: boolean, reason?: string) =>
+    request<SubtitleIgnoreResponse>(`/api/media/${id}/subtitle-ignore`, {
+      method: "POST",
+      body: JSON.stringify({ ignored, reason }),
+    }),
+  batchSetSubtitleIgnore: (ids: number[], ignored: boolean, reason?: string) =>
+    request<SubtitleIgnoreResponse>("/api/media/batch-subtitle-ignore", {
+      method: "POST",
+      body: JSON.stringify({ ids, ignored, reason }),
+    }),
+  dedupeMediaSubtitles: (id: number, dry_run = false) =>
+    request<DedupeSubtitlesResponse>(`/api/media/${id}/subtitles/dedupe`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run }),
+    }),
+  dedupeAllSubtitles: (dry_run = true) =>
+    request<DedupeSubtitlesResponse>("/api/subtitles/dedupe-all", {
+      method: "POST",
+      body: JSON.stringify({ dry_run }),
     }),
   verifySubtitleTiming: (id: number, relative_path: string, apply = false) =>
     request<VerifySubtitleTimingResponse>(`/api/media/${id}/subtitles/verify`, {
