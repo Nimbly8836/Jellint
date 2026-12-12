@@ -16,7 +16,10 @@ import {
   FolderOpen,
   FolderSync,
   Layers,
+  LayoutGrid,
   Library,
+  List,
+  Play,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -28,6 +31,10 @@ import {
 } from "lucide-react"
 
 import { KpiStrip, PageHeader } from "@/components/page-chrome"
+import {
+  MediaPosterImage,
+  SeerrMediaDetailDialog,
+} from "@/components/seerr-media-detail"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -76,6 +83,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   api,
   formatBytes,
+  jellyfinPlayUrl,
   type AutoGrabSubtitlesResponse,
   type BatchRenameMediaResponse,
   type DedupeSubtitlesResponse,
@@ -563,7 +571,29 @@ export function LibraryPage() {
     setPage(1)
   }, [searchParams])
   const [pageSize, setPageSize] = useState(20)
+  const [viewMode, setViewMode] = useState<"poster" | "table">(() => {
+    try {
+      return localStorage.getItem("jellint-library-view") === "table"
+        ? "table"
+        : "poster"
+    } catch {
+      return "poster"
+    }
+  })
+  const [sortBy, setSortBy] = useState<
+    "recent" | "year_desc" | "title" | "missing_first" | "rename_first"
+  >("recent")
+  const [detailMediaId, setDetailMediaId] = useState<number | null>(null)
   const [selectedIds, setSelectedIds] = useState<number[]>([])
+
+  function handleViewModeChange(next: "poster" | "table") {
+    setViewMode(next)
+    try {
+      localStorage.setItem("jellint-library-view", next)
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   const [subInput, setSubInput] = useState("")
   const [subQuery, setSubQuery] = useState("")
@@ -753,6 +783,11 @@ export function LibraryPage() {
   const mediaQuery = useQuery({
     queryKey: ["media"],
     queryFn: api.listMedia,
+  })
+  const settingsQuery = useQuery({
+    queryKey: ["settings"],
+    queryFn: api.getSettings,
+    staleTime: 60_000,
   })
   const unmatchedQuery = useQuery({
     queryKey: ["unmatched"],
@@ -954,6 +989,35 @@ export function LibraryPage() {
   })
 
   const allMedia = mediaQuery.data ?? []
+  const detailMedia = useMemo(
+    () => (detailMediaId !== null ? allMedia.find((m) => m.id === detailMediaId) ?? null : null),
+    [allMedia, detailMediaId]
+  )
+
+  useEffect(() => {
+    if (allMedia.length === 0) return
+    const inspectParam = searchParams.get("inspect")
+    const subMediaParam = searchParams.get("sub_media")
+    const detailParam = searchParams.get("detail")
+    if (inspectParam && Number(inspectParam) > 0) {
+      setInspectMediaId(Number(inspectParam))
+      setActiveTab("media")
+    } else if (subMediaParam && Number(subMediaParam) > 0) {
+      const target = allMedia.find((m) => m.id === Number(subMediaParam))
+      if (target) {
+        setSubTarget(target)
+        setSubEpisodeTarget(null)
+        const term = target.original_title || target.title
+        setSubInput(term)
+        setSubQuery(term)
+        setActiveTab("subtitles")
+      }
+    } else if (detailParam && Number(detailParam) > 0) {
+      setDetailMediaId(Number(detailParam))
+      setActiveTab("media")
+    }
+  }, [searchParams, allMedia])
+
   const missingSubCount = allMedia.filter((m) => m.subtitle_status === "missing").length
   const needsRenameCount = allMedia.filter(
     (m) => m.library_path && !m.naming_compliant
@@ -961,7 +1025,7 @@ export function LibraryPage() {
 
   const filteredMedia = useMemo(() => {
     const q = keyword.trim().toLowerCase()
-    return allMedia.filter((m) => {
+    const list = allMedia.filter((m) => {
       if (filter === "missing_sub" && m.subtitle_status !== "missing") return false
       if (filter === "needs_rename" && (!m.library_path || m.naming_compliant)) return false
       if (filter === "movie" && (m.media_type !== "movie" || m.is_anime)) return false
@@ -975,7 +1039,22 @@ export function LibraryPage() {
       }
       return true
     })
-  }, [allMedia, filter, keyword])
+    return [...list].sort((a, b) => {
+      if (sortBy === "year_desc") return (b.year ?? 0) - (a.year ?? 0) || b.id - a.id
+      if (sortBy === "title") return a.title.localeCompare(b.title, "zh-CN")
+      if (sortBy === "missing_first") {
+        const am = a.subtitle_status === "missing" ? 0 : 1
+        const bm = b.subtitle_status === "missing" ? 0 : 1
+        return am - bm || b.id - a.id
+      }
+      if (sortBy === "rename_first") {
+        const ar = a.library_path && !a.naming_compliant ? 0 : 1
+        const br = b.library_path && !b.naming_compliant ? 0 : 1
+        return ar - br || b.id - a.id
+      }
+      return b.id - a.id
+    })
+  }, [allMedia, filter, keyword, sortBy])
 
   const totalPages = Math.max(1, Math.ceil(filteredMedia.length / pageSize))
   const safePage = Math.min(page, totalPages)
@@ -1110,6 +1189,23 @@ export function LibraryPage() {
             </Button>
           </>
         }
+      />
+
+      <SeerrMediaDetailDialog
+        media={detailMedia}
+        onClose={() => setDetailMediaId(null)}
+        onInspectFiles={(item) => setInspectMediaId(item.id)}
+        onSearchSubtitles={(item) => jumpToSubtitleSearch(item)}
+        onTranslate={(item) => translateSubMutation.mutate({ mediaId: item.id })}
+        onPreviewRename={(item) => previewRenameMutation.mutate(item)}
+        onToggleIgnore={(item) =>
+          setIgnoreSubMutation.mutate({
+            id: item.id,
+            ignored: item.subtitle_status !== "ignored",
+          })
+        }
+        translating={translateSubMutation.isPending}
+        ignoring={setIgnoreSubMutation.isPending}
       />
 
       {banner && (
@@ -1307,7 +1403,68 @@ export function LibraryPage() {
                 </CardDescription>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center rounded-xl border border-border/75 bg-background/60 p-0.5">
+                  <Button
+                    size="sm"
+                    variant={viewMode === "poster" ? "secondary" : "ghost"}
+                    className="h-7 rounded-lg px-2.5 text-xs"
+                    onClick={() => handleViewModeChange("poster")}
+                  >
+                    <LayoutGrid data-icon="inline-start" />
+                    海报墙
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={viewMode === "table" ? "secondary" : "ghost"}
+                    className="h-7 rounded-lg px-2.5 text-xs"
+                    onClick={() => handleViewModeChange("table")}
+                  >
+                    <List data-icon="inline-start" />
+                    清单
+                  </Button>
+                </div>
+
+                <Select
+                  value={sortBy}
+                  onValueChange={(v) => {
+                    if (v) {
+                      setSortBy(
+                        v as
+                          | "recent"
+                          | "year_desc"
+                          | "title"
+                          | "missing_first"
+                          | "rename_first"
+                      )
+                      setPage(1)
+                    }
+                  }}
+                >
+                  <SelectTrigger size="sm" className="w-28 rounded-xl">
+                    <SelectValue>
+                      {sortBy === "year_desc"
+                        ? "年份倒序"
+                        : sortBy === "title"
+                          ? "片名 A-Z"
+                          : sortBy === "missing_first"
+                            ? "缺中字优先"
+                            : sortBy === "rename_first"
+                              ? "待整理优先"
+                              : "最新入库"}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="recent">最新入库</SelectItem>
+                      <SelectItem value="year_desc">年份倒序</SelectItem>
+                      <SelectItem value="title">片名 A-Z</SelectItem>
+                      <SelectItem value="missing_first">缺中字优先</SelectItem>
+                      <SelectItem value="rename_first">待整理优先</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+
                 <span className="text-xs text-muted-foreground">每页</span>
                 <Select
                   value={String(pageSize)}
@@ -1318,7 +1475,7 @@ export function LibraryPage() {
                     }
                   }}
                 >
-                  <SelectTrigger size="sm" className="w-20">
+                  <SelectTrigger size="sm" className="w-20 rounded-xl">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1335,6 +1492,150 @@ export function LibraryPage() {
             <CardContent className="flex flex-col gap-4">
               {pageItems.length > 0 ? (
                 <>
+                  {viewMode === "poster" ? (
+                    /* Seerr-style Poster Wall View */
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <label className="flex cursor-pointer items-center gap-2">
+                          <Checkbox
+                            checked={allPageSelected}
+                            onCheckedChange={(checked) =>
+                              toggleCurrentPage(Boolean(checked))
+                            }
+                            aria-label="全选当前页"
+                          />
+                          <span>全选本页 ({pageItems.length} 部)</span>
+                        </label>
+                        <span>点击海报查看 Seerr 风格完整详情、演职员与快捷操作</span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                        {pageItems.map((m) => {
+                          const isSelected = selectedSet.has(m.id)
+                          const playUrl = jellyfinPlayUrl(
+                            settingsQuery.data?.jellyfin.url,
+                            m.jellyfin_item_id
+                          )
+                          return (
+                            <Card
+                              key={m.id}
+                              className={`group overflow-hidden p-0 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary/50 ${
+                                isSelected ? "ring-2 ring-primary" : ""
+                              }`}
+                            >
+                              <div
+                                className="relative aspect-[2/3] w-full cursor-pointer overflow-hidden bg-muted"
+                                onClick={() => setDetailMediaId(m.id)}
+                              >
+                                <MediaPosterImage
+                                  media={m}
+                                  className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                                />
+                                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-background/90 via-background/35 to-transparent" />
+
+                                <div
+                                  className="absolute top-2 left-2 flex items-center gap-1.5"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="flex size-6 items-center justify-center rounded-md bg-background/85 backdrop-blur-sm">
+                                    <Checkbox
+                                      checked={isSelected}
+                                      onCheckedChange={(checked) =>
+                                        toggleOne(m.id, Boolean(checked))
+                                      }
+                                      aria-label={`选择 ${m.title}`}
+                                    />
+                                  </div>
+                                  <Badge
+                                    variant="secondary"
+                                    className="bg-background/80 backdrop-blur-sm"
+                                  >
+                                    {m.media_type === "movie" ? "电影" : "剧集"}
+                                  </Badge>
+                                  {m.is_anime && (
+                                    <Badge variant="default" className="text-[10px]">
+                                      日漫
+                                    </Badge>
+                                  )}
+                                </div>
+
+                                <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
+                                  {subtitleBadge(m.subtitle_status)}
+                                  {m.library_path && !m.naming_compliant && (
+                                    <Badge className="bg-warning/20 text-[10px] text-warning backdrop-blur-sm">
+                                      待整理
+                                    </Badge>
+                                  )}
+                                </div>
+
+                                {m.year && (
+                                  <div className="absolute right-2 bottom-2 rounded-full border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] font-medium tabular-nums backdrop-blur-sm">
+                                    {m.year}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex flex-col gap-2 p-2.5">
+                                <button
+                                  type="button"
+                                  className="flex flex-col gap-0.5 text-left"
+                                  onClick={() => setDetailMediaId(m.id)}
+                                >
+                                  <span className="truncate text-sm font-medium hover:text-primary">
+                                    {m.title}
+                                  </span>
+                                  <span className="truncate text-[11px] text-muted-foreground">
+                                    {m.subtitle_summary ?? "已在库"}
+                                  </span>
+                                </button>
+
+                                <div className="flex items-center gap-1">
+                                  {playUrl && (
+                                    <Button
+                                      size="icon-sm"
+                                      variant="secondary"
+                                      className="size-7 rounded-lg"
+                                      title="在 Jellyfin 中播放"
+                                      render={
+                                        <a
+                                          href={playUrl}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                        />
+                                      }
+                                    >
+                                      <Play />
+                                    </Button>
+                                  )}
+                                  {m.library_path && (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-7 flex-1 rounded-lg px-2 text-xs"
+                                      onClick={() => setInspectMediaId(m.id)}
+                                    >
+                                      <FolderOpen data-icon="inline-start" />
+                                      文件
+                                    </Button>
+                                  )}
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 flex-1 rounded-lg px-2 text-xs"
+                                    onClick={() => jumpToSubtitleSearch(m)}
+                                  >
+                                    <Subtitles data-icon="inline-start" />
+                                    字幕
+                                  </Button>
+                                </div>
+                              </div>
+                            </Card>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
                   {/* Mobile Card List (< md): zero horizontal scrolling */}
                   <div className="flex flex-col gap-3 md:hidden">
                     <div className="flex items-center gap-2 border-b pb-2 text-xs text-muted-foreground">
@@ -1466,23 +1767,33 @@ export function LibraryPage() {
                               />
                             </TableCell>
                             <TableCell className="max-w-sm">
-                              <button
-                                type="button"
-                                className="flex max-w-full flex-col gap-0.5 text-left hover:underline"
-                                onClick={() => setInspectMediaId(m.id)}
-                              >
-                                <span className="truncate font-medium">
-                                  {m.title} {m.year ? `(${m.year})` : ""}
-                                </span>
-                                {m.library_path && (
-                                  <span
-                                    title={m.library_path}
-                                    className="truncate font-mono text-xs text-muted-foreground"
-                                  >
-                                    {m.library_path}
+                              <div className="flex items-center gap-2.5">
+                                <button
+                                  type="button"
+                                  className="aspect-[2/3] w-9 shrink-0 overflow-hidden rounded-md border border-border/70 bg-muted"
+                                  onClick={() => setDetailMediaId(m.id)}
+                                  title="查看完整 Seerr 详情"
+                                >
+                                  <MediaPosterImage media={m} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="flex min-w-0 flex-1 flex-col gap-0.5 text-left hover:underline"
+                                  onClick={() => setDetailMediaId(m.id)}
+                                >
+                                  <span className="truncate font-medium">
+                                    {m.title} {m.year ? `(${m.year})` : ""}
                                   </span>
-                                )}
-                              </button>
+                                  {m.library_path && (
+                                    <span
+                                      title={m.library_path}
+                                      className="truncate font-mono text-xs text-muted-foreground"
+                                    >
+                                      {m.library_path}
+                                    </span>
+                                  )}
+                                </button>
+                              </div>
                             </TableCell>
                             <TableCell>
                               <div className="flex gap-1">
@@ -1561,6 +1872,8 @@ export function LibraryPage() {
                       </TableBody>
                     </Table>
                   </div>
+                    </>
+                  )}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
                     <span className="text-xs text-muted-foreground">
@@ -2937,6 +3250,23 @@ export function LibraryPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <SeerrMediaDetailDialog
+        media={detailMedia}
+        onClose={() => setDetailMediaId(null)}
+        onInspectFiles={(item) => setInspectMediaId(item.id)}
+        onSearchSubtitles={(item) => jumpToSubtitleSearch(item)}
+        onTranslate={(item) => translateSubMutation.mutate({ mediaId: item.id })}
+        onPreviewRename={(item) => previewRenameMutation.mutate(item)}
+        onToggleIgnore={(item) =>
+          setIgnoreSubMutation.mutate({
+            id: item.id,
+            ignored: item.subtitle_status !== "ignored",
+          })
+        }
+        translating={translateSubMutation.isPending}
+        ignoring={setIgnoreSubMutation.isPending}
+      />
 
       {banner && (
         <div className="fixed right-4 bottom-20 z-50 w-[min(26rem,calc(100vw-2rem))] md:bottom-4">

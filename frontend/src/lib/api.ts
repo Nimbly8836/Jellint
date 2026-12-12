@@ -855,6 +855,10 @@ export const api = {
     request<MediaRequest>(`/api/requests/${id}/search`, {
       method: "POST",
     }),
+  deleteRequest: (id: number) =>
+    request<{ ok: boolean; deleted: number }>(`/api/requests/${id}`, {
+      method: "DELETE",
+    }),
   listDownloads: () => request<DownloadsOverview>("/api/downloads"),
   retryOrganizeDownload: (id: number) =>
     request<{
@@ -963,6 +967,24 @@ export function tmdbBackdropUrl(path: string | null | undefined): string | null 
 export function tmdbProfileUrl(path: string | null | undefined): string | null {
   if (!path) return null
   return `https://image.tmdb.org/t/p/w185${path}`
+}
+
+export function mediaPosterUrl(mediaId: number): string {
+  return `/api/media/${mediaId}/image/poster`
+}
+
+export function mediaBackdropUrl(mediaId: number): string {
+  return `/api/media/${mediaId}/image/backdrop`
+}
+
+export function jellyfinPlayUrl(
+  jellyfinUrl: string | null | undefined,
+  jellyfinItemId: string | null | undefined
+): string | null {
+  const base = jellyfinUrl?.trim().replace(/\/+$/, "")
+  const itemId = jellyfinItemId?.trim()
+  if (!base || !itemId) return null
+  return `${base}/web/index.html#!/details?id=${encodeURIComponent(itemId)}`
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

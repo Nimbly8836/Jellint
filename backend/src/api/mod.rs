@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use reqwest::Client;
@@ -702,6 +704,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profiles", get(list_profiles))
         .route("/media", get(list_media))
         .route("/media/{id}", delete(delete_media_item))
+        .route("/media/{id}/image/{kind}", get(get_media_image))
         .route("/media/batch-delete", post(batch_delete_media_items))
         .route("/media/{id}/files", get(get_media_files))
         .route("/media/{id}/review", post(review_media_files))
@@ -723,6 +726,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jellyfin/libraries", get(list_jellyfin_libraries))
         .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
+        .route("/requests/{id}", delete(delete_request))
         .route("/requests/{id}/search", post(retry_request_search))
         .route("/downloads", get(list_downloads))
         .route("/downloads/{id}/organize", post(retry_organize_download))
@@ -2266,6 +2270,149 @@ async fn batch_delete_media_items(
     }))
 }
 
+/// Proxies poster or backdrop image for an existing media item without leaking Jellyfin API tokens.
+/// Priority: 1) Local Jellyfin Primary/Backdrop image  2) TMDB CDN path  3) Local folder.jpg/poster.jpg.
+async fn get_media_image(
+    State(state): State<AppState>,
+    Path((id, kind)): Path<(i64, String)>,
+) -> Response {
+    let is_backdrop = matches!(kind.as_str(), "backdrop" | "fanart");
+    let Ok(Some(media)) = state.db.get_media(id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(settings) = state.db.get_app_settings(&state.config).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let build_img_resp = |ct: String, bytes: Bytes| -> Response {
+        let mut resp = bytes.into_response();
+        let headers = resp.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&ct) {
+            headers.insert(header::CONTENT_TYPE, v);
+        }
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        resp
+    };
+
+    // 1. Try local Jellyfin image proxy (instant LAN speed, zero API key exposure)
+    if let Some(jf_id) = media.jellyfin_item_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let base = settings.jellyfin.url.trim().trim_end_matches('/');
+        if !base.is_empty() && !settings.jellyfin.api_key.trim().is_empty() {
+            let url = if is_backdrop {
+                format!("{base}/Items/{jf_id}/Images/Backdrop/0?maxWidth=1280&quality=85")
+            } else {
+                format!("{base}/Items/{jf_id}/Images/Primary?maxWidth=420&quality=88")
+            };
+            if let Ok(resp) = state
+                .http
+                .get(&url)
+                .header("X-Emby-Token", settings.jellyfin.api_key.trim())
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("image/jpeg")
+                        .to_string();
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            return build_img_resp(ct, bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to TMDB image CDN when poster_path / backdrop_path is recorded
+    let tmdb_rel = if is_backdrop {
+        media.backdrop_path.as_deref()
+    } else {
+        media.poster_path.as_deref()
+    };
+    if let Some(rel) = tmdb_rel.filter(|s| !s.trim().is_empty()) {
+        let size = if is_backdrop { "w780" } else { "w342" };
+        let url = format!("https://image.tmdb.org/t/p/{size}{rel}");
+        if let Ok(resp) = state
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("image/jpeg")
+                    .to_string();
+                if let Ok(bytes) = resp.bytes().await {
+                    if !bytes.is_empty() {
+                        return build_img_resp(ct, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to local artwork files inside library_path (poster.jpg / folder.jpg / fanart.jpg)
+    if let Some(raw_path) = media.library_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        let local = PathBuf::from(map_jellyfin_path_to_local(
+            raw_path,
+            &settings.jellyfin.path_prefix,
+            &settings.jellyfin.local_path_prefix,
+        ));
+        let dir = if local.is_file() {
+            local.parent().map(PathBuf::from)
+        } else if local.is_dir() {
+            Some(local)
+        } else {
+            None
+        };
+        if let Some(dir) = dir {
+            let names: &[&str] = if is_backdrop {
+                &["fanart.jpg", "backdrop.jpg", "fanart.png", "backdrop.png"]
+            } else {
+                &["poster.jpg", "folder.jpg", "poster.png", "folder.png", "cover.jpg"]
+            };
+            let found = tokio::task::spawn_blocking(move || {
+                for n in names {
+                    let p = dir.join(n);
+                    if p.is_file() {
+                        if let Ok(b) = std::fs::read(&p) {
+                            if !b.is_empty() {
+                                let ct = if n.ends_with(".png") {
+                                    "image/png"
+                                } else {
+                                    "image/jpeg"
+                                };
+                                return Some((ct.to_string(), Bytes::from(b)));
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((ct, bytes)) = found {
+                return build_img_resp(ct, bytes);
+            }
+        }
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
 #[utoipa::path(get, path = "/api/media/{id}/files", responses((status = 200, body = MediaFilesResponse)))]
 async fn get_media_files(
     State(state): State<AppState>,
@@ -3624,6 +3771,21 @@ async fn create_request(
     });
 
     Ok(Json(req))
+}
+
+#[utoipa::path(delete, path = "/api/requests/{id}", responses((status = 200, body = serde_json::Value)))]
+async fn delete_request(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<serde_json::Value>> {
+    let res = sqlx::query("DELETE FROM requests WHERE id = ?")
+        .bind(id)
+        .execute(state.db.pool())
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("request #{id} not found")));
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "deleted": id })))
 }
 
 #[utoipa::path(post, path = "/api/requests/{id}/search", responses((status = 200, body = MediaRequest)))]

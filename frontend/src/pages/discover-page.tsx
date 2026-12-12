@@ -13,9 +13,11 @@ import {
   Clock,
   Compass,
   Film,
+  FolderOpen,
   Globe,
   Heart,
   MapPin,
+  Play,
   Plus,
   RotateCcw,
   Search,
@@ -23,6 +25,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
+  Subtitles,
   Tv,
   User,
   Users,
@@ -31,6 +34,10 @@ import {
 import { Link, useNavigate, useSearchParams } from "react-router-dom"
 
 import { BentoCardHeader, PageHeader } from "@/components/page-chrome"
+import {
+  MediaPosterImage,
+  SeerrMediaDetailDialog,
+} from "@/components/seerr-media-detail"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -69,15 +76,17 @@ import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   api,
+  jellyfinPlayUrl,
   tmdbBackdropUrl,
   tmdbPosterUrl,
   tmdbProfileUrl,
+  type MediaItem,
   type RecommendedItem,
   type TmdbPersonCredit,
   type TmdbSummary,
 } from "@/lib/api"
 
-type DiscoverTab = "recommended" | "all" | "movie" | "tv"
+type DiscoverTab = "recommended" | "all" | "movie" | "tv" | "library"
 type PersonRoleFilter = "all" | "crew" | "cast"
 
 const SORT_OPTIONS: Array<{ value: string; label: string }> = [
@@ -237,13 +246,18 @@ function shelfMeta(id: string) {
 function PosterCard({
   item,
   reason,
+  localMedia,
+  requestStatus,
   onSelect,
 }: {
   item: TmdbSummary
   reason?: string | null
+  localMedia?: MediaItem | null
+  requestStatus?: string | null
   onSelect: (item: TmdbSummary) => void
 }) {
   const poster = tmdbPosterUrl(item.poster_path)
+  const isAvailable = Boolean(item.in_library || localMedia)
   return (
     <Card
       className="group cursor-pointer overflow-hidden p-0 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary/45"
@@ -274,8 +288,8 @@ function PosterCard({
             </Badge>
           )}
         </div>
-        {item.in_library && (
-          <div className="absolute top-2 right-2">
+        {isAvailable ? (
+          <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
             <Badge
               variant="secondary"
               className="gap-1 bg-background/85 text-success backdrop-blur-sm"
@@ -283,8 +297,23 @@ function PosterCard({
               <CheckCircle2 className="size-3" />
               已在库
             </Badge>
+            {localMedia?.subtitle_status === "missing" && (
+              <Badge variant="destructive" className="text-[10px]">
+                缺中字
+              </Badge>
+            )}
           </div>
-        )}
+        ) : requestStatus ? (
+          <div className="absolute top-2 right-2">
+            <Badge
+              variant="secondary"
+              className="gap-1 bg-background/85 text-info backdrop-blur-sm"
+            >
+              <Clock className="size-3" />
+              {requestStatus === "downloading" ? "下载中" : "请求中"}
+            </Badge>
+          </div>
+        ) : null}
         <div className="absolute right-2 bottom-2 flex items-center gap-1 rounded-full border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] font-semibold tabular-nums backdrop-blur-sm">
           <Star className="size-3 text-warning" />
           <span>{item.vote_average.toFixed(1)}</span>
@@ -312,7 +341,10 @@ export function DiscoverPage() {
   const [searchInput, setSearchInput] = useState(initialQ)
   const [submittedQuery, setSubmittedQuery] = useState(initialQ)
   const [activeTab, setActiveTab] = useState<DiscoverTab>(
-    initialTab === "all" || initialTab === "movie" || initialTab === "tv"
+    initialTab === "all" ||
+      initialTab === "movie" ||
+      initialTab === "tv" ||
+      initialTab === "library"
       ? initialTab
       : "recommended"
   )
@@ -346,11 +378,35 @@ export function DiscoverPage() {
 
   const [expandedShelves, setExpandedShelves] = useState<Record<string, boolean>>({})
   const [selected, setSelected] = useState<TmdbSummary | null>(null)
+  const [selectedLocalDetail, setSelectedLocalDetail] = useState<MediaItem | null>(null)
+  const [libTypeFilter, setLibTypeFilter] = useState<"all" | "movie" | "tv" | "anime">("all")
+  const [libSubFilter, setLibSubFilter] = useState<"all" | "covered" | "missing">("all")
+  const [libSort, setLibSort] = useState<"recent" | "year_desc" | "title">("recent")
+  const [libSearch, setLibSearch] = useState("")
+  const [libPage, setLibPage] = useState(1)
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
   useEffect(() => {
     const q = searchParams.get("q") ?? ""
+    const personId = searchParams.get("person")
+    const companyId = searchParams.get("company")
+    const companyName = searchParams.get("company_name")
+    const tabParam = searchParams.get("tab") as DiscoverTab | null
+    if (personId && Number(personId) > 0) {
+      setSelectedPerson({ id: Number(personId), name: `影人 #${personId}` })
+      return
+    }
+    if (companyId && Number(companyId) > 0) {
+      setSelectedCompany({ id: Number(companyId), name: companyName || `厂牌 #${companyId}` })
+      setSelectedPerson(null)
+      setActiveTab("all")
+      setPage(1)
+      return
+    }
+    if (tabParam && ["recommended", "all", "movie", "tv", "library"].includes(tabParam)) {
+      setActiveTab(tabParam)
+    }
     if (q) {
       setSearchInput(q)
       setSubmittedQuery(q)
@@ -361,10 +417,84 @@ export function DiscoverPage() {
 
   const isSearching = submittedQuery.trim().length > 0 && selectedPerson === null
   const isPersonView = selectedPerson !== null
+  const isLibraryView = !isSearching && !isPersonView && activeTab === "library"
   const isRecommendedView =
     !isSearching && !isPersonView && activeTab === "recommended" && !selectedCompany
   const eraObj = ERA_OPTIONS.find((e) => e.value === era)
   const isAnimeShortcut = genre === "animation" && language === "ja"
+
+  const mediaQuery = useQuery({
+    queryKey: ["media"],
+    queryFn: api.listMedia,
+    staleTime: 60_000,
+  })
+  const requestsQuery = useQuery({
+    queryKey: ["requests"],
+    queryFn: api.listRequests,
+    staleTime: 30_000,
+  })
+  const settingsQuery = useQuery({
+    queryKey: ["settings"],
+    queryFn: api.getSettings,
+    staleTime: 60_000,
+  })
+
+  const localMediaList = useMemo(
+    () => (mediaQuery.data ?? []).filter((m) => Boolean(m.library_path)),
+    [mediaQuery.data]
+  )
+  const localMediaByKey = useMemo(() => {
+    const map = new Map<string, MediaItem>()
+    for (const m of mediaQuery.data ?? []) {
+      if (m.tmdb_id > 0 && m.library_path) {
+        map.set(`${m.media_type}:${m.tmdb_id}`, m)
+      }
+    }
+    return map
+  }, [mediaQuery.data])
+
+  const requestStatusByKey = useMemo(() => {
+    const mediaById = new Map((mediaQuery.data ?? []).map((m) => [m.id, m]))
+    const map = new Map<string, string>()
+    for (const r of requestsQuery.data ?? []) {
+      if (r.status === "searching" || r.status === "downloading" || r.status === "approved") {
+        const m = mediaById.get(r.media_id)
+        if (m && m.tmdb_id > 0) {
+          map.set(`${m.media_type}:${m.tmdb_id}`, r.status)
+        }
+      }
+    }
+    return map
+  }, [mediaQuery.data, requestsQuery.data])
+
+  const filteredLocalMedia = useMemo(() => {
+    const kw = libSearch.trim().toLowerCase()
+    const list = localMediaList.filter((m) => {
+      if (libTypeFilter === "movie" && m.media_type !== "movie") return false
+      if (libTypeFilter === "tv" && m.media_type !== "tv") return false
+      if (libTypeFilter === "anime" && !m.is_anime) return false
+      if (libSubFilter === "missing" && m.subtitle_status !== "missing") return false
+      if (libSubFilter === "covered" && m.subtitle_status === "missing") return false
+      if (kw) {
+        const hay = `${m.title} ${m.original_title ?? ""} ${m.year ?? ""}`.toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+    return [...list].sort((a, b) => {
+      if (libSort === "year_desc") return (b.year ?? 0) - (a.year ?? 0) || b.id - a.id
+      if (libSort === "title") return a.title.localeCompare(b.title, "zh-CN")
+      return b.id - a.id
+    })
+  }, [localMediaList, libTypeFilter, libSubFilter, libSort, libSearch])
+
+  const libPageSize = 25
+  const libTotalPages = Math.max(1, Math.ceil(filteredLocalMedia.length / libPageSize))
+  const safeLibPage = Math.min(libPage, libTotalPages)
+  const pagedLocalMedia = useMemo(() => {
+    const start = (safeLibPage - 1) * libPageSize
+    return filteredLocalMedia.slice(start, start + libPageSize)
+  }, [filteredLocalMedia, safeLibPage])
 
   const activeFilterCount =
     (sortBy !== "trending" ? 1 : 0) +
@@ -401,7 +531,7 @@ export function DiscoverPage() {
             min_rating: Number(minRating) || undefined,
             page,
           }),
-    enabled: !isRecommendedView && !isPersonView,
+    enabled: !isRecommendedView && !isPersonView && !isLibraryView,
     retry: false,
   })
 
@@ -706,6 +836,9 @@ export function DiscoverPage() {
                   <TabsTrigger value="all">全部热门</TabsTrigger>
                   <TabsTrigger value="movie">电影</TabsTrigger>
                   <TabsTrigger value="tv">剧集 / 日漫</TabsTrigger>
+                  <TabsTrigger value="library">
+                    已在库 ({localMediaList.length})
+                  </TabsTrigger>
                 </TabsList>
               </Tabs>
               {selectedCompany && (
@@ -928,14 +1061,19 @@ export function DiscoverPage() {
 
               {displayedPersonWorks.length > 0 ? (
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                  {displayedPersonWorks.map((work) => (
-                    <PosterCard
-                      key={`${work.role_kind}-${work.media_type}-${work.tmdb_id}`}
-                      item={work}
-                      reason={work.credit_role}
-                      onSelect={setSelected}
-                    />
-                  ))}
+                  {displayedPersonWorks.map((work) => {
+                    const key = `${work.media_type}:${work.tmdb_id}`
+                    return (
+                      <PosterCard
+                        key={`${work.role_kind}-${work.media_type}-${work.tmdb_id}`}
+                        item={work}
+                        reason={work.credit_role}
+                        localMedia={localMediaByKey.get(key)}
+                        requestStatus={requestStatusByKey.get(key)}
+                        onSelect={setSelected}
+                      />
+                    )
+                  })}
                 </div>
               ) : (
                 <Card>
@@ -955,6 +1093,218 @@ export function DiscoverPage() {
               )}
             </>
           ) : null}
+        </div>
+      ) : isLibraryView ? (
+        /* Seerr-style Existing Local Library Poster Wall */
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={libSearch}
+                onChange={(e) => {
+                  setLibSearch(e.target.value)
+                  setLibPage(1)
+                }}
+                placeholder="筛选已在库片名、原名或年份..."
+                className="h-8 w-52 rounded-xl bg-background/60 text-xs"
+              />
+              <Select
+                value={libTypeFilter}
+                onValueChange={(v) => {
+                  setLibTypeFilter((v ?? "all") as "all" | "movie" | "tv" | "anime")
+                  setLibPage(1)
+                }}
+              >
+                <SelectTrigger className="h-8 w-28 rounded-xl bg-background/60 text-xs">
+                  <SelectValue>
+                    {libTypeFilter === "movie"
+                      ? "仅电影"
+                      : libTypeFilter === "tv"
+                        ? "仅剧集"
+                        : libTypeFilter === "anime"
+                          ? "仅日漫"
+                          : "全部分类"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="all">全部分类</SelectItem>
+                    <SelectItem value="movie">仅电影</SelectItem>
+                    <SelectItem value="tv">仅剧集</SelectItem>
+                    <SelectItem value="anime">仅日漫</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <Select
+                value={libSubFilter}
+                onValueChange={(v) => {
+                  setLibSubFilter((v ?? "all") as "all" | "covered" | "missing")
+                  setLibPage(1)
+                }}
+              >
+                <SelectTrigger className="h-8 w-32 rounded-xl bg-background/60 text-xs">
+                  <SelectValue>
+                    {libSubFilter === "missing"
+                      ? "仅缺中字"
+                      : libSubFilter === "covered"
+                        ? "已有字幕"
+                        : "全部字幕状态"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="all">全部字幕状态</SelectItem>
+                    <SelectItem value="covered">已有字幕 / 忽略</SelectItem>
+                    <SelectItem value="missing">仅缺中字</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <Select
+                value={libSort}
+                onValueChange={(v) => {
+                  setLibSort((v ?? "recent") as "recent" | "year_desc" | "title")
+                  setLibPage(1)
+                }}
+              >
+                <SelectTrigger className="h-8 w-28 rounded-xl bg-background/60 text-xs">
+                  <SelectValue>
+                    {libSort === "year_desc"
+                      ? "年份倒序"
+                      : libSort === "title"
+                        ? "片名排序"
+                        : "最新入库"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="recent">最新入库</SelectItem>
+                    <SelectItem value="year_desc">年份倒序</SelectItem>
+                    <SelectItem value="title">片名排序</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+              <span>共 {filteredLocalMedia.length} 部已在库</span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 rounded-xl"
+                render={<Link to="/library" />}
+              >
+                <FolderOpen data-icon="inline-start" />
+                进入媒体库管理
+              </Button>
+            </div>
+          </div>
+
+          {pagedLocalMedia.length > 0 ? (
+            <div className="flex flex-col gap-5">
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                {pagedLocalMedia.map((m) => (
+                  <Card
+                    key={m.id}
+                    className="group cursor-pointer overflow-hidden p-0 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary/45"
+                    onClick={() => setSelectedLocalDetail(m)}
+                  >
+                    <div className="relative aspect-[2/3] w-full overflow-hidden bg-muted">
+                      <MediaPosterImage
+                        media={m}
+                        className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-background/85 via-background/30 to-transparent" />
+                      <div className="absolute top-2 left-2 flex flex-wrap gap-1">
+                        <Badge
+                          variant="secondary"
+                          className="bg-background/80 backdrop-blur-sm"
+                        >
+                          {m.media_type === "movie" ? "电影" : "剧集"}
+                        </Badge>
+                        {m.is_anime && (
+                          <Badge variant="default">
+                            <Sparkles data-icon="inline-start" />
+                            日漫
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
+                        {m.subtitle_status === "missing" ? (
+                          <Badge variant="destructive">缺中字</Badge>
+                        ) : m.subtitle_status === "ignored" ? (
+                          <Badge
+                            variant="secondary"
+                            className="bg-background/85 text-muted-foreground backdrop-blur-sm"
+                          >
+                            无需字幕
+                          </Badge>
+                        ) : (
+                          <Badge
+                            variant="secondary"
+                            className="gap-1 bg-background/85 text-success backdrop-blur-sm"
+                          >
+                            <CheckCircle2 className="size-3" />
+                            {m.subtitle_status === "llm" ? "LLM 双语" : "已覆盖"}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    <CardHeader className="gap-0.5 p-3">
+                      <CardTitle className="truncate text-sm font-medium">
+                        {m.title}
+                      </CardTitle>
+                      <CardDescription className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                        <span>{m.year ?? "未知年份"}</span>
+                        <span className="truncate text-[11px] opacity-80">
+                          {m.subtitle_summary ?? "已在库"}
+                        </span>
+                      </CardDescription>
+                    </CardHeader>
+                  </Card>
+                ))}
+              </div>
+
+              {libTotalPages > 1 && (
+                <div className="flex items-center justify-center gap-3 pt-1">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-xl"
+                    disabled={safeLibPage <= 1}
+                    onClick={() => setLibPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft data-icon="inline-start" />
+                    上一页
+                  </Button>
+                  <span className="rounded-xl border border-border/70 bg-card/80 px-3 py-1 text-xs font-medium text-muted-foreground tabular-nums">
+                    第 {safeLibPage} / {libTotalPages} 页
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-xl"
+                    disabled={safeLibPage >= libTotalPages}
+                    onClick={() => setLibPage((p) => Math.min(libTotalPages, p + 1))}
+                  >
+                    下一页
+                    <ChevronRight data-icon="inline-end" />
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <Card>
+              <CardContent className="py-8">
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyTitle>未匹配到已在库影片</EmptyTitle>
+                    <EmptyDescription>
+                      尝试清空筛选关键词，或前往媒体库点击「同步 Jellyfin」。
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              </CardContent>
+            </Card>
+          )}
         </div>
       ) : isRecommendedView ? (
         /* Personalized Recommendations View */
@@ -1062,14 +1412,19 @@ export function DiscoverPage() {
                     <CardContent>
                       {displayed.length > 0 ? (
                         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                          {displayed.map((item) => (
-                            <PosterCard
-                              key={`${shelf.id}-${item.media_type}-${item.tmdb_id}`}
-                              item={item}
-                              reason={item.reason}
-                              onSelect={setSelected}
-                            />
-                          ))}
+                          {displayed.map((item) => {
+                            const key = `${item.media_type}:${item.tmdb_id}`
+                            return (
+                              <PosterCard
+                                key={`${shelf.id}-${item.media_type}-${item.tmdb_id}`}
+                                item={item}
+                                reason={item.reason}
+                                localMedia={localMediaByKey.get(key)}
+                                requestStatus={requestStatusByKey.get(key)}
+                                onSelect={setSelected}
+                              />
+                            )
+                          })}
                         </div>
                       ) : (
                         <div className="rounded-xl border border-border/70 bg-background/45 py-6 text-center text-xs text-muted-foreground">
@@ -1322,13 +1677,18 @@ export function DiscoverPage() {
           ) : displayedBrowseItems.length > 0 ? (
             <div className="flex flex-col gap-5">
               <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {displayedBrowseItems.map((item) => (
-                  <PosterCard
-                    key={`${item.media_type}-${item.tmdb_id}`}
-                    item={item}
-                    onSelect={setSelected}
-                  />
-                ))}
+                {displayedBrowseItems.map((item) => {
+                  const key = `${item.media_type}:${item.tmdb_id}`
+                  return (
+                    <PosterCard
+                      key={`${item.media_type}-${item.tmdb_id}`}
+                      item={item}
+                      localMedia={localMediaByKey.get(key)}
+                      requestStatus={requestStatusByKey.get(key)}
+                      onSelect={setSelected}
+                    />
+                  )
+                })}
               </div>
 
               <div className="flex items-center justify-center gap-3 pt-1">
@@ -1660,18 +2020,94 @@ export function DiscoverPage() {
                   </div>
                 )}
 
+                {(() => {
+                  const existing = localMediaByKey.get(
+                    `${selected.media_type}:${selected.tmdb_id}`
+                  )
+                  const jfPlay = existing
+                    ? jellyfinPlayUrl(
+                        settingsQuery.data?.jellyfin.url,
+                        existing.jellyfin_item_id
+                      )
+                    : null
+                  if (!existing) return null
+                  return (
+                    <div className="flex flex-col gap-2 rounded-2xl border border-success/35 bg-success/5 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5 font-medium text-success">
+                          <CheckCircle2 className="size-4" />
+                          <span>已在本地媒体库中</span>
+                          <Badge
+                            variant={
+                              existing.subtitle_status === "missing"
+                                ? "destructive"
+                                : "secondary"
+                            }
+                          >
+                            {existing.subtitle_summary || existing.subtitle_status}
+                          </Badge>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {jfPlay && (
+                          <Button
+                            size="sm"
+                            render={
+                              <a href={jfPlay} target="_blank" rel="noreferrer" />
+                            }
+                          >
+                            <Play data-icon="inline-start" />
+                            在 Jellyfin 中播放
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setSelected(null)
+                            navigate(`/library?inspect=${existing.id}`)
+                          }}
+                        >
+                          <FolderOpen data-icon="inline-start" />
+                          管理文件与字幕
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setSelected(null)
+                            navigate(`/library?sub_media=${existing.id}`)
+                          }}
+                        >
+                          <Subtitles data-icon="inline-start" />
+                          搜字幕
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })()}
+
                 <DialogFooter className="pt-1">
                   <Button
                     variant="outline"
                     className="rounded-xl"
                     onClick={() => {
-                      const q = encodeURIComponent(selected.title)
+                      const existing = localMediaByKey.get(
+                        `${selected.media_type}:${selected.tmdb_id}`
+                      )
+                      const q = encodeURIComponent(selected.original_title || selected.title)
                       setSelected(null)
-                      navigate(`/downloads?q=${q}`)
+                      navigate(
+                        existing
+                          ? `/downloads?q=${q}&media_id=${existing.id}`
+                          : `/downloads?q=${q}`
+                      )
                     }}
                   >
                     <Search data-icon="inline-start" />
-                    手动搜种
+                    {localMediaByKey.has(`${selected.media_type}:${selected.tmdb_id}`)
+                      ? "手动挑种洗版"
+                      : "手动搜种"}
                   </Button>
                   <Button
                     className="rounded-xl"
@@ -1679,7 +2115,11 @@ export function DiscoverPage() {
                     onClick={() => requestMutation.mutate(selected)}
                   >
                     <Plus data-icon="inline-start" />
-                    {requestMutation.isPending ? "提交中..." : "发起请求 / 追更"}
+                    {requestMutation.isPending
+                      ? "提交中..."
+                      : localMediaByKey.has(`${selected.media_type}:${selected.tmdb_id}`)
+                        ? "重新请求 / 补全追更"
+                        : "发起请求 / 追更"}
                   </Button>
                 </DialogFooter>
               </div>
@@ -1687,6 +2127,14 @@ export function DiscoverPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      <SeerrMediaDetailDialog
+        media={selectedLocalDetail}
+        onClose={() => setSelectedLocalDetail(null)}
+        onInspectFiles={(item) => navigate(`/library?inspect=${item.id}`)}
+        onSearchSubtitles={(item) => navigate(`/library?sub_media=${item.id}`)}
+        onPreviewRename={(item) => navigate(`/library?inspect=${item.id}`)}
+      />
     </div>
   )
 }

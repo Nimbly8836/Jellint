@@ -7,10 +7,12 @@ import {
   Inbox,
   RefreshCw,
   Search,
+  Trash2,
 } from "lucide-react"
 import { useNavigate } from "react-router-dom"
 
 import { BentoCardHeader, KpiStrip, PageHeader } from "@/components/page-chrome"
+import { MediaPosterImage } from "@/components/seerr-media-detail"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -72,6 +74,14 @@ export function RequestsPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["requests"] })
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+    },
+  })
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: number) => api.deleteRequest(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["requests"] })
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
     },
   })
@@ -164,7 +174,26 @@ export function RequestsPage() {
                       className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background/45 p-3"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <span className="text-sm font-medium">{title}</span>
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          {media && (
+                            <button
+                              type="button"
+                              className="aspect-[2/3] w-10 shrink-0 overflow-hidden rounded-md border border-border/70 bg-muted"
+                              onClick={() => navigate(`/library?detail=${media.id}`)}
+                            >
+                              <MediaPosterImage media={media} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="truncate text-left text-sm font-medium hover:text-primary"
+                            onClick={() =>
+                              media && navigate(`/library?detail=${media.id}`)
+                            }
+                          >
+                            {title}
+                          </button>
+                        </div>
                         {requestStatusBadge(req.status)}
                       </div>
                       <div className="flex flex-wrap gap-1">
@@ -204,6 +233,16 @@ export function RequestsPage() {
                           <Search data-icon="inline-start" />
                           手动挑种
                         </Button>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          className="rounded-lg"
+                          aria-label="删除请求"
+                          disabled={deleteMutation.isPending}
+                          onClick={() => deleteMutation.mutate(req.id)}
+                        >
+                          <Trash2 />
+                        </Button>
                       </div>
                     </div>
                   )
@@ -228,7 +267,28 @@ export function RequestsPage() {
                       const title = media?.title ?? `Media #${req.media_id}`
                       return (
                         <TableRow key={req.id}>
-                          <TableCell className="font-medium">{title}</TableCell>
+                          <TableCell className="font-medium">
+                            <div className="flex items-center gap-2.5">
+                              {media && (
+                                <button
+                                  type="button"
+                                  className="aspect-[2/3] w-9 shrink-0 overflow-hidden rounded-md border border-border/70 bg-muted"
+                                  onClick={() => navigate(`/library?detail=${media.id}`)}
+                                >
+                                  <MediaPosterImage media={media} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="truncate text-left hover:text-primary hover:underline"
+                                onClick={() =>
+                                  media && navigate(`/library?detail=${media.id}`)
+                                }
+                              >
+                                {title}
+                              </button>
+                            </div>
+                          </TableCell>
                           <TableCell>
                             <div className="flex gap-1">
                               <Badge variant="secondary">
@@ -263,12 +323,23 @@ export function RequestsPage() {
                                   navigate(
                                     `/downloads?q=${encodeURIComponent(
                                       media?.original_title || title
-                                    )}`
+                                    )}&media_id=${req.media_id}`
                                   )
                                 }
                               >
                                 <Search data-icon="inline-start" />
                                 手动挑种
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                className="rounded-lg"
+                                aria-label="删除请求"
+                                title="删除该请求记录"
+                                disabled={deleteMutation.isPending}
+                                onClick={() => deleteMutation.mutate(req.id)}
+                              >
+                                <Trash2 />
                               </Button>
                             </div>
                           </TableCell>
