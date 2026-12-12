@@ -25,13 +25,80 @@ pub fn is_video_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn re_extra_ep_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:ncop|nced|op\d*|ed\d*|pv\d*|cm\d*|sp\d*|menu|preview|teaser|creditless|trailer|sample)(?:[\s._\-\]\)]|$)")
+            .unwrap()
+    })
+}
+
 pub fn is_sample_or_extra(path: &Path) -> bool {
-    let lower = path
+    let fname = path
         .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let lower = fname.to_lowercase();
+    let stem_lower = path
+        .file_stem()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_lowercase();
-    lower.contains("sample") || lower.contains("trailer") || lower.contains("ncop") || lower.contains("nced")
+
+    if lower.contains("sample")
+        || lower.contains("trailer")
+        || lower.contains("ncop")
+        || lower.contains("nced")
+        || lower.contains("creditless")
+        || lower.contains("特典")
+        || lower.contains("花絮")
+        || lower.contains("预告")
+        || lower.contains("彩蛋")
+        || stem_lower == "menu"
+        || re_extra_ep_tag().is_match(&stem_lower)
+    {
+        return true;
+    }
+
+    // Also inspect parent directory components for extras/specials/bonus folders
+    if let Some(parent) = path.parent() {
+        for comp in parent.components() {
+            let seg = comp.as_os_str().to_string_lossy().to_lowercase();
+            let trimmed = seg.trim();
+            if matches!(
+                trimmed,
+                "sp" | "sps"
+                    | "specials"
+                    | "extras"
+                    | "extra"
+                    | "bonus"
+                    | "featurettes"
+                    | "trailers"
+                    | "menu"
+                    | "pv"
+                    | "cm"
+                    | "ncop"
+                    | "nced"
+                    | "season 0"
+                    | "season 00"
+                    | "season00"
+                    | "season0"
+            ) || trimmed.contains("特典")
+                || trimmed.contains("ncop")
+                || trimmed.contains("nced")
+                || trimmed.contains("easter egg")
+                || trimmed.contains("blu-ray menu")
+                || trimmed.contains("みにアニメ")
+                || trimmed.contains("behind the scenes")
+                || trimmed.contains("deleted scenes")
+                || trimmed.contains("花絮")
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn re_multi_dots() -> &'static Regex {
@@ -492,5 +559,44 @@ mod tests {
         let mode = place_media_file(&src, &dst, true).unwrap();
         assert_eq!(mode, LinkMode::Hardlink);
         assert_eq!(std::fs::read(&dst).unwrap(), b"video-bytes");
+    }
+
+    #[test]
+    fn detects_anime_and_tv_extras_without_false_positives() {
+        // Real extras that should be ignored in subtitle audits
+        assert!(is_sample_or_extra(Path::new(
+            "[ReinForce] Steins;Gate 0 - OP2 (BDRip 1920x1080 x264 FLAC).mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "[ReinForce] Steins;Gate 0 - ED1 (BDRip 1920x1080 x264 FLAC).mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "SP/[DBD-Raws][瑞克和莫蒂 第一季][SP][01][1080P].mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "特典映像/[DBD-Raws][瑞克和莫蒂 第一季][特典映像].mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "映像特典 - Blu-ray Menu/Menu.mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new("映像特典 - みにアニメ/01.mkv")));
+        assert!(is_sample_or_extra(Path::new("Easter Egg/01.mp4")));
+
+        // Real episodes that MUST NOT be filtered
+        assert!(!is_sample_or_extra(Path::new(
+            "Season01/切尔诺贝利.S01E01.mkv"
+        )));
+        assert!(!is_sample_or_extra(Path::new(
+            "[ReinForce] Steins;Gate 0 - 01 (BDRip 1920x1080 x264 FLAC).mkv"
+        )));
+        assert!(!is_sample_or_extra(Path::new(
+            "Season 1/[FakeTaxi] ODDTAXI - S01E09 (BD 1080p HEVC Opus).mkv"
+        )));
+        assert!(!is_sample_or_extra(Path::new(
+            "第01話 対決ふたたび！魔法少女の新たなる姿！？.mkv"
+        )));
+        assert!(!is_sample_or_extra(Path::new(
+            "Season 1/Spy Kyoushitsu S01E01.mp4"
+        )));
     }
 }

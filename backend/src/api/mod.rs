@@ -236,6 +236,7 @@ pub struct GrabReleaseResponse {
 pub struct SubtitleSearchParams {
     pub title: String,
     pub tmdb_id: Option<i64>,
+    pub media_type: Option<String>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
     /// Optional language mode: "zh" (default), "en", or "all"
@@ -3933,6 +3934,51 @@ async fn sync_jellyfin_library_with_job(
             }
         }
 
+        let mut effective_sub_status = item.subtitle_status.clone();
+        let mut effective_sub_summary = item.subtitle_summary.clone();
+        if effective_sub_status == "missing" {
+            if let Some(ref eff_p) = effective_path {
+                let mapped_local = PathBuf::from(map_jellyfin_path_to_local(
+                    eff_p,
+                    &settings.jellyfin.path_prefix,
+                    &settings.jellyfin.local_path_prefix,
+                ));
+                if item.media_type == "tv" && mapped_local.is_dir() {
+                    let eps = tokio::task::spawn_blocking(move || scan_series_episodes(&mapped_local))
+                        .await
+                        .unwrap_or_default();
+                    if !eps.is_empty() {
+                        let total = eps.len();
+                        let covered = eps.iter().filter(|e| e.has_chinese_sub).count();
+                        let llm_cnt = eps.iter().filter(|e| e.has_llm_sub).count();
+                        if covered >= total {
+                            effective_sub_status = if llm_cnt == total {
+                                "llm".to_string()
+                            } else {
+                                "external".to_string()
+                            };
+                            effective_sub_summary =
+                                format!("已覆盖 {covered}/{total} 集（本地磁盘校验）");
+                        }
+                    }
+                } else if item.media_type == "movie" && mapped_local.is_file() {
+                    let (has_zh, has_llm) = tokio::task::spawn_blocking(move || {
+                        video_sidecar_chinese_status(&mapped_local)
+                    })
+                    .await
+                    .unwrap_or((false, false));
+                    if has_zh {
+                        effective_sub_status = if has_llm {
+                            "llm".to_string()
+                        } else {
+                            "external".to_string()
+                        };
+                        effective_sub_summary = "已覆盖外挂中文字幕（本地磁盘校验）".to_string();
+                    }
+                }
+            }
+        }
+
         state
             .db
             .upsert_jellyfin_media(
@@ -3945,8 +3991,8 @@ async fn sync_jellyfin_library_with_job(
                 item.is_anime,
                 &item.jellyfin_id,
                 effective_path.as_deref(),
-                &item.subtitle_status,
-                Some(&item.subtitle_summary),
+                &effective_sub_status,
+                Some(&effective_sub_summary),
                 compliant,
                 suggested.as_deref(),
             )
@@ -3957,7 +4003,7 @@ async fn sync_jellyfin_library_with_job(
         } else {
             series += 1;
         }
-        if item.subtitle_status == "missing" {
+        if effective_sub_status == "missing" {
             missing_subtitles += 1;
         }
         if !compliant {
@@ -4550,6 +4596,7 @@ async fn search_subtitles(
 
     let query = SubtitleSearchQuery {
         tmdb_id: params.tmdb_id,
+        media_type: params.media_type,
         title: params.title,
         season: params.season,
         episode: params.episode,
@@ -5435,8 +5482,9 @@ async fn execute_auto_grab_subtitles(
         }
 
         let query = SubtitleSearchQuery {
-            tmdb_id: Some(media.tmdb_id),
-            title: search_title,
+            tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+            media_type: Some(media.media_type.clone()),
+            title: search_title.clone(),
             season: None,
             episode: None,
             languages: settings.subtitles.languages.clone(),
@@ -5461,6 +5509,31 @@ async fn execute_auto_grab_subtitles(
         let mut candidates = Vec::new();
         for r in [r1, r2, r3, r4, r5].into_iter().flatten() {
             candidates.extend(r);
+        }
+        // Dual-title fallback when original_title != media.title (e.g. Japanese original vs Chinese/English title)
+        if !media.title.eq_ignore_ascii_case(&search_title)
+            && candidates.iter().map(|c| c.score).max().unwrap_or(0) < min_score
+        {
+            let alt_q = SubtitleSearchQuery {
+                title: media.title.clone(),
+                ..query.clone()
+            };
+            let (a1, a2, a3) = tokio::join!(
+                tsukihime.search(&alt_q),
+                r3sub.search(&alt_q),
+                tosho.search(&alt_q)
+            );
+            let mut seen: HashSet<(String, String)> = candidates
+                .iter()
+                .map(|c| (c.provider.clone(), c.id.clone()))
+                .collect();
+            for r in [a1, a2, a3].into_iter().flatten() {
+                for c in r {
+                    if seen.insert((c.provider.clone(), c.id.clone())) {
+                        candidates.push(c);
+                    }
+                }
+            }
         }
         candidates.sort_by(|a, b| b.score.cmp(&a.score));
 
@@ -6076,6 +6149,7 @@ async fn auto_grab_tv_series_subtitles(
 
     let pack_query = SubtitleSearchQuery {
         tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+        media_type: Some(media.media_type.clone()),
         title: search_title.clone(),
         season: None,
         episode: None,
@@ -6092,15 +6166,54 @@ async fn auto_grab_tv_series_subtitles(
     for r in [r1, r2, r3, r4, r5].into_iter().flatten() {
         pack_candidates.extend(r);
     }
+    if !media.title.eq_ignore_ascii_case(&search_title)
+        && pack_candidates.iter().map(|c| c.score).max().unwrap_or(0) < min_score
+    {
+        let alt_q = SubtitleSearchQuery {
+            title: media.title.clone(),
+            ..pack_query.clone()
+        };
+        let (a1, a2, a3) = tokio::join!(
+            tsukihime.search(&alt_q),
+            r3sub.search(&alt_q),
+            tosho.search(&alt_q)
+        );
+        let mut seen: HashSet<(String, String)> = pack_candidates
+            .iter()
+            .map(|c| (c.provider.clone(), c.id.clone()))
+            .collect();
+        for r in [a1, a2, a3].into_iter().flatten() {
+            for c in r {
+                if seen.insert((c.provider.clone(), c.id.clone())) {
+                    pack_candidates.push(c);
+                }
+            }
+        }
+    }
     pack_candidates.sort_by(|a, b| b.score.cmp(&a.score));
     let mut best_score = pack_candidates.first().map(|c| c.score);
 
-    // Try up to top 2 candidates that pass min_score (preferring archives / high scores)
+    // Partition candidates into archive season packs vs already-fetched single-episode tracks (e.g. TsukiHime/AnimeTosho .xz)
+    let mut archive_cands: Vec<SubtitleCandidate> = Vec::new();
+    let mut single_ep_cands: Vec<SubtitleCandidate> = Vec::new();
     for cand in pack_candidates
         .into_iter()
         .filter(|c| c.score >= min_score)
-        .take(2)
     {
+        let dl_lower = cand.download_url.to_lowercase();
+        let is_archive = dl_lower.contains(".zip")
+            || dl_lower.contains(".rar")
+            || dl_lower.contains(".7z")
+            || cand.provider == "subdl";
+        if is_archive {
+            archive_cands.push(cand);
+        } else {
+            single_ep_cands.push(cand);
+        }
+    }
+
+    // Phase A1: Try up to top 2 archive season packs
+    for cand in archive_cands.into_iter().take(2) {
         if missing_eps.is_empty() {
             break;
         }
@@ -6193,7 +6306,7 @@ async fn auto_grab_tv_series_subtitles(
                     .db
                     .update_job_step(
                         jid,
-                        pct_base + pct_span * 0.45,
+                        pct_base + pct_span * 0.35,
                         &format!(
                             "({step_num}/{total_targets}) 《{}》季包拆解写入 {} 集，剩余 {} 集待补",
                             media.title,
@@ -6203,6 +6316,129 @@ async fn auto_grab_tv_series_subtitles(
                         &format!(
                             "({step_num}/{total_targets}) 季包 {} 命中并写入 {} 集（剩余 {} 集）",
                             cand.filename,
+                            saved_keys.len(),
+                            missing_eps.len()
+                        ),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    // Phase A2: Reuse already-fetched per-episode candidates (e.g. TsukiHime/AnimeTosho batch .xz tracks)
+    // without making redundant per-episode HTTP search round-trips!
+    if !missing_eps.is_empty() && !single_ep_cands.is_empty() {
+        let unique_seasons: HashSet<i32> = missing_eps.iter().map(|e| e.season).collect();
+        let single_season = unique_seasons.len() == 1;
+        let mut saved_keys: HashSet<(i32, i32)> = HashSet::new();
+
+        for ep in &missing_eps {
+            let matching_cands: Vec<&SubtitleCandidate> = single_ep_cands
+                .iter()
+                .filter(|c| {
+                    let (cs, ce) = parse_episode_key_from_filename(&c.filename);
+                    ce == Some(ep.episode)
+                        && match cs {
+                            Some(s) => s == ep.season,
+                            None => single_season || ep.season == 1,
+                        }
+                })
+                .take(3)
+                .collect();
+            if matching_cands.is_empty() {
+                continue;
+            }
+
+            let timing_ref = if settings.subtitles.timing_validation_enabled {
+                extract_or_load_reference(&ep.path, &state.config.timing_cache_dir())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            for cand in matching_cands {
+                let Ok(raw_bytes) = download_candidate_bytes(state, settings, cand).await else {
+                    continue;
+                };
+                let fname = cand.filename.clone();
+                let Ok(Ok(extracted)) = tokio::task::spawn_blocking(move || {
+                    extract_all_subtitles(&raw_bytes, &fname, false)
+                })
+                .await
+                else {
+                    continue;
+                };
+                let Some(mut file) = extracted.into_iter().next() else {
+                    continue;
+                };
+
+                if let Some(ref reference) = timing_ref {
+                    let sub_text = decode_subtitle_bytes(&file.bytes);
+                    let (verdict, aligned) = validate_and_align_subtitle(
+                        reference,
+                        &sub_text,
+                        settings.subtitles.timing_auto_shift,
+                        Some(ep.path.as_path()),
+                    )
+                    .await;
+                    if !verdict.accepted {
+                        continue;
+                    }
+                    if let Some(fixed) = aligned {
+                        file.bytes = fixed.into_bytes();
+                    }
+                }
+
+                let mut lang_tag = normalize_lang_tag(&cand.language);
+                if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
+                    let b = file.bytes.clone();
+                    if let Ok(Some(converted)) =
+                        tokio::task::spawn_blocking(move || convert_trad_to_simp_bytes(&b)).await
+                    {
+                        file.bytes = converted;
+                        lang_tag = "zh-Hans";
+                    }
+                }
+
+                let stem = ep
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("subtitle");
+                let dest = ep
+                    .path
+                    .parent()
+                    .unwrap_or(local_path)
+                    .join(format!("{stem}.{lang_tag}.{}", file.ext));
+                if std::fs::write(&dest, &file.bytes).is_ok() {
+                    saved_total += 1;
+                    saved_keys.insert((ep.season, ep.episode));
+                    last_provider = Some(cand.provider.clone());
+                    if first_saved_path.is_none() {
+                        first_saved_path = Some(dest.to_string_lossy().into_owned());
+                    }
+                    break;
+                }
+            }
+        }
+
+        if !saved_keys.is_empty() {
+            missing_eps.retain(|e| !saved_keys.contains(&(e.season, e.episode)));
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct_base + pct_span * 0.45,
+                        &format!(
+                            "({step_num}/{total_targets}) 《{}》复用整季列表直接补齐 {} 集，剩余 {} 集待逐集检索",
+                            media.title,
+                            saved_keys.len(),
+                            missing_eps.len()
+                        ),
+                        &format!(
+                            "({step_num}/{total_targets}) 直接复用首轮单集候选写入 {} 集（剩余 {} 集）",
                             saved_keys.len(),
                             missing_eps.len()
                         ),
@@ -6244,6 +6480,7 @@ async fn auto_grab_tv_series_subtitles(
 
             let ep_query = SubtitleSearchQuery {
                 tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+                media_type: Some(media.media_type.clone()),
                 title: search_title.clone(),
                 season: Some(ep.season),
                 episode: Some(ep.episode),
@@ -6259,6 +6496,30 @@ async fn auto_grab_tv_series_subtitles(
             let mut ep_cands = Vec::new();
             for r in [e1, e2, e3, e4, e5].into_iter().flatten() {
                 ep_cands.extend(r);
+            }
+            if !media.title.eq_ignore_ascii_case(&search_title)
+                && ep_cands.iter().map(|c| c.score).max().unwrap_or(0) < min_score
+            {
+                let alt_q = SubtitleSearchQuery {
+                    title: media.title.clone(),
+                    ..ep_query.clone()
+                };
+                let (a1, a2, a3) = tokio::join!(
+                    tsukihime.search(&alt_q),
+                    r3sub.search(&alt_q),
+                    tosho.search(&alt_q)
+                );
+                let mut seen: HashSet<(String, String)> = ep_cands
+                    .iter()
+                    .map(|c| (c.provider.clone(), c.id.clone()))
+                    .collect();
+                for r in [a1, a2, a3].into_iter().flatten() {
+                    for c in r {
+                        if seen.insert((c.provider.clone(), c.id.clone())) {
+                            ep_cands.push(c);
+                        }
+                    }
+                }
             }
             ep_cands.sort_by(|a, b| b.score.cmp(&a.score));
             if let Some(top) = ep_cands.first().map(|c| c.score) {
@@ -7071,6 +7332,7 @@ async fn fetch_online_english_cues(
 
     let query = SubtitleSearchQuery {
         tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+        media_type: Some(media.media_type.clone()),
         title: search_title.clone(),
         season,
         episode,

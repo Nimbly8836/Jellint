@@ -825,12 +825,13 @@ export const api = {
     tmdbId?: number,
     lang: "zh" | "en" | "all" = "zh",
     season?: number,
-    episode?: number
+    episode?: number,
+    mediaType?: string
   ) =>
     request<SubtitleCandidate[]>(
       `/api/subtitles/search?title=${encodeURIComponent(title)}${
         tmdbId ? `&tmdb_id=${tmdbId}` : ""
-      }&lang=${encodeURIComponent(lang)}${
+      }${mediaType ? `&media_type=${encodeURIComponent(mediaType)}` : ""}&lang=${encodeURIComponent(lang)}${
         season !== undefined ? `&season=${season}` : ""
       }${episode !== undefined ? `&episode=${episode}` : ""}`
     ),

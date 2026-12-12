@@ -493,6 +493,7 @@ export function LibraryPage() {
       "subtitle-search",
       subQuery,
       subTarget?.tmdb_id,
+      subTarget?.media_type,
       subLang,
       subEpisodeTarget?.season,
       subEpisodeTarget?.episode,
@@ -503,7 +504,8 @@ export function LibraryPage() {
         subTarget?.tmdb_id,
         subLang,
         subEpisodeTarget?.season,
-        subEpisodeTarget?.episode
+        subEpisodeTarget?.episode,
+        subTarget?.media_type
       ),
     enabled: subQuery.trim().length > 0,
   })
@@ -558,14 +560,28 @@ export function LibraryPage() {
 
   const autoGrabSubMutation = useMutation({
     mutationFn: (ids?: number[]) =>
-      api.autoGrabSubtitles(ids && ids.length > 0 ? { ids } : { limit: 15 }),
+      api.autoGrabSubtitles(
+        ids && ids.length > 0
+          ? { ids, background: true }
+          : { limit: 15, background: true }
+      ),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
-      setAutoGrabResult(res)
-      setBanner({
-        ok: res.failed === 0,
-        text: `自动抓字幕完成（阈值 ≥${res.min_score} 分）：成功下载 ${res.downloaded} 部，未达标/跳过 ${res.skipped} 部，失败 ${res.failed} 部。`,
-      })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks"] })
+      queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
+      if (res.started_in_background) {
+        setBanner({
+          ok: true,
+          text: `已启动后台自动抓字幕任务（#${res.job_id ?? "-"}，阈值 ≥${res.min_score} 分），请前往「任务中心」查看逐集拆包与验轴进度。`,
+        })
+      } else {
+        setAutoGrabResult(res)
+        setBanner({
+          ok: res.failed === 0,
+          text: `自动抓字幕完成（阈值 ≥${res.min_score} 分）：成功下载 ${res.downloaded} 部，未达标/跳过 ${res.skipped} 部，失败 ${res.failed} 部。`,
+        })
+      }
     },
     onError: (err) => setBanner({ ok: false, text: `自动抓字幕失败：${err.message}` }),
   })

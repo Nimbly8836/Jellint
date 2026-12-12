@@ -38,6 +38,7 @@ pub struct SubtitleCandidate {
 #[derive(Debug, Clone)]
 pub struct SubtitleSearchQuery {
     pub tmdb_id: Option<i64>,
+    pub media_type: Option<String>, // "movie" | "tv"
     pub title: String,
     pub season: Option<i32>,
     pub episode: Option<i32>,
@@ -607,10 +608,10 @@ pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>)
         }
     }
 
-    // Try standalone `E02` / `EP02` / `Episode.02`
+    // Try standalone `E02` / `EP02` / `Episode.02` / `Layer.02`
     if episode.is_none() {
         let re = RE_EP_ONLY.get_or_init(|| {
-            Regex::new(r"(?i)(?:^|[^0-9a-z])(?:ep?|episode)[\s._-]*(\d{1,4})(?:[^0-9a-z]|$)")
+            Regex::new(r"(?i)(?:^|[^0-9a-z])(?:ep?|episode|layer)[\s._-]*(\d{1,4})(?:[^0-9a-z]|$)")
                 .unwrap()
         });
         if let Some(caps) = re.captures(&clean_base) {
@@ -889,11 +890,16 @@ impl SubtitleProvider for AnimeToshoProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
+        let search_q = match query.episode {
+            Some(ep) => format!("{} {:02}", query.title, ep),
+            None => query.title.clone(),
+        };
         let resp = self
             .http
             .get("https://feed.animetosho.net/json")
-            .timeout(Duration::from_secs(6))
-            .query(&[("q", query.title.as_str())])
+            .header("User-Agent", "Jellint/1.0")
+            .timeout(Duration::from_secs(8))
+            .query(&[("q", search_q.as_str())])
             .send()
             .await?;
 
@@ -905,16 +911,21 @@ impl SubtitleProvider for AnimeToshoProvider {
         }
 
         let entries: Vec<ToshoSearchItem> = resp.json().await.unwrap_or_default();
-        let top_items: Vec<_> = entries.into_iter().take(3).collect();
+        let top_items: Vec<_> = entries
+            .into_iter()
+            .filter(|it| score_title_relevance(&it.title, &query.title) >= 45)
+            .take(6)
+            .collect();
 
-        // Fetch top 3 torrent attachment details concurrently with a short timeout
+        // Fetch top 6 matching torrent attachment details concurrently
         let mut handles = Vec::with_capacity(top_items.len());
         for item in top_items {
             let http = self.http.clone();
             handles.push(tokio::spawn(async move {
                 let detail_resp = http
                     .get("https://feed.animetosho.net/json")
-                    .timeout(Duration::from_secs(5))
+                    .header("User-Agent", "Jellint/1.0")
+                    .timeout(Duration::from_secs(6))
                     .query(&[("show", "torrent"), ("id", &item.id.to_string())])
                     .send()
                     .await
@@ -933,6 +944,15 @@ impl SubtitleProvider for AnimeToshoProvider {
                 continue;
             };
 
+            if let Some(target_ep) = query.episode {
+                let (_, item_ep) = parse_episode_key_from_filename(&item.title);
+                if let Some(ie) = item_ep {
+                    if ie != target_ep {
+                        continue;
+                    }
+                }
+            }
+
             for att in detail.attachments {
                 if att.att_type.as_deref() != Some("subtitle") {
                     continue;
@@ -940,9 +960,7 @@ impl SubtitleProvider for AnimeToshoProvider {
                 let Some(url) = att.url else {
                     continue;
                 };
-                if url.to_lowercase().contains(".xz") {
-                    continue;
-                }
+                // Note: .xz attachments are fully supported via `xz -dc` in `extract_all_subtitles`!
                 let info = att.info.unwrap_or(ToshoAttachmentInfo {
                     format: None,
                     language: None,
@@ -975,15 +993,15 @@ impl SubtitleProvider for AnimeToshoProvider {
                 let is_en_track = lang_code.to_lowercase().starts_with("en")
                     || track_name.to_lowercase().contains("eng");
 
+                if track_name.to_lowercase().contains("sign")
+                    || track_name.to_lowercase().contains("song")
+                {
+                    continue;
+                }
                 if want_en && !want_zh && !is_en_track {
                     continue;
                 }
                 if want_zh && !want_en && !is_zh_track {
-                    continue;
-                }
-
-                let rel = score_title_relevance(&item.title, &query.title);
-                if rel < 45 {
                     continue;
                 }
 
@@ -1011,7 +1029,11 @@ impl SubtitleProvider for AnimeToshoProvider {
                 results.push(SubtitleCandidate {
                     id: att.id.to_string(),
                     provider: "animetosho".to_string(),
-                    language: info.language.unwrap_or(lang_code),
+                    language: if is_zh_track {
+                        normalize_lang_tag(&combined_lower).to_string()
+                    } else {
+                        info.language.unwrap_or(lang_code)
+                    },
                     filename: label,
                     download_url: url,
                     score,
@@ -1023,7 +1045,13 @@ impl SubtitleProvider for AnimeToshoProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
-        let resp = self.http.get(&candidate.download_url).send().await?;
+        let resp = self
+            .http
+            .get(&candidate.download_url)
+            .header("User-Agent", "Jellint/1.0")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
         if !resp.status().is_success() {
             return Err(AppError::Upstream(format!(
                 "AnimeTosho download failed with HTTP {}",
@@ -1084,28 +1112,43 @@ impl SubtitleProvider for SubDlProvider {
             (false, true) => "EN",
             _ => "ZH,ZH_BG",
         };
-        let mut params: Vec<(&str, String)> = vec![
-            ("api_key", self.api_key.trim().to_string()),
-            ("languages", subdl_langs.to_string()),
-            ("subs_per_page", "20".to_string()),
-        ];
+        let inferred_type = query
+            .media_type
+            .as_deref()
+            .or_else(|| (query.season.is_some() || query.episode.is_some()).then_some("tv"));
 
-        if let Some(tmdb_id) = query.tmdb_id {
-            params.push(("tmdb_id", tmdb_id.to_string()));
-        } else {
-            params.push(("film_name", query.title.clone()));
-        }
-        if let Some(s) = query.season {
-            params.push(("season_number", s.to_string()));
-        }
-        if let Some(e) = query.episode {
-            params.push(("episode_number", e.to_string()));
-        }
+        let build_params = |use_tmdb: bool| -> Vec<(&'static str, String)> {
+            let mut params: Vec<(&'static str, String)> = vec![
+                ("api_key", self.api_key.trim().to_string()),
+                ("languages", subdl_langs.to_string()),
+                ("subs_per_page", "20".to_string()),
+            ];
+            if let Some(mt) = inferred_type {
+                if matches!(mt, "tv" | "movie") {
+                    params.push(("type", mt.to_string()));
+                }
+            }
+            if use_tmdb {
+                if let Some(tmdb_id) = query.tmdb_id {
+                    params.push(("tmdb_id", tmdb_id.to_string()));
+                }
+            } else {
+                params.push(("film_name", query.title.clone()));
+            }
+            if let Some(s) = query.season {
+                params.push(("season_number", s.to_string()));
+            }
+            if let Some(e) = query.episode {
+                params.push(("episode_number", e.to_string()));
+            }
+            params
+        };
 
+        let first_use_tmdb = query.tmdb_id.is_some();
         let resp = self
             .http
             .get("https://api.subdl.com/api/v1/subtitles")
-            .query(&params)
+            .query(&build_params(first_use_tmdb))
             .send()
             .await?;
 
@@ -1116,7 +1159,25 @@ impl SubtitleProvider for SubDlProvider {
             )));
         }
 
-        let body: SubDlResponse = resp.json().await?;
+        let mut body: SubDlResponse = resp.json().await?;
+        // Fallback to film_name if tmdb_id search returned empty/false
+        if first_use_tmdb && (!body.status || body.subtitles.is_empty()) && !query.title.trim().is_empty() {
+            if let Ok(fb_resp) = self
+                .http
+                .get("https://api.subdl.com/api/v1/subtitles")
+                .query(&build_params(false))
+                .send()
+                .await
+            {
+                if fb_resp.status().is_success() {
+                    if let Ok(fb_body) = fb_resp.json::<SubDlResponse>().await {
+                        if fb_body.status && !fb_body.subtitles.is_empty() {
+                            body = fb_body;
+                        }
+                    }
+                }
+            }
+        }
         if !body.status {
             return Ok(vec![]);
         }
@@ -1202,16 +1263,19 @@ impl SubtitleProvider for OpenSubtitlesProvider {
             (false, true) => "en",
             _ => "zh-cn,zh-tw",
         };
+        let is_tv = query.media_type.as_deref() == Some("tv")
+            || query.season.is_some()
+            || query.episode.is_some();
         let mut params: Vec<(&str, String)> = vec![
-            ("languages", os_langs.to_string()),
             ("ai_translated", "exclude".to_string()),
-            ("machine_translated", "exclude".to_string()),
+            ("languages", os_langs.to_string()),
             ("order_by", "download_count".to_string()),
             ("order_direction", "desc".to_string()),
         ];
 
         if let Some(tmdb_id) = query.tmdb_id {
-            params.push(("tmdb_id", tmdb_id.to_string()));
+            let key = if is_tv { "parent_tmdb_id" } else { "tmdb_id" };
+            params.push((key, tmdb_id.to_string()));
         } else {
             params.push(("query", query.title.clone()));
         }
@@ -1221,6 +1285,8 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         if let Some(e) = query.episode {
             params.push(("episode_number", e.to_string()));
         }
+        // OpenSubtitles API enforces canonical alphabetical query order (avoids extra 301 redirect)
+        params.sort_by(|a, b| a.0.cmp(b.0));
 
         let resp = self
             .http
@@ -1382,7 +1448,7 @@ impl TsukiHimeProvider {
         let resp = self
             .http
             .post("https://graphql.anilist.co")
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
             .json(&gql)
             .send()
             .await
@@ -1400,9 +1466,26 @@ impl TsukiHimeProvider {
             t.get("native").and_then(Value::as_str).unwrap_or(""),
         ];
         // Guard against matching live-action movies to random anime titles
+        let norm_compact = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(|c| c.to_lowercase())
+                .collect()
+        };
+        let q_compact = norm_compact(title);
         let best_rel = titles
             .iter()
-            .map(|cand| score_title_relevance(cand, title))
+            .map(|cand| {
+                let s = score_title_relevance(cand, title);
+                if s >= 80 {
+                    s
+                } else if !q_compact.is_empty() && norm_compact(cand) == q_compact {
+                    // Handles exact joined vs spaced anime titles like "ODDTAXI" vs "Odd Taxi"
+                    95
+                } else {
+                    s
+                }
+            })
             .max()
             .unwrap_or(0);
         (best_rel >= 80).then_some(id)
@@ -1434,7 +1517,7 @@ impl SubtitleProvider for TsukiHimeProvider {
         let anime_resp = self
             .http
             .get(format!("https://api.tsukihime.org/v1/animes/anilist/{anilist_id}"))
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12))
             .send()
             .await?;
         if !anime_resp.status().is_success() {
@@ -1453,7 +1536,7 @@ impl SubtitleProvider for TsukiHimeProvider {
         let entries_resp = self
             .http
             .get(&entries_url)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(12))
             .send()
             .await?;
         if !entries_resp.status().is_success() {
@@ -1493,13 +1576,14 @@ impl SubtitleProvider for TsukiHimeProvider {
             .take(3)
             .collect();
 
+        let target_ep = query.episode;
         let mut handles = Vec::with_capacity(top_torrents.len());
         for (tid, release_name, is_tosho) in top_torrents {
             let http = self.http.clone();
             handles.push(tokio::spawn(async move {
                 let Ok(resp) = http
                     .get(format!("https://api.tsukihime.org/v1/torrents/{tid}"))
-                    .timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(12))
                     .send()
                     .await
                 else {
@@ -1516,6 +1600,19 @@ impl SubtitleProvider for TsukiHimeProvider {
                     return found;
                 };
                 for f in files {
+                    let file_name = f
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&release_name);
+                    if let Some(ep) = target_ep {
+                        let (_, parsed_ep) = parse_episode_key_from_filename(file_name);
+                        if let Some(pe) = parsed_ep {
+                            if pe != ep {
+                                continue;
+                            }
+                        }
+                    }
                     let Some(atts) = f.get("attachments").and_then(Value::as_array) else {
                         continue;
                     };
@@ -1557,10 +1654,11 @@ impl SubtitleProvider for TsukiHimeProvider {
                         let url = format!(
                             "https://storage.tsukihime.org/{storage_path}/{att_id:08X}/{att_id}.xz"
                         );
+                        // Use per-episode file_name so batch torrents show distinct episode names!
                         let label = if track_name.is_empty() {
-                            format!("{release_name}.{codec}")
+                            format!("{file_name}.{codec}")
                         } else {
-                            format!("[{track_name}] {release_name}.{codec}")
+                            format!("[{track_name}] {file_name}.{codec}")
                         };
                         let norm_lang = normalize_lang_tag(lang);
                         let mut score = if norm_lang == "zh-Hans" { 94 } else { 90 };

@@ -57,6 +57,7 @@ struct JellyfinRawItem {
     overview: Option<String>,
     path: Option<String>,
     series_id: Option<String>,
+    parent_index_number: Option<i64>,
     #[serde(default)]
     genres: Vec<String>,
     #[serde(default)]
@@ -280,6 +281,17 @@ impl JellyfinClient {
 
         let mut series_ep_stats: HashMap<String, SeriesSubStats> = HashMap::new();
         for ep in raw_episodes {
+            // Skip Season 0 / Specials and bonus extras (OP/ED/Menu/SP/特典映像/Easter Egg)
+            if ep.parent_index_number == Some(0) {
+                continue;
+            }
+            if ep
+                .path
+                .as_deref()
+                .is_some_and(|p| crate::engine::organizer::is_sample_or_extra(std::path::Path::new(p)))
+            {
+                continue;
+            }
             if let Some(series_id) = ep.series_id {
                 let (status, _) = analyze_subtitle_streams(&ep.media_streams);
                 let entry = series_ep_stats.entry(series_id).or_default();
@@ -429,8 +441,14 @@ fn is_chinese_stream(s: &JellyfinMediaStream) -> bool {
         || title.contains("chs")
         || title.contains("cht")
         || path.contains(".zh")
+        || path.contains(".zho")
+        || path.contains(".chi")
         || path.contains(".chs")
         || path.contains(".cht")
+        || path.contains(".sc.")
+        || path.contains(".tc.")
+        || path.contains(".cn.")
+        || path.contains(".llm.")
 }
 
 fn analyze_subtitle_streams(streams: &[JellyfinMediaStream]) -> (String, String) {
