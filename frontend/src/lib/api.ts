@@ -300,6 +300,22 @@ export interface EmbeddedSubtitleStream {
   title: string | null
 }
 
+export interface DuplicateVideoCandidate {
+  relative_path: string
+  size_bytes: number
+  resolution_hint: string
+  has_chinese_sub: boolean
+  recommended_keep: boolean
+  reason: string
+}
+
+export interface DuplicateVideoGroup {
+  key: string
+  label: string
+  candidates: DuplicateVideoCandidate[]
+  reclaimable_bytes: number
+}
+
 export interface MediaFilesResponse {
   media_id: number
   title: string
@@ -310,6 +326,8 @@ export interface MediaFilesResponse {
   suggested_path: string | null
   files: DiskFileEntry[]
   embedded_subtitles: EmbeddedSubtitleStream[]
+  duplicate_groups: DuplicateVideoGroup[]
+  reclaimable_bytes: number
 }
 
 export interface LlmReviewVerdict {
@@ -522,6 +540,8 @@ export interface AutoGrabSubtitlesResponse {
   downloaded: number
   skipped: number
   failed: number
+  queued_llm_count?: number
+  llm_queue_job_id?: number | null
   items: AutoGrabItemResult[]
 }
 
@@ -725,10 +745,23 @@ export const api = {
   getMediaFiles: (id: number) => request<MediaFilesResponse>(`/api/media/${id}/files`),
   reviewMediaFiles: (id: number) =>
     request<LlmReviewVerdict>(`/api/media/${id}/review`, { method: "POST" }),
-  cleanupMediaFiles: (id: number, relative_paths: string[]) =>
+  cleanupMediaFiles: (
+    id: number,
+    relative_paths: string[],
+    options?: {
+      allow_duplicate_videos?: boolean
+      migrate_subs_to?: Record<string, string>
+      remove_sibling_subs?: boolean
+    }
+  ) =>
     request<CleanupFilesResponse>(`/api/media/${id}/cleanup`, {
       method: "POST",
-      body: JSON.stringify({ relative_paths }),
+      body: JSON.stringify({
+        relative_paths,
+        allow_duplicate_videos: options?.allow_duplicate_videos ?? false,
+        migrate_subs_to: options?.migrate_subs_to ?? {},
+        remove_sibling_subs: options?.remove_sibling_subs ?? false,
+      }),
     }),
   verifySubtitleTiming: (id: number, relative_path: string, apply = false) =>
     request<VerifySubtitleTimingResponse>(`/api/media/${id}/subtitles/verify`, {
@@ -855,6 +888,7 @@ export const api = {
     min_score?: number
     limit?: number
     background?: boolean
+    fallback_llm?: boolean
   }) =>
     request<AutoGrabSubtitlesResponse>("/api/subtitles/auto-grab", {
       method: "POST",

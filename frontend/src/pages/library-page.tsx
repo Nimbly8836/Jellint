@@ -78,6 +78,7 @@ import {
   type AutoGrabSubtitlesResponse,
   type BatchRenameMediaResponse,
   type DiskFileEntry,
+  type DuplicateVideoGroup,
   type LlmReviewVerdict,
   type MediaItem,
   type RenameMediaResponse,
@@ -148,6 +149,203 @@ function parseEpisodeFromRelPath(relPath: string): {
     }
   }
   return { label: base }
+}
+
+function DuplicateVersionsPanel({
+  groups,
+  reclaimableBytes,
+  busy,
+  onCleanup,
+}: {
+  groups: DuplicateVideoGroup[]
+  reclaimableBytes: number
+  busy: boolean
+  onCleanup: (payload: {
+    paths: string[]
+    migrateSubsTo: Record<string, string>
+    removeSiblingSubs: boolean
+  }) => void
+}) {
+  const defaultSelected = useMemo(() => {
+    const out: Record<string, boolean> = {}
+    for (const g of groups) {
+      for (const c of g.candidates) {
+        if (!c.recommended_keep) {
+          out[c.relative_path] = true
+        }
+      }
+    }
+    return out
+  }, [groups])
+
+  const [selectedMap, setSelectedMap] = useState<Record<string, boolean>>(defaultSelected)
+  const [migrateSubs, setMigrateSubs] = useState(true)
+  const [removeSiblings, setRemoveSiblings] = useState(true)
+
+  useEffect(() => {
+    setSelectedMap(defaultSelected)
+  }, [defaultSelected])
+
+  const { selectedPaths, selectedBytes, migrateSubsTo, unsafeGroups } = useMemo(() => {
+    const paths: string[] = []
+    let bytes = 0
+    const migrate: Record<string, string> = {}
+    const unsafe: string[] = []
+
+    for (const g of groups) {
+      const surviving = g.candidates.filter((c) => !selectedMap[c.relative_path])
+      const toDelete = g.candidates.filter((c) => selectedMap[c.relative_path])
+      if (toDelete.length > 0 && surviving.length === 0) {
+        unsafe.push(g.label)
+      }
+      const primaryKeeper = surviving[0]
+      for (const d of toDelete) {
+        paths.push(d.relative_path)
+        bytes += d.size_bytes
+        if (migrateSubs && primaryKeeper && d.has_chinese_sub && !primaryKeeper.has_chinese_sub) {
+          migrate[d.relative_path] = primaryKeeper.relative_path
+        }
+      }
+    }
+    return {
+      selectedPaths: paths,
+      selectedBytes: bytes,
+      migrateSubsTo: migrate,
+      unsafeGroups: unsafe,
+    }
+  }, [groups, selectedMap, migrateSubs])
+
+  const migrateCount = Object.keys(migrateSubsTo).length
+
+  return (
+    <Card className="border-warning/40 bg-warning/5">
+      <CardHeader className="pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="size-4 text-warning" />
+            <CardTitle className="text-sm">
+              检测到 {groups.length} 组重复视频版本
+            </CardTitle>
+            <Badge variant="outline" className="tabular-nums">
+              建议清理可释放 {formatBytes(reclaimableBytes)}
+            </Badge>
+          </div>
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={busy || selectedPaths.length === 0 || unsafeGroups.length > 0}
+            onClick={() =>
+              onCleanup({
+                paths: selectedPaths,
+                migrateSubsTo,
+                removeSiblingSubs: removeSiblings,
+              })
+            }
+          >
+            <Trash2 data-icon="inline-start" />
+            {busy
+              ? "清理中..."
+              : `清理所选重复版 (${selectedPaths.length} 个 · ${formatBytes(selectedBytes)})`}
+          </Button>
+        </div>
+        <CardDescription className="text-xs">
+          系统已自动按分辨率、片源与码率标记「推荐保留」版本，勾选需要删除的重复副本（每组强制保留至少 1 个版本，绝不误删全部）。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-4 text-xs">
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox
+              checked={migrateSubs}
+              onCheckedChange={(v) => setMigrateSubs(Boolean(v))}
+            />
+            <span>
+              删除前自动将旧版中文字幕迁移给保留版本
+              {migrateCount > 0 && (
+                <span className="ml-1 font-medium text-success tabular-nums">
+                  （本次将自动迁移 {migrateCount} 集字幕）
+                </span>
+              )}
+            </span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox
+              checked={removeSiblings}
+              onCheckedChange={(v) => setRemoveSiblings(Boolean(v))}
+            />
+            <span>同步清理已删副本的残留字幕/NFO</span>
+          </label>
+        </div>
+
+        {unsafeGroups.length > 0 && (
+          <p className="text-xs text-destructive">
+            安全拦截：分集 {unsafeGroups.join("、")} 不能全部勾选删除，请每组至少取消勾选 1 个保留版本。
+          </p>
+        )}
+
+        <ScrollArea className="max-h-60 rounded-xl border border-border/70 bg-background/60 p-2">
+          <div className="flex flex-col gap-2">
+            {groups.map((g) => (
+              <div
+                key={g.key}
+                className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-card/70 p-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                  <span>{g.label}</span>
+                  <span className="text-muted-foreground tabular-nums">
+                    {g.candidates.length} 个版本 · 可释放 {formatBytes(g.reclaimable_bytes)}
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {g.candidates.map((c) => {
+                    const checked = Boolean(selectedMap[c.relative_path])
+                    return (
+                      <label
+                        key={c.relative_path}
+                        className="flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5 text-xs hover:bg-muted/40"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={(v) =>
+                              setSelectedMap((prev) => ({
+                                ...prev,
+                                [c.relative_path]: Boolean(v),
+                              }))
+                            }
+                          />
+                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <span className="break-all font-mono">{c.relative_path}</span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {c.recommended_keep ? (
+                                <Badge className="bg-success/15 text-success">
+                                  推荐保留
+                                </Badge>
+                              ) : (
+                                <Badge variant="secondary">建议删除</Badge>
+                              )}
+                              <Badge variant="outline">{c.resolution_hint}</Badge>
+                              <Badge variant={c.has_chinese_sub ? "secondary" : "outline"}>
+                                {c.has_chinese_sub ? "有中字" : "缺中字"}
+                              </Badge>
+                              <span className="text-muted-foreground">{c.reason}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
+                          {formatBytes(c.size_bytes)}
+                        </span>
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </ScrollArea>
+      </CardContent>
+    </Card>
+  )
 }
 
 function CategorizedFilesList({
@@ -446,11 +644,23 @@ export function LibraryPage() {
   })
 
   const cleanupFilesMutation = useMutation({
-    mutationFn: ({ id, paths }: { id: number; paths: string[] }) =>
-      api.cleanupMediaFiles(id, paths),
+    mutationFn: ({
+      id,
+      paths,
+      options,
+    }: {
+      id: number
+      paths: string[]
+      options?: {
+        allow_duplicate_videos?: boolean
+        migrate_subs_to?: Record<string, string>
+        remove_sibling_subs?: boolean
+      }
+    }) => api.cleanupMediaFiles(id, paths, options),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["media-files", inspectMediaId] })
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       setFileReview(null)
       setBanner({ ok: true, text: res.message })
     },
@@ -559,27 +769,32 @@ export function LibraryPage() {
   })
 
   const autoGrabSubMutation = useMutation({
-    mutationFn: (ids?: number[]) =>
+    mutationFn: (opts?: { ids?: number[]; fallbackLlm?: boolean }) =>
       api.autoGrabSubtitles(
-        ids && ids.length > 0
-          ? { ids, background: true }
-          : { limit: 15, background: true }
+        opts?.ids && opts.ids.length > 0
+          ? { ids: opts.ids, background: true, fallback_llm: Boolean(opts.fallbackLlm) }
+          : { limit: 15, background: true, fallback_llm: Boolean(opts?.fallbackLlm) }
       ),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
       queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
       if (res.started_in_background) {
+        const llmTip = vars?.fallbackLlm
+          ? "，中文缺源的影片/分集将自动进入串行英文 → LLM 双语翻译兜底队列"
+          : ""
         setBanner({
           ok: true,
-          text: `已启动后台自动抓字幕任务（#${res.job_id ?? "-"}，阈值 ≥${res.min_score} 分），请前往「任务中心」查看逐集拆包与验轴进度。`,
+          text: `已启动后台自动抓字幕任务（#${res.job_id ?? "-"}，阈值 ≥${res.min_score} 分）${llmTip}，请前往「任务中心」查看进度。`,
         })
       } else {
         setAutoGrabResult(res)
         setBanner({
           ok: res.failed === 0,
-          text: `自动抓字幕完成（阈值 ≥${res.min_score} 分）：成功下载 ${res.downloaded} 部，未达标/跳过 ${res.skipped} 部，失败 ${res.failed} 部。`,
+          text: `自动抓字幕完成（阈值 ≥${res.min_score} 分）：成功下载 ${res.downloaded} 部，未达标/跳过 ${res.skipped} 部，失败 ${res.failed} 部${
+            res.queued_llm_count ? `，已入队 LLM 兜底翻译 ${res.queued_llm_count} 部` : ""
+          }。`,
         })
       }
     },
@@ -799,10 +1014,20 @@ export function LibraryPage() {
               variant="outline"
               className="rounded-xl bg-card/80 backdrop-blur-sm"
               disabled={autoGrabSubMutation.isPending}
-              onClick={() => autoGrabSubMutation.mutate(undefined)}
+              onClick={() => autoGrabSubMutation.mutate({ fallbackLlm: false })}
             >
               <Subtitles data-icon="inline-start" />
               {autoGrabSubMutation.isPending ? "正在抓取..." : "自动抓缺失字幕"}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="rounded-xl"
+              disabled={autoGrabSubMutation.isPending}
+              onClick={() => autoGrabSubMutation.mutate({ fallbackLlm: true })}
+            >
+              <Sparkles data-icon="inline-start" />
+              抓取 + LLM 兜底
             </Button>
             <Button
               size="sm"
@@ -943,12 +1168,25 @@ export function LibraryPage() {
                   size="sm"
                   variant="outline"
                   disabled={selectedIds.length === 0 || autoGrabSubMutation.isPending}
-                  onClick={() => autoGrabSubMutation.mutate(selectedIds)}
+                  onClick={() =>
+                    autoGrabSubMutation.mutate({ ids: selectedIds, fallbackLlm: false })
+                  }
                 >
                   <Subtitles data-icon="inline-start" />
                   {autoGrabSubMutation.isPending
                     ? "抓取中..."
                     : `批量自动抓字幕 (${selectedIds.length})`}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={selectedIds.length === 0 || autoGrabSubMutation.isPending}
+                  onClick={() =>
+                    autoGrabSubMutation.mutate({ ids: selectedIds, fallbackLlm: true })
+                  }
+                >
+                  <Sparkles data-icon="inline-start" />
+                  抓取 + LLM 兜底 ({selectedIds.length})
                 </Button>
                 <Button
                   size="sm"
@@ -2019,6 +2257,27 @@ export function LibraryPage() {
                   </CardContent>
                 </Card>
               )}
+
+              {inspectFilesQuery.data.duplicate_groups &&
+                inspectFilesQuery.data.duplicate_groups.length > 0 &&
+                inspectMediaId !== null && (
+                  <DuplicateVersionsPanel
+                    groups={inspectFilesQuery.data.duplicate_groups}
+                    reclaimableBytes={inspectFilesQuery.data.reclaimable_bytes ?? 0}
+                    busy={cleanupFilesMutation.isPending}
+                    onCleanup={({ paths, migrateSubsTo, removeSiblingSubs }) =>
+                      cleanupFilesMutation.mutate({
+                        id: inspectMediaId,
+                        paths,
+                        options: {
+                          allow_duplicate_videos: true,
+                          migrate_subs_to: migrateSubsTo,
+                          remove_sibling_subs: removeSiblingSubs,
+                        },
+                      })
+                    }
+                  />
+                )}
 
               <div className="flex flex-col gap-2">
                 <span className="text-xs font-medium text-muted-foreground">

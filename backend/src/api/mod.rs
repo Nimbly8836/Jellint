@@ -310,6 +310,10 @@ pub struct AutoGrabSubtitlesInput {
     pub limit: Option<usize>,
     #[serde(default)]
     pub background: bool,
+    /// When true, items/episodes still missing Chinese subtitles after online search are queued
+    /// into a sequential English -> LLM bilingual translation background job.
+    #[serde(default)]
+    pub fallback_llm: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -332,6 +336,8 @@ pub struct AutoGrabSubtitlesResponse {
     pub downloaded: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub queued_llm_count: usize,
+    pub llm_queue_job_id: Option<i64>,
     pub items: Vec<AutoGrabItemResult>,
 }
 
@@ -387,6 +393,24 @@ pub struct EmbeddedSubtitleStream {
     pub title: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DuplicateVideoCandidate {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub resolution_hint: String,
+    pub has_chinese_sub: bool,
+    pub recommended_keep: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DuplicateVideoGroup {
+    pub key: String,
+    pub label: String,
+    pub candidates: Vec<DuplicateVideoCandidate>,
+    pub reclaimable_bytes: u64,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MediaFilesResponse {
     pub media_id: i64,
@@ -398,11 +422,22 @@ pub struct MediaFilesResponse {
     pub suggested_path: Option<String>,
     pub files: Vec<DiskFileEntry>,
     pub embedded_subtitles: Vec<EmbeddedSubtitleStream>,
+    pub duplicate_groups: Vec<DuplicateVideoGroup>,
+    pub reclaimable_bytes: u64,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CleanupFilesInput {
     pub relative_paths: Vec<String>,
+    /// Explicitly opt in to deleting verified duplicate video versions (server enforces keeping >=1 copy per group).
+    #[serde(default)]
+    pub allow_duplicate_videos: bool,
+    /// Optional map of deleted video relative_path -> kept video relative_path to migrate Chinese sidecar subtitles before removal.
+    #[serde(default)]
+    pub migrate_subs_to: HashMap<String, String>,
+    /// When true, also remove leftover sibling subtitle/nfo files belonging to deleted duplicate videos.
+    #[serde(default)]
+    pub remove_sibling_subs: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -530,6 +565,8 @@ pub struct TasksOverview {
         MediaItem,
         DiskFileEntry,
         EmbeddedSubtitleStream,
+        DuplicateVideoCandidate,
+        DuplicateVideoGroup,
         MediaFilesResponse,
         LlmReviewVerdict,
         CleanupFilesInput,
@@ -2199,67 +2236,29 @@ async fn get_media_files(
 
     let primary_clone = local_path.clone();
     let inspect_dir_clone = inspect_dir.clone();
+    let media_type_clone = media.media_type.clone();
 
-    let (files, embedded_subtitles) = tokio::task::spawn_blocking(move || {
-        let mut entries = Vec::new();
-        if inspect_dir_clone.is_dir() {
-            let mut stack = vec![inspect_dir_clone.clone()];
-            while let Some(cur) = stack.pop() {
-                let Ok(rd) = std::fs::read_dir(&cur) else {
-                    continue;
-                };
-                for item in rd.flatten() {
-                    let p = item.path();
-                    if p.is_dir() {
-                        // For movies, only list direct files inside the movie's own folder
-                        // For TV series, recurse into Season folders (up to 300 files cap)
-                        if !primary_clone.is_file() && entries.len() < 300 {
-                            stack.push(p);
-                        }
-                    } else if p.is_file() {
-                        let rel = p
-                            .strip_prefix(&inspect_dir_clone)
-                            .unwrap_or(&p)
-                            .to_string_lossy()
-                            .into_owned();
-                        let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
-                        let lower = rel.to_lowercase();
-                        let kind = if is_video_file(&p) {
-                            "video"
-                        } else if [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
-                            .iter()
-                            .any(|ext| lower.ends_with(ext))
-                        {
-                            "subtitle"
-                        } else {
-                            "other"
-                        };
-                        entries.push(DiskFileEntry {
-                            relative_path: rel,
-                            size_bytes,
-                            kind: kind.to_string(),
-                            is_primary: p == primary_clone,
-                        });
-                    }
-                }
-            }
-            entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        }
+    let (files, embedded_subtitles, duplicate_groups, reclaimable_bytes) =
+        tokio::task::spawn_blocking(move || {
+            let entries = collect_disk_entries(&inspect_dir_clone, &primary_clone);
+            let dup_groups =
+                detect_duplicate_video_groups(&media_type_clone, &inspect_dir_clone, &entries);
+            let reclaimable: u64 = dup_groups.iter().map(|g| g.reclaimable_bytes).sum();
 
-        let probe_target = if primary_clone.is_file() {
-            Some(primary_clone)
-        } else {
-            None
-        };
-        let embedded = probe_target
-            .as_deref()
-            .map(probe_embedded_subtitle_streams)
-            .unwrap_or_default();
+            let probe_target = if primary_clone.is_file() {
+                Some(primary_clone)
+            } else {
+                None
+            };
+            let embedded = probe_target
+                .as_deref()
+                .map(probe_embedded_subtitle_streams)
+                .unwrap_or_default();
 
-        (entries, embedded)
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("file inspection task failed: {e}")))?;
+            (entries, embedded, dup_groups, reclaimable)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("file inspection task failed: {e}")))?;
 
     Ok(Json(MediaFilesResponse {
         media_id: media.id,
@@ -2271,6 +2270,8 @@ async fn get_media_files(
         suggested_path: media.suggested_path,
         files,
         embedded_subtitles,
+        duplicate_groups,
+        reclaimable_bytes,
     }))
 }
 
@@ -2416,34 +2417,129 @@ async fn cleanup_media_files(
         .db
         .start_job(
             "organize",
-            &format!("清理冗余文件：{} ({} 个)", media.title, input.relative_paths.len()),
+            &format!(
+                "{}：{} ({} 个)",
+                if input.allow_duplicate_videos {
+                    "清理重复视频版本"
+                } else {
+                    "清理冗余文件"
+                },
+                media.title,
+                input.relative_paths.len()
+            ),
         )
         .await
         .ok();
 
-    let mut deleted = 0usize;
-    let mut skipped = 0usize;
+    let inspect_dir_bg = inspect_dir.clone();
+    let local_path_bg = local_path.clone();
+    let media_type_bg = media.media_type.clone();
+    let allow_dup_videos = input.allow_duplicate_videos;
+    let rel_paths = input.relative_paths.clone();
+    let migrate_map = input.migrate_subs_to.clone();
+    let remove_sibling_subs = input.remove_sibling_subs;
 
-    for rel in &input.relative_paths {
-        if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
-            skipped += 1;
-            continue;
-        }
-        let candidate = inspect_dir.join(rel);
-        let Ok(canon) = std::fs::canonicalize(&candidate) else {
-            skipped += 1;
-            continue;
-        };
-        // Strict containment + never delete video files through redundant cleanup
-        if !canon.starts_with(&canonical_root) || !canon.is_file() || is_video_file(&canon) {
-            skipped += 1;
-            continue;
-        }
-        if std::fs::remove_file(&canon).is_ok() {
-            deleted += 1;
-        } else {
-            skipped += 1;
-        }
+    let (deleted, skipped, migrated_subs, deleted_any_video) =
+        tokio::task::spawn_blocking(move || {
+            // If deleting duplicate videos, verify on disk that every video being deleted belongs
+            // to a duplicate group AND at least one copy in that group is NOT being deleted!
+            let mut safe_dup_videos: HashSet<String> = HashSet::new();
+            if allow_dup_videos {
+                let entries = collect_disk_entries(&inspect_dir_bg, &local_path_bg);
+                let groups =
+                    detect_duplicate_video_groups(&media_type_bg, &inspect_dir_bg, &entries);
+                let req_set: HashSet<String> = rel_paths
+                    .iter()
+                    .map(|p| p.replace('\\', "/"))
+                    .collect();
+                for g in groups {
+                    let surviving = g
+                        .candidates
+                        .iter()
+                        .filter(|c| !req_set.contains(&c.relative_path.replace('\\', "/")))
+                        .count();
+                    if surviving >= 1 {
+                        for c in g.candidates {
+                            let norm = c.relative_path.replace('\\', "/");
+                            if req_set.contains(&norm) {
+                                safe_dup_videos.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut deleted = 0usize;
+            let mut skipped = 0usize;
+            let mut migrated_subs = 0usize;
+            let mut deleted_any_video = false;
+
+            for rel in &rel_paths {
+                let norm_rel = rel.replace('\\', "/");
+                if norm_rel.contains("..") || norm_rel.starts_with('/') {
+                    skipped += 1;
+                    continue;
+                }
+                let candidate = inspect_dir_bg.join(&norm_rel);
+                let Ok(canon) = std::fs::canonicalize(&candidate) else {
+                    skipped += 1;
+                    continue;
+                };
+                if !canon.starts_with(&canonical_root) || !canon.is_file() {
+                    skipped += 1;
+                    continue;
+                }
+
+                let is_vid = is_video_file(&canon);
+                if is_vid && !(allow_dup_videos && safe_dup_videos.contains(&norm_rel)) {
+                    skipped += 1;
+                    continue;
+                }
+
+                // Optionally migrate Chinese sidecar subtitles from deleted duplicate video to kept video
+                if is_vid {
+                    if let Some(kept_rel) = migrate_map.get(&norm_rel) {
+                        let kept_norm = kept_rel.replace('\\', "/");
+                        if !kept_norm.contains("..") && !kept_norm.starts_with('/') {
+                            if let Ok(kept_canon) =
+                                std::fs::canonicalize(inspect_dir_bg.join(&kept_norm))
+                            {
+                                if kept_canon.starts_with(&canonical_root)
+                                    && kept_canon.is_file()
+                                    && is_video_file(&kept_canon)
+                                {
+                                    migrated_subs +=
+                                        migrate_video_chinese_subtitles(&canon, &kept_canon);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if std::fs::remove_file(&canon).is_ok() {
+                    deleted += 1;
+                    if is_vid {
+                        deleted_any_video = true;
+                        if remove_sibling_subs {
+                            let _ = remove_video_sidecars(&canon);
+                        }
+                    }
+                } else {
+                    skipped += 1;
+                }
+            }
+
+            if deleted_any_video {
+                cleanup_empty_dirs(&inspect_dir_bg);
+            }
+
+            (deleted, skipped, migrated_subs, deleted_any_video)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("cleanup task failed: {e}")))?;
+
+    if deleted_any_video && media.media_type == "tv" && local_path.is_dir() {
+        recompute_series_subtitle_status(&state.db, media.id, &local_path, None).await;
     }
 
     if deleted > 0 && settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
@@ -2451,7 +2547,14 @@ async fn cleanup_media_files(
         let _ = jf.refresh_library().await;
     }
 
-    let message = format!("已安全清理 {deleted} 个冗余文件（跳过 {skipped} 个），并通知 Jellyfin 刷新");
+    let mig_note = if migrated_subs > 0 {
+        format!("，已自动迁移 {migrated_subs} 个中文字幕至保留版本")
+    } else {
+        String::new()
+    };
+    let message = format!(
+        "已安全清理 {deleted} 个文件（跳过 {skipped} 个）{mig_note}，并通知 Jellyfin 刷新"
+    );
     if let Some(jid) = job_id {
         let _ = state
             .db
@@ -2464,6 +2567,407 @@ async fn cleanup_media_files(
         skipped,
         message,
     }))
+}
+
+fn collect_disk_entries(inspect_dir: &std::path::Path, primary: &std::path::Path) -> Vec<DiskFileEntry> {
+    let mut entries = Vec::new();
+    if !inspect_dir.is_dir() {
+        return entries;
+    }
+    let mut stack = vec![inspect_dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            if p.is_dir() {
+                if !primary.is_file() && entries.len() < 400 {
+                    stack.push(p);
+                }
+            } else if p.is_file() {
+                let rel = p
+                    .strip_prefix(inspect_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
+                let lower = rel.to_lowercase();
+                let kind = if is_video_file(&p) {
+                    "video"
+                } else if [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+                {
+                    "subtitle"
+                } else {
+                    "other"
+                };
+                entries.push(DiskFileEntry {
+                    relative_path: rel,
+                    size_bytes,
+                    kind: kind.to_string(),
+                    is_primary: p == primary,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    entries
+}
+
+fn is_quality_or_season_folder(folder: &str) -> bool {
+    let low = folder.trim().to_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    if low.starts_with("season") || (low.starts_with('s') && low[1..].chars().all(|c| c.is_ascii_digit())) {
+        return true;
+    }
+    [
+        "bdrip", "dvdrip", "hdtv", "web-dl", "webrip", "remux", "1080", "720", "480", "2160",
+        "4k", "raw", "x264", "x265", "hevc", "wmv", "mp4", "mkv", "gdhard", "flac",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn is_alternate_episode_variant(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains('β')
+        || low.contains("beta")
+        || low.contains("ova")
+        || low.contains("oad")
+        || low.contains("director")
+        || low.contains("recap")
+}
+
+fn infer_resolution_hint(rel_path: &str, size_bytes: u64) -> (String, i32) {
+    let low = rel_path.to_lowercase();
+    if low.contains("2160p") || low.contains("3840x2160") || low.contains("4k") || low.contains("uhd") {
+        return ("4K / 2160p".to_string(), 400);
+    }
+    if low.contains("1080p") || low.contains("1920x1080") || low.contains("1440x1080") {
+        return ("1080p".to_string(), 300);
+    }
+    if low.contains("720p") || low.contains("1280x720") || low.contains("1008x720") {
+        return ("720p".to_string(), 160);
+    }
+    if low.contains("480p") || low.contains("640x480") || low.contains("dvdrip") || low.contains("dvd") {
+        return ("480p / DVD".to_string(), 60);
+    }
+    if size_bytes >= 3_500_000_000 {
+        ("高清大码率".to_string(), 260)
+    } else if size_bytes >= 700_000_000 {
+        ("标清/1080p".to_string(), 200)
+    } else {
+        ("轻量版".to_string(), 100)
+    }
+}
+
+fn score_video_candidate(
+    rel_path: &str,
+    size_bytes: u64,
+    has_chinese_sub: bool,
+) -> (i32, String) {
+    let low = rel_path.to_lowercase();
+    let (res_hint, mut score) = infer_resolution_hint(rel_path, size_bytes);
+
+    if low.contains("remux") {
+        score += 90;
+    } else if low.contains("bdrip") || low.contains("bluray") || low.contains("[bd ") || low.contains("(bd ") {
+        score += 70;
+    } else if low.contains("web-dl") {
+        score += 40;
+    }
+
+    if low.contains("hevc") || low.contains("x265") || low.contains("flac") {
+        score += 25;
+    }
+    if low.ends_with(".mkv") {
+        score += 25;
+    } else if low.ends_with(".mp4") {
+        score += 10;
+    } else if low.ends_with(".wmv") || low.ends_with(".avi") || low.ends_with(".rmvb") {
+        score -= 50;
+    }
+
+    if low.contains("-muxed") {
+        score += 5;
+    }
+    if has_chinese_sub {
+        score += 55;
+    }
+    // Gentle bitrate/size tie-breaker (up to +120)
+    score += (((size_bytes as f64) / 1_000_000_000.0) * 40.0).min(120.0) as i32;
+    (score, res_hint)
+}
+
+fn entry_has_chinese_sub_in_list(video_rel: &str, sub_rels_lower: &[String]) -> bool {
+    let norm = video_rel.replace('\\', "/");
+    let stem = match norm.rsplit_once('.') {
+        Some((s, _)) => s.to_lowercase(),
+        None => return false,
+    };
+    let prefix = format!("{stem}.");
+    sub_rels_lower.iter().any(|s| {
+        if !s.starts_with(&prefix) {
+            return false;
+        }
+        let tail = &s[stem.len()..];
+        tail.contains(".llm.")
+            || tail.contains(".zh")
+            || tail.contains(".chi")
+            || tail.contains(".chs")
+            || tail.contains(".cht")
+            || tail.contains(".sc.")
+            || tail.contains(".tc.")
+            || tail.contains(".cn.")
+            || tail.contains("简")
+            || tail.contains("繁")
+            || tail.contains("中")
+    })
+}
+
+fn detect_duplicate_video_groups(
+    media_type: &str,
+    inspect_dir: &std::path::Path,
+    files: &[DiskFileEntry],
+) -> Vec<DuplicateVideoGroup> {
+    let sub_rels_lower: Vec<String> = files
+        .iter()
+        .filter(|f| f.kind == "subtitle")
+        .map(|f| f.relative_path.replace('\\', "/").to_lowercase())
+        .collect();
+
+    let videos: Vec<&DiskFileEntry> = files
+        .iter()
+        .filter(|f| f.kind == "video")
+        .filter(|f| !is_sample_or_extra(&inspect_dir.join(&f.relative_path)))
+        .collect();
+
+    let mut buckets: HashMap<(String, String), Vec<&DiskFileEntry>> = HashMap::new();
+
+    if media_type == "movie" {
+        let main_vids: Vec<&DiskFileEntry> = videos
+            .into_iter()
+            .filter(|v| v.size_bytes >= 150 * 1024 * 1024)
+            .collect();
+        if main_vids.len() >= 2 {
+            buckets.insert(("movie".to_string(), "正片多版本".to_string()), main_vids);
+        }
+    } else {
+        for v in videos {
+            let norm = v.relative_path.replace('\\', "/");
+            if is_alternate_episode_variant(&norm) {
+                continue;
+            }
+            let (parsed_s, parsed_e) = parse_episode_key_from_filename(&norm);
+            let Some(ep) = parsed_e else {
+                continue;
+            };
+            let full_path = inspect_dir.join(&norm);
+            let season = parsed_s
+                .or_else(|| infer_season_from_path(&full_path).map(|s| s as i32))
+                .unwrap_or(1);
+
+            // Prevent cross-arc false positives (e.g. Monogatari `4.猫物语` vs `5.倾物语`)
+            // while still catching quality-tag subfolders (e.g. `BDRip.1440x1080` vs `DVDRip.640x480`)
+            let scope = match norm.split_once('/') {
+                Some((top_dir, _)) if !is_quality_or_season_folder(top_dir) => {
+                    top_dir.to_lowercase()
+                }
+                _ => String::new(),
+            };
+            let key = if scope.is_empty() {
+                format!("S{season:02}E{ep:02}")
+            } else {
+                format!("{scope}:S{season:02}E{ep:02}")
+            };
+            let label = if scope.is_empty() {
+                format!("S{season:02}E{ep:02}")
+            } else {
+                format!("{scope} · S{season:02}E{ep:02}")
+            };
+            buckets.entry((key, label)).or_default().push(v);
+        }
+    }
+
+    let mut groups = Vec::new();
+    for ((key, label), items) in buckets {
+        if items.len() < 2 {
+            continue;
+        }
+        let mut scored: Vec<(i32, DuplicateVideoCandidate)> = items
+            .into_iter()
+            .map(|v| {
+                let has_zh = entry_has_chinese_sub_in_list(&v.relative_path, &sub_rels_lower);
+                let (score, res_hint) = score_video_candidate(&v.relative_path, v.size_bytes, has_zh);
+                (
+                    score,
+                    DuplicateVideoCandidate {
+                        relative_path: v.relative_path.clone(),
+                        size_bytes: v.size_bytes,
+                        resolution_hint: res_hint,
+                        has_chinese_sub: has_zh,
+                        recommended_keep: false,
+                        reason: String::new(),
+                    },
+                )
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.size_bytes.cmp(&a.1.size_bytes))
+        });
+
+        let mut reclaimable_bytes = 0u64;
+        let mut candidates = Vec::with_capacity(scored.len());
+        for (idx, (_, mut cand)) in scored.into_iter().enumerate() {
+            if idx == 0 {
+                cand.recommended_keep = true;
+                cand.reason = if cand.has_chinese_sub {
+                    "推荐保留（高画质 + 有中字）".to_string()
+                } else {
+                    "推荐保留（最高画质/码率）".to_string()
+                };
+            } else {
+                cand.recommended_keep = false;
+                cand.reason = if cand.has_chinese_sub {
+                    "重复低码率版本（可先迁移中字再删）".to_string()
+                } else {
+                    "重复冗余版本".to_string()
+                };
+                reclaimable_bytes += cand.size_bytes;
+            }
+            candidates.push(cand);
+        }
+
+        groups.push(DuplicateVideoGroup {
+            key,
+            label,
+            candidates,
+            reclaimable_bytes,
+        });
+    }
+
+    groups.sort_by(|a, b| a.key.cmp(&b.key));
+    groups
+}
+
+fn migrate_video_chinese_subtitles(
+    deleted_video: &std::path::Path,
+    kept_video: &std::path::Path,
+) -> usize {
+    let Some(old_parent) = deleted_video.parent() else {
+        return 0;
+    };
+    let Some(old_stem) = deleted_video.file_stem().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    let Some(kept_parent) = kept_video.parent() else {
+        return 0;
+    };
+    let Some(kept_stem) = kept_video.file_stem().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    let old_stem_low = old_stem.to_lowercase();
+    let Ok(rd) = std::fs::read_dir(old_parent) else {
+        return 0;
+    };
+
+    let mut migrated = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "ass" | "ssa" | "srt" | "vtt") {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let fname_low = fname.to_lowercase();
+        if !fname_low.starts_with(&old_stem_low) {
+            continue;
+        }
+        let tail = &fname[old_stem.len()..];
+        let tail_low = tail.to_lowercase();
+        if !tail_low.starts_with('.') {
+            continue;
+        }
+        let is_zh = tail_low.contains(".llm.")
+            || tail_low.contains(".zh")
+            || tail_low.contains(".chi")
+            || tail_low.contains(".chs")
+            || tail_low.contains(".cht")
+            || tail_low.contains(".sc.")
+            || tail_low.contains(".tc.")
+            || tail_low.contains(".cn.")
+            || tail_low.contains("简")
+            || tail_low.contains("繁")
+            || tail_low.contains("中");
+        if !is_zh {
+            continue;
+        }
+        let dest = kept_parent.join(format!("{kept_stem}{tail}"));
+        if dest.exists() {
+            continue;
+        }
+        if std::fs::rename(&p, &dest).is_ok() || std::fs::copy(&p, &dest).is_ok() {
+            migrated += 1;
+        }
+    }
+    migrated
+}
+
+fn remove_video_sidecars(deleted_video: &std::path::Path) -> usize {
+    let Some(parent) = deleted_video.parent() else {
+        return 0;
+    };
+    let Some(stem) = deleted_video.file_stem().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    let stem_low = stem.to_lowercase();
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() || p == deleted_video {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if !fname.starts_with(&stem_low) {
+            continue;
+        }
+        let tail = &fname[stem_low.len()..];
+        if tail.starts_with('.') || tail.starts_with("-thumb.") {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "ass" | "ssa" | "srt" | "vtt" | "nfo" | "jpg" | "png") {
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
 }
 
 fn probe_embedded_subtitle_streams(video_path: &std::path::Path) -> Vec<EmbeddedSubtitleStream> {
@@ -3288,6 +3792,7 @@ async fn retry_job(
                 min_score: None,
                 limit: Some(15),
                 background: true,
+                fallback_llm: false,
             },
             Some(id),
         )
@@ -3318,6 +3823,7 @@ async fn retry_job(
                 min_score: Some(50),
                 limit: Some(1),
                 background: true,
+                fallback_llm: false,
             },
             Some(id),
         )
@@ -3606,6 +4112,7 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
                 min_score: None,
                 limit: Some(10),
                 background: false,
+                fallback_llm: false,
             },
             sub_job_id,
         )
@@ -5315,6 +5822,8 @@ async fn auto_grab_subtitles_with_job(
             downloaded: 0,
             skipped: 0,
             failed: 0,
+            queued_llm_count: 0,
+            llm_queue_job_id: None,
             items: vec![],
         });
     }
@@ -5365,6 +5874,8 @@ async fn execute_auto_grab_subtitles(
     let mut downloaded = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut llm_fallback_media: Vec<(MediaItem, PathBuf)> = Vec::new();
+    let fallback_llm = input.fallback_llm;
 
     for (idx, media) in targets.into_iter().enumerate() {
         let step_num = idx + 1;
@@ -5441,7 +5952,7 @@ async fn execute_auto_grab_subtitles(
 
         // TV Series / Anime: Season-pack unpack + per-episode fallback
         if media.media_type == "tv" && local_path.is_dir() {
-            let tv_res = auto_grab_tv_series_subtitles(
+            let mut tv_res = auto_grab_tv_series_subtitles(
                 &state,
                 &settings,
                 &media,
@@ -5458,6 +5969,23 @@ async fn execute_auto_grab_subtitles(
                 "downloaded" => downloaded += 1,
                 "failed" => failed += 1,
                 _ => skipped += 1,
+            }
+            if fallback_llm {
+                let dir_check = local_path.clone();
+                let remaining = tokio::task::spawn_blocking(move || {
+                    scan_series_episodes(&dir_check)
+                        .into_iter()
+                        .filter(|e| !e.has_chinese_sub)
+                        .count()
+                })
+                .await
+                .unwrap_or(0);
+                if remaining > 0 {
+                    tv_res
+                        .message
+                        .push_str(&format!("；剩余 {remaining} 集已加入 LLM 英文兜底翻译队列"));
+                    llm_fallback_media.push((media.clone(), local_path.clone()));
+                }
             }
             items.push(tv_res);
             continue;
@@ -5665,7 +6193,11 @@ async fn execute_auto_grab_subtitles(
 
         if race_pool.is_empty() {
             skipped += 1;
-            let msg = skip_reason.unwrap_or_else(|| "未找到满足条件的候选字幕".to_string());
+            let mut msg = skip_reason.unwrap_or_else(|| "未找到满足条件的候选字幕".to_string());
+            if fallback_llm {
+                msg.push_str("；已加入 LLM 英文兜底翻译队列");
+                llm_fallback_media.push((media.clone(), local_path.clone()));
+            }
             if let Some(jid) = job_id {
                 let _ = state
                     .db
@@ -5840,11 +6372,15 @@ async fn execute_auto_grab_subtitles(
         let Some((candidate, ext, mut sub_bytes, timing_verdict)) = chosen_download else {
             if !timing_reject_notes.is_empty() {
                 skipped += 1;
-                let msg = format!(
+                let mut msg = format!(
                     "全部 {} 个候选均未通过时间轴校验（已拦截错版本）：{}",
                     timing_reject_notes.len(),
                     timing_reject_notes[0]
                 );
+                if fallback_llm {
+                    msg.push_str("；已加入 LLM 英文兜底翻译队列");
+                    llm_fallback_media.push((media.clone(), local_path.clone()));
+                }
                 if let Some(jid) = job_id {
                     let _ = state
                         .db
@@ -5868,6 +6404,11 @@ async fn execute_auto_grab_subtitles(
             } else {
                 failed += 1;
                 let err_msg = last_dl_err.unwrap_or_else(|| "下载字幕失败".to_string());
+                let mut msg = format!("下载失败：{err_msg}");
+                if fallback_llm {
+                    msg.push_str("；已加入 LLM 英文兜底翻译队列");
+                    llm_fallback_media.push((media.clone(), local_path.clone()));
+                }
                 if let Some(jid) = job_id {
                     let _ = state
                         .db
@@ -5886,7 +6427,7 @@ async fn execute_auto_grab_subtitles(
                     provider: None,
                     score: top_score,
                     saved_path: None,
-                    message: format!("下载失败：{err_msg}"),
+                    message: msg,
                 });
             }
             continue;
@@ -5992,19 +6533,44 @@ async fn execute_auto_grab_subtitles(
         }
     }
 
+    let mut queued_llm_count = 0usize;
+    let mut llm_queue_job_id: Option<i64> = None;
+    if fallback_llm
+        && !llm_fallback_media.is_empty()
+        && !settings.subtitles.llm_base_url.trim().is_empty()
+        && !settings.subtitles.llm_model.trim().is_empty()
+    {
+        queued_llm_count = llm_fallback_media.len();
+        llm_queue_job_id = launch_llm_fallback_queue_job(
+            state.clone(),
+            settings.clone(),
+            llm_fallback_media,
+        )
+        .await;
+    }
+
     if downloaded > 0 && settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
         let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
         let _ = jf.refresh_library().await;
     }
 
     if let Some(jid) = job_id {
+        let llm_note = if queued_llm_count > 0 {
+            format!(
+                " · 已启动 LLM 兜底队列（{} 部，任务 #{}）",
+                queued_llm_count,
+                llm_queue_job_id.unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
         let _ = state
             .db
             .finish_job(
                 jid,
                 "completed",
                 Some(&format!(
-                    "检查 {} 部：下载 {} / 跳过 {} / 失败 {}",
+                    "检查 {} 部：下载 {} / 跳过 {} / 失败 {}{llm_note}",
                     items.len(),
                     downloaded,
                     skipped,
@@ -6023,8 +6589,245 @@ async fn execute_auto_grab_subtitles(
         downloaded,
         skipped,
         failed,
+        queued_llm_count,
+        llm_queue_job_id,
         items,
     })
+}
+
+/// Launches a single sequential background job that translates remaining missing-Chinese movies
+/// or TV episodes using our 3-tier pipeline (local EN -> embedded text track -> online EN + timing check -> LLM ASS).
+async fn launch_llm_fallback_queue_job(
+    state: AppState,
+    settings: AppSettings,
+    queue: Vec<(MediaItem, PathBuf)>,
+) -> Option<i64> {
+    let total_media = queue.len();
+    let title = if total_media == 1 {
+        format!("LLM 英文兜底翻译：{}", queue[0].0.title)
+    } else {
+        format!("LLM 英文兜底翻译队列（{total_media} 部）")
+    };
+
+    let job_id = state.db.start_job("subtitle", &title).await.ok();
+    let state_bg = state.clone();
+    let child_pid = Arc::new(AtomicU32::new(0));
+    let child_pid_bg = child_pid.clone();
+
+    let handle = tokio::spawn(async move {
+        // Expand into concrete (MediaItem, local_root, video_path, season, episode, display_label) units
+        let mut units: Vec<(MediaItem, PathBuf, PathBuf, Option<i32>, Option<i32>, String)> =
+            Vec::new();
+        for (media, local_path) in queue {
+            if media.media_type == "tv" && local_path.is_dir() {
+                let dir_scan = local_path.clone();
+                let missing_eps = tokio::task::spawn_blocking(move || {
+                    scan_series_episodes(&dir_scan)
+                        .into_iter()
+                        .filter(|e| !e.has_chinese_sub)
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                for ep in missing_eps {
+                    let lbl = format!("《{}》S{:02}E{:02}", media.title, ep.season, ep.episode);
+                    units.push((
+                        media.clone(),
+                        local_path.clone(),
+                        ep.path,
+                        Some(ep.season),
+                        Some(ep.episode),
+                        lbl,
+                    ));
+                }
+            } else {
+                let vp = if local_path.is_file() {
+                    Some(local_path.clone())
+                } else {
+                    find_video_in_dir(&local_path, None)
+                };
+                if let Some(video_path) = vp {
+                    let lbl = format!("《{}》", media.title);
+                    units.push((media, local_path, video_path, None, None, lbl));
+                }
+            }
+        }
+
+        if units.is_empty() {
+            if let Some(jid) = job_id {
+                let _ = state_bg
+                    .db
+                    .finish_job(jid, "completed", Some("队列中所有分集已覆盖中文字幕，无需翻译"), None)
+                    .await;
+                state_bg.jobs.unregister(jid);
+            }
+            return;
+        }
+
+        let total_units = units.len();
+        if let Some(jid) = job_id {
+            let _ = state_bg
+                .db
+                .update_job_step(
+                    jid,
+                    0.02,
+                    &format!("已排入 {total_units} 个缺字视频（串行翻译，自动断点缓存）"),
+                    &format!("LLM 英文兜底翻译队列启动：共 {total_units} 个视频待处理"),
+                )
+                .await;
+        }
+
+        let mut succeeded = 0usize;
+        let mut failed_notes: Vec<String> = Vec::new();
+
+        for (idx, (media, local_root, video_path, season, episode, lbl)) in
+            units.into_iter().enumerate()
+        {
+            if let Err(cooldown_msg) = llm_guard::check_available(&settings.subtitles) {
+                let msg = format!(
+                    "已完成 {succeeded}/{total_units}，{cooldown_msg}；所有已完成分集与断点已保留，冷却后可重新发起兜底"
+                );
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "failed", None, Some(&msg))
+                        .await;
+                    state_bg.jobs.unregister(jid);
+                }
+                return;
+            }
+
+            let pct_base = (idx as f64) / (total_units.max(1) as f64);
+            let pct_span = 1.0 / (total_units.max(1) as f64);
+            let prefix = format!("[{lbl} {}/{total_units}] ", idx + 1);
+
+            match translate_single_video_to_ass(
+                &state_bg,
+                &settings,
+                &media,
+                &video_path,
+                season,
+                episode,
+                &prefix,
+                pct_base,
+                pct_span,
+                job_id,
+                &child_pid_bg,
+            )
+            .await
+            {
+                Ok((dest, cue_count)) => {
+                    succeeded += 1;
+                    if media.media_type == "tv" && local_root.is_dir() {
+                        recompute_series_subtitle_status(
+                            &state_bg.db,
+                            media.id,
+                            &local_root,
+                            Some("LLM 双语兜底"),
+                        )
+                        .await;
+                    } else {
+                        let _ = sqlx::query(
+                            "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
+                        )
+                        .bind(media.id)
+                        .execute(state_bg.db.pool())
+                        .await;
+                    }
+                    if let Some(jid) = job_id {
+                        let _ = state_bg
+                            .db
+                            .update_job_step(
+                                jid,
+                                pct_base + pct_span,
+                                &format!("{prefix}完成（{cue_count} 条对白）"),
+                                &format!("{prefix}✓ 已保存 {}（{cue_count} 条）", dest.display()),
+                            )
+                            .await;
+                    }
+                }
+                Err(err_msg) => {
+                    if llm_guard::is_tripped(&settings.subtitles) {
+                        let msg = format!(
+                            "已完成 {succeeded}/{total_units}，{err_msg}（已保留断点，冷却后重试即可续翻）"
+                        );
+                        if let Some(jid) = job_id {
+                            let _ = state_bg
+                                .db
+                                .finish_job(jid, "failed", None, Some(&msg))
+                                .await;
+                            state_bg.jobs.unregister(jid);
+                        }
+                        return;
+                    }
+                    failed_notes.push(format!("{lbl}: {err_msg}"));
+                    if let Some(jid) = job_id {
+                        let _ = state_bg
+                            .db
+                            .update_job_step(
+                                jid,
+                                pct_base + pct_span,
+                                &format!("{prefix}跳过失败项，继续下一项..."),
+                                &format!("{prefix}✗ {err_msg}"),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
+        if succeeded > 0
+            && settings.jellyfin.auto_refresh
+            && !settings.jellyfin.url.trim().is_empty()
+        {
+            let jf = JellyfinClient::new(state_bg.http.clone(), settings.jellyfin);
+            let _ = jf.refresh_library().await;
+        }
+
+        if let Some(jid) = job_id {
+            if failed_notes.is_empty() {
+                let _ = state_bg
+                    .db
+                    .finish_job(
+                        jid,
+                        "completed",
+                        Some(&format!("LLM 兜底翻译队列完成：成功 {succeeded}/{total_units} 个视频")),
+                        None,
+                    )
+                    .await;
+            } else if succeeded > 0 {
+                let _ = state_bg
+                    .db
+                    .finish_job(
+                        jid,
+                        "completed",
+                        Some(&format!(
+                            "LLM 兜底完成：成功 {succeeded}/{total_units}，跳过 {} 项（{}）",
+                            failed_notes.len(),
+                            failed_notes[0]
+                        )),
+                        None,
+                    )
+                    .await;
+            } else {
+                let _ = state_bg
+                    .db
+                    .finish_job(
+                        jid,
+                        "failed",
+                        None,
+                        Some(&format!("队列全部失败：{}", failed_notes[0])),
+                    )
+                    .await;
+            }
+            state_bg.jobs.unregister(jid);
+        }
+    });
+
+    if let Some(jid) = job_id {
+        state.jobs.register(jid, handle.abort_handle(), child_pid);
+    }
+    job_id
 }
 
 async fn download_candidate_bytes(
@@ -7727,4 +8530,60 @@ fn find_video_in_dir(dir: &std::path::Path, episode: Option<i32>) -> Option<Path
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(rel: &str, size_mb: u64, kind: &str) -> DiskFileEntry {
+        DiskFileEntry {
+            relative_path: rel.to_string(),
+            size_bytes: size_mb * 1_000_000,
+            kind: kind.to_string(),
+            is_primary: false,
+        }
+    }
+
+    #[test]
+    fn detects_same_folder_and_quality_subfolder_duplicates_without_arc_false_positives() {
+        let root = std::path::Path::new("/tmp/test-series");
+
+        // 1. Same-folder duplicate (Saint Cecilia: 1.45 GB 1080p MKV vs 384 MB MP4 with sub)
+        let files_sc = vec![
+            mk_entry("Season 1/Shiro Seijo to Kuro Bokushi S01E01.mkv", 1456, "video"),
+            mk_entry("Season 1/白聖女與黑牧師 S01E01.mp4", 384, "video"),
+            mk_entry("Season 1/白聖女與黑牧師 S01E01.zh.hi.srt", 1, "subtitle"),
+        ];
+        let groups_sc = detect_duplicate_video_groups("tv", root, &files_sc);
+        assert_eq!(groups_sc.len(), 1);
+        assert_eq!(groups_sc[0].label, "S01E01");
+        assert!(groups_sc[0].candidates[0].recommended_keep);
+        assert!(groups_sc[0].candidates[0].relative_path.ends_with(".mkv"));
+        assert!(!groups_sc[0].candidates[1].recommended_keep);
+        assert!(groups_sc[0].candidates[1].has_chinese_sub);
+
+        // 2. Quality subfolder duplicate (Berserk BDRip 1080p vs DVDRip 480p WMV)
+        let files_bk = vec![
+            mk_entry("BDRip.1440x1080.RAW.U2/Season 1/Berserk - S01E01 HDTV-1080p.mkv", 1347, "video"),
+            mk_entry("DVDRip.WMV.640x480.RAW.U2/[アニメ] 剣風伝奇ベルセルク 第01話 (DVD 640x480 WMV9).wmv", 274, "video"),
+        ];
+        let groups_bk = detect_duplicate_video_groups("tv", root, &files_bk);
+        assert_eq!(groups_bk.len(), 1);
+        assert!(groups_bk[0].candidates[0].relative_path.contains("BDRip"));
+
+        // 3. Monogatari distinct story arc folders MUST NOT collide
+        let files_mono = vec![
+            mk_entry("4.猫物语（白）/Nekomonogatari - 01.mkv", 1300, "video"),
+            mk_entry("5.倾物语/Kabukimonogatari - 01.mkv", 1275, "video"),
+        ];
+        assert!(detect_duplicate_video_groups("tv", root, &files_mono).is_empty());
+
+        // 4. Steins;Gate 23 vs 23 β MUST NOT collide
+        let files_sg = vec![
+            mk_entry("[ReinForce] Steins;Gate - 23 (BD 1920x1080).mkv", 1975, "video"),
+            mk_entry("[ReinForce] Steins;Gate - 23 β (BDRip 1920x1080).mkv", 1720, "video"),
+        ];
+        assert!(detect_duplicate_video_groups("tv", root, &files_sg).is_empty());
+    }
 }
