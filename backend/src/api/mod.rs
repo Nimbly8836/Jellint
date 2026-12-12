@@ -2570,9 +2570,10 @@ async fn cleanup_media_files(
 }
 
 fn collect_disk_entries(inspect_dir: &std::path::Path, primary: &std::path::Path) -> Vec<DiskFileEntry> {
-    let mut entries = Vec::new();
+    let mut videos = Vec::new();
+    let mut non_videos = Vec::new();
     if !inspect_dir.is_dir() {
-        return entries;
+        return videos;
     }
     let mut stack = vec![inspect_dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -2582,7 +2583,7 @@ fn collect_disk_entries(inspect_dir: &std::path::Path, primary: &std::path::Path
         for item in rd.flatten() {
             let p = item.path();
             if p.is_dir() {
-                if !primary.is_file() && entries.len() < 400 {
+                if !primary.is_file() {
                     stack.push(p);
                 }
             } else if p.is_file() {
@@ -2593,27 +2594,35 @@ fn collect_disk_entries(inspect_dir: &std::path::Path, primary: &std::path::Path
                     .replace('\\', "/");
                 let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
                 let lower = rel.to_lowercase();
-                let kind = if is_video_file(&p) {
-                    "video"
-                } else if [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
-                    .iter()
-                    .any(|ext| lower.ends_with(ext))
-                {
-                    "subtitle"
-                } else {
-                    "other"
-                };
-                entries.push(DiskFileEntry {
-                    relative_path: rel,
-                    size_bytes,
-                    kind: kind.to_string(),
-                    is_primary: p == primary,
-                });
+                if is_video_file(&p) {
+                    videos.push(DiskFileEntry {
+                        relative_path: rel,
+                        size_bytes,
+                        kind: "video".to_string(),
+                        is_primary: p == primary,
+                    });
+                } else if non_videos.len() < 600 {
+                    let kind = if [".ass", ".srt", ".ssa", ".vtt", ".sub", ".idx"]
+                        .iter()
+                        .any(|ext| lower.ends_with(ext))
+                    {
+                        "subtitle"
+                    } else {
+                        "other"
+                    };
+                    non_videos.push(DiskFileEntry {
+                        relative_path: rel,
+                        size_bytes,
+                        kind: kind.to_string(),
+                        is_primary: p == primary,
+                    });
+                }
             }
         }
     }
-    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    entries
+    videos.extend(non_videos);
+    videos.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    videos
 }
 
 fn is_quality_or_season_folder(folder: &str) -> bool {
@@ -8311,6 +8320,23 @@ struct EpisodeVideoEntry {
     has_llm_sub: bool,
 }
 
+fn subtitle_file_has_chinese_content(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(24 * 1024);
+    if file.take(24 * 1024).read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return false;
+    }
+    let text = decode_subtitle_bytes(&buf);
+    text.chars()
+        .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .take(10)
+        .count()
+        >= 10
+}
+
 fn video_sidecar_chinese_status(video_path: &std::path::Path) -> (bool, bool) {
     let Some(parent) = video_path.parent() else {
         return (false, false);
@@ -8324,6 +8350,7 @@ fn video_sidecar_chinese_status(video_path: &std::path::Path) -> (bool, bool) {
     };
     let mut has_zh = false;
     let mut has_llm = false;
+    let mut untagged_candidates: Vec<PathBuf> = Vec::new();
 
     for entry in entries.flatten() {
         let p = entry.path();
@@ -8365,6 +8392,28 @@ fn video_sidecar_chinese_status(video_path: &std::path::Path) -> (bool, bool) {
             || tail.contains("中")
         {
             has_zh = true;
+        } else {
+            let explicitly_non_zh = tail.contains(".en.")
+                || tail.contains(".eng.")
+                || tail.contains(".english.")
+                || tail.contains(".jpn.")
+                || tail.contains(".ja.")
+                || tail.contains(".ita.")
+                || tail.contains(".fre.")
+                || tail.contains(".spa.")
+                || tail.contains(".rus.")
+                || tail.contains(".kor.");
+            if !explicitly_non_zh && untagged_candidates.len() < 4 {
+                untagged_candidates.push(p);
+            }
+        }
+    }
+    if !has_zh {
+        for p in untagged_candidates {
+            if subtitle_file_has_chinese_content(&p) {
+                has_zh = true;
+                break;
+            }
         }
     }
     (has_zh, has_llm)

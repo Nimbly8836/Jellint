@@ -584,6 +584,8 @@ pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>)
     static RE_1X02: OnceLock<Regex> = OnceLock::new();
     static RE_EP_ONLY: OnceLock<Regex> = OnceLock::new();
     static RE_LEADING_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_OF_TOTAL: OnceLock<Regex> = OnceLock::new();
+    static RE_TRAILING_NUM: OnceLock<Regex> = OnceLock::new();
     static RE_SEASON_DIR: OnceLock<Regex> = OnceLock::new();
 
     let normalized_path = name.replace('\\', "/");
@@ -626,6 +628,32 @@ pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>)
     if episode.is_none() {
         let re = RE_LEADING_NUM
             .get_or_init(|| Regex::new(r"^\s*(\d{1,3})(?:[.\s\-]|$)").unwrap());
+        if let Some(caps) = re.captures(&clean_base) {
+            let n: Option<i32> = caps[1].parse().ok();
+            if matches!(n, Some(v) if (1..=999).contains(&v) && !matches!(v, 264 | 265 | 480 | 720))
+            {
+                episode = n;
+            }
+        }
+    }
+
+    // Try `[01 of 03]` style OVA numbering
+    if episode.is_none() {
+        let re = RE_OF_TOTAL
+            .get_or_init(|| Regex::new(r"(?i)\[(\d{1,3})\s+of\s+\d{1,3}\]").unwrap());
+        if let Some(caps) = re.captures(&clean_base) {
+            let n: Option<i32> = caps[1].parse().ok();
+            if matches!(n, Some(v) if (1..=999).contains(&v)) {
+                episode = n;
+            }
+        }
+    }
+
+    // Try trailing episode number before extension like `Cowboy Bebop 01.mkv`, `死亡笔记-1.mkv`, `Interlude-OVA-01.mkv`
+    if episode.is_none() {
+        let re = RE_TRAILING_NUM.get_or_init(|| {
+            Regex::new(r"(?i)[\s\-](\d{1,3})\.(?:mkv|mp4|avi|wmv|m4v|ts|ass|ssa|srt|vtt)$").unwrap()
+        });
         if let Some(caps) = re.captures(&clean_base) {
             let n: Option<i32> = caps[1].parse().ok();
             if matches!(n, Some(v) if (1..=999).contains(&v) && !matches!(v, 264 | 265 | 480 | 720))
@@ -2426,6 +2454,18 @@ mod tests {
         );
         assert_eq!(
             parse_episode_key_from_filename("EP02.chs.srt"),
+            (None, Some(2))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("Cowboy Bebop 01.mkv"),
+            (None, Some(1))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("死亡笔记-12.mkv"),
+            (None, Some(12))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("Interlude OVA [02 of 03] [DVDRip].mkv"),
             (None, Some(2))
         );
 
