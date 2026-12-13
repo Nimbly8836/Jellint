@@ -2425,6 +2425,89 @@ pub fn save_cached_cues(cache_path: &Path, cues: &[DialogueCue]) -> AppResult<()
     Ok(())
 }
 
+fn is_non_dialogue_subtitle_stream(s: &FfprobeStream) -> bool {
+    if s.disposition.get("forced").copied().unwrap_or(0) != 0
+        || s.disposition.get("comment").copied().unwrap_or(0) != 0
+        || s.disposition.get("lyrics").copied().unwrap_or(0) != 0
+    {
+        return true;
+    }
+    let title = s
+        .tags
+        .get("title")
+        .map(|v| v.to_lowercase())
+        .unwrap_or_default();
+    title.contains("forced")
+        || title.contains("signs")
+        || title.contains("songs")
+        || title.contains("commentary")
+        || title.contains("karaoke")
+        || title.contains("特效")
+        || title.contains("注释")
+}
+
+fn stream_frame_count(s: &FfprobeStream) -> i64 {
+    s.tags
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("NUMBER_OF_FRAMES") || k.starts_with("NUMBER_OF_FRAMES-"))
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+        .unwrap_or(-1)
+}
+
+fn select_best_embedded_text_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStream> {
+    streams
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.codec_name.as_deref().unwrap_or(""),
+                "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "mov_text"
+            )
+        })
+        .filter(|s| !is_non_dialogue_subtitle_stream(s))
+        .filter(|s| {
+            let frames = stream_frame_count(s);
+            frames < 0 || frames >= 40
+        })
+        .max_by_key(|s| {
+            let lang = s
+                .tags
+                .get("language")
+                .map(|v| v.to_lowercase())
+                .unwrap_or_default();
+            let lang_score = if lang == "eng" || lang == "en" {
+                30i64
+            } else if lang == "jpn" || lang == "ja" {
+                25
+            } else if lang.is_empty() || lang == "und" {
+                15
+            } else {
+                10
+            };
+            let frames = stream_frame_count(s);
+            let full_track_bonus = if frames >= 200 { 2i64 } else if frames >= 40 { 1 } else { 0 };
+            let is_default = s.disposition.get("default").copied().unwrap_or(0);
+            let title = s
+                .tags
+                .get("title")
+                .map(|v| v.to_lowercase())
+                .unwrap_or_default();
+            let blu_bonus = if title.contains("blu") || title.contains("bd") {
+                2i64
+            } else {
+                0
+            };
+            // Prefer language match, full dialogue track over sparse track, default, Blu-ray, earlier stream
+            (
+                lang_score,
+                full_track_bonus,
+                is_default,
+                blu_bonus,
+                frames.min(10_000),
+                -(s.index as i64),
+            )
+        })
+}
+
 /// Extracts the best embedded text subtitle track (preferring English/Japanese) as ASS via ffmpeg,
 /// then cleans anime signs/karaoke/vector drawings ready for LLM translation.
 /// Optionally records the spawned `ffmpeg` PID in `pid_slot` so job cancellation can kill it immediately.
@@ -2453,48 +2536,12 @@ pub fn extract_embedded_text_cues_with_pid(
     }
 
     let parsed: FfprobeOutput = serde_json::from_slice(&probe.stdout)?;
-    let text_stream = parsed
-        .streams
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.codec_name.as_deref().unwrap_or(""),
-                "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "mov_text"
-            )
-        })
-        .max_by_key(|s| {
-            let lang = s
-                .tags
-                .get("language")
-                .map(|v| v.to_lowercase())
-                .unwrap_or_default();
-            let lang_score = if lang == "eng" || lang == "en" {
-                30i64
-            } else if lang == "jpn" || lang == "ja" {
-                25
-            } else {
-                10
-            };
-            let is_default = s.disposition.get("default").copied().unwrap_or(0);
-            let title = s
-                .tags
-                .get("title")
-                .map(|v| v.to_lowercase())
-                .unwrap_or_default();
-            let blu_bonus = if title.contains("blu") || title.contains("bd") {
-                2i64
-            } else {
-                0
-            };
-            // Prefer language match, then default track, then Blu-ray, then earlier stream index
-            (lang_score, is_default, blu_bonus, -(s.index as i64))
-        })
-        .ok_or_else(|| {
-            AppError::BadRequest(
-                "未在视频中找到可提取的文本内封字幕轨（仅支持 ASS/SRT，不支持 PGS 图形字幕）"
-                    .to_string(),
-            )
-        })?;
+    let text_stream = select_best_embedded_text_stream(&parsed.streams).ok_or_else(|| {
+        AppError::BadRequest(
+            "未在视频中找到可提取的完整文本内封字幕轨（已自动跳过 Forced/特效轨与 PGS 图形字幕）"
+                .to_string(),
+        )
+    })?;
 
     let map_arg = format!("0:{}", text_stream.index);
     let child = Command::new("ffmpeg")
@@ -2528,10 +2575,11 @@ pub fn extract_embedded_text_cues_with_pid(
 
     let ass_text = String::from_utf8_lossy(&extract.stdout);
     let cues = clean_ass_dialogues(&ass_text);
-    if cues.is_empty() {
-        return Err(AppError::BadRequest(
-            "提取出的内封字幕清洗后没有有效对白行".to_string(),
-        ));
+    if cues.len() < 30 {
+        return Err(AppError::BadRequest(format!(
+            "提取出的内封字幕有效对白过少（仅 {} 条，疑似 Forced/特效字幕轨），已跳过",
+            cues.len()
+        )));
     }
     Ok(cues)
 }
@@ -2946,5 +2994,43 @@ mod tests {
         // When prefer_english = true, .eng.srt scores higher than .chs.ass
         let en_all = extract_all_subtitles(&raw, "Chernobyl.S01.zip", true).unwrap();
         assert!(en_all[0].filename.ends_with(".eng.srt"));
+    }
+
+    #[test]
+    fn embedded_stream_selector_skips_forced_default_track_and_picks_full_dialogue() {
+        let mut forced_tags = std::collections::HashMap::new();
+        forced_tags.insert("language".into(), "ita".into());
+        forced_tags.insert("title".into(), "Forced".into());
+        forced_tags.insert("NUMBER_OF_FRAMES".into(), "23".into());
+        let mut forced_disp = std::collections::HashMap::new();
+        forced_disp.insert("default".into(), 1);
+
+        let mut full_tags = std::collections::HashMap::new();
+        full_tags.insert("language".into(), "ita".into());
+        full_tags.insert("NUMBER_OF_FRAMES".into(), "1294".into());
+
+        let streams = vec![
+            FfprobeStream {
+                index: 5,
+                codec_name: Some("hdmv_pgs_subtitle".into()),
+                disposition: std::collections::HashMap::new(),
+                tags: std::collections::HashMap::new(),
+            },
+            FfprobeStream {
+                index: 6,
+                codec_name: Some("subrip".into()),
+                disposition: std::collections::HashMap::new(),
+                tags: full_tags,
+            },
+            FfprobeStream {
+                index: 7,
+                codec_name: Some("subrip".into()),
+                disposition: forced_disp,
+                tags: forced_tags,
+            },
+        ];
+
+        let picked = select_best_embedded_text_stream(&streams).unwrap();
+        assert_eq!(picked.index, 6, "must skip Forced default track #7 and pick full track #6");
     }
 }
