@@ -8990,9 +8990,10 @@ async fn fetch_online_english_cues(
     };
 
     let mut last_err = String::new();
-    for cand in candidates.into_iter().take(4) {
+    for cand in candidates.into_iter().take(6) {
         let dl_bytes = match cand.provider.as_str() {
             "opensubtitles" => opensub.download(&cand).await,
+            "opensubtitles_v3" => opensub_pub.download(&cand).await,
             "subdl" => subdl.download(&cand).await,
             "tsukihime" => tsukihime.download(&cand).await,
             "animetosho" => tosho.download(&cand).await,
@@ -9205,6 +9206,93 @@ fn video_sidecar_chinese_status(video_path: &std::path::Path) -> (bool, bool) {
     (has_zh, has_llm)
 }
 
+/// Cached `ffprobe` check for embedded Chinese subtitle streams (SRT/ASS/PGS/VobSub) so
+/// series with embedded Chinese tracks (e.g. AOKANA, Monogatari, Moonshine) are accurately
+/// recognized as covered instead of being falsely flagged as missing subtitles.
+fn video_has_embedded_chinese_sub(video_path: &std::path::Path) -> bool {
+    static EMB_CACHE: std::sync::OnceLock<Mutex<HashMap<(String, u64, u64), bool>>> =
+        std::sync::OnceLock::new();
+
+    let ext = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mkv" | "mp4" | "m4v" | "ts" | "m2ts") {
+        return false;
+    }
+
+    let meta_key = std::fs::metadata(video_path).ok().map(|m| {
+        let secs = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (video_path.to_string_lossy().into_owned(), m.len(), secs)
+    });
+
+    let cache = EMB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(ref key) = meta_key {
+        if let Ok(guard) = cache.lock() {
+            if let Some(&hit) = guard.get(key) {
+                return hit;
+            }
+        }
+    }
+
+    let has_zh = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-select_streams",
+            "s",
+        ])
+        .arg(video_path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v.get("streams").and_then(|s| s.as_array()).cloned())
+        .map(|streams| {
+            streams.iter().any(|st| {
+                let tags = st.get("tags");
+                let lang = tags
+                    .and_then(|t| t.get("language"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let title = tags
+                    .and_then(|t| t.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                matches!(lang.as_str(), "chi" | "zho" | "zh" | "chs" | "cht" | "cmn")
+                    || lang.starts_with("zh-")
+                    || lang.starts_with("zh_")
+                    || title.contains("chinese")
+                    || title.contains("chs")
+                    || title.contains("cht")
+                    || title.contains("简")
+                    || title.contains("繁")
+                    || title.contains("中文")
+                    || title.contains("国语")
+                    || title.contains("國語")
+            })
+        })
+        .unwrap_or(false);
+
+    if let Some(key) = meta_key {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, has_zh);
+        }
+    }
+    has_zh
+}
+
 fn scan_series_episodes(series_dir: &std::path::Path) -> Vec<EpisodeVideoEntry> {
     let videos = collect_all_videos(series_dir);
     let mut out = Vec::new();
@@ -9221,7 +9309,10 @@ fn scan_series_episodes(series_dir: &std::path::Path) -> Vec<EpisodeVideoEntry> 
         let season = parsed_s
             .or_else(|| infer_season_from_path(&path).map(|v| v as i32))
             .unwrap_or(1);
-        let (has_chinese_sub, has_llm_sub) = video_sidecar_chinese_status(&path);
+        let (mut has_chinese_sub, has_llm_sub) = video_sidecar_chinese_status(&path);
+        if !has_chinese_sub && video_has_embedded_chinese_sub(&path) {
+            has_chinese_sub = true;
+        }
         out.push(EpisodeVideoEntry {
             path,
             relative_path,

@@ -141,8 +141,32 @@ fn format_ass_ts(secs: f64) -> String {
     format!("{h}:{m:02}:{s:02}.{cs:02}")
 }
 
+fn is_sdh_only_line(text: &str) -> bool {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut in_brace = false;
+    let mut in_angle = false;
+    for ch in text.chars() {
+        match ch {
+            '{' => in_brace = true,
+            '}' => in_brace = false,
+            '<' => in_angle = true,
+            '>' => in_angle = false,
+            _ if !in_brace && !in_angle => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    let s = cleaned.trim();
+    if s.is_empty() {
+        return true;
+    }
+    if s.contains('♪') || s.contains('♫') {
+        return true;
+    }
+    (s.starts_with('[') && s.ends_with(']')) || (s.starts_with('(') && s.ends_with(')'))
+}
+
 /// Parses `.srt` or `.ass`/`.ssa` dialogue time intervals `(start_secs, end_secs)`.
-/// Filters out comments, empty lines, and cues > 20 seconds (usually signs/credits/watermarks).
+/// Filters out comments, empty lines, pure SDH sound-effect annotations, and cues > 20 seconds.
 pub fn parse_subtitle_intervals(text: &str) -> Vec<(f64, f64)> {
     let cleaned = text.trim_start_matches('\u{feff}');
     let mut intervals = Vec::new();
@@ -160,7 +184,7 @@ pub fn parse_subtitle_intervals(text: &str) -> Vec<(f64, f64)> {
             // caps[10] starts with ",Style,Name,MarginL,MarginR,MarginV,Effect,Text" -> Text is field #7
             let text_part = rest.splitn(8, ',').nth(7).unwrap_or("");
             let plain = re_ass_tags().replace_all(text_part, "");
-            if !plain.trim().is_empty() && end > start && (end - start) <= 20.0 && start >= 0.0 {
+            if !is_sdh_only_line(&plain) && end > start && (end - start) <= 20.0 && start >= 0.0 {
                 intervals.push((start, end));
             }
         }
@@ -172,15 +196,15 @@ pub fn parse_subtitle_intervals(text: &str) -> Vec<(f64, f64)> {
             if let Some(caps) = re_srt_timing().captures(trimmed) {
                 let start = parse_hms_ms(&caps[1], &caps[2], &caps[3], &caps[4]);
                 let end = parse_hms_ms(&caps[5], &caps[6], &caps[7], &caps[8]);
-                let mut has_text = false;
+                let mut has_speech = false;
                 i += 1;
                 while i < lines.len() && !lines[i].trim().is_empty() {
-                    if !lines[i].trim().is_empty() {
-                        has_text = true;
+                    if !is_sdh_only_line(lines[i]) {
+                        has_speech = true;
                     }
                     i += 1;
                 }
-                if has_text && end > start && (end - start) <= 20.0 && start >= 0.0 {
+                if has_speech && end > start && (end - start) <= 20.0 && start >= 0.0 {
                     intervals.push((start, end));
                 }
             } else {
@@ -1098,6 +1122,7 @@ fn evaluate_rate(
     let mut window_scores = Vec::with_capacity(rows.len());
     let mut window_zs = Vec::with_capacity(rows.len());
     let mut supported = Vec::with_capacity(rows.len());
+    let mut tight_supported = Vec::with_capacity(rows.len());
     let mut conflicting = Vec::with_capacity(rows.len());
 
     for row in &rows {
@@ -1152,10 +1177,12 @@ fn evaluate_rate(
         let far_z = (far_max - far_mean) / far_std;
 
         let strict_ok = w_score >= 0.15 && (local_offset - best_offset).abs() <= 1.5;
+        let tight_ok = w_score >= 0.20 && (local_offset - best_offset).abs() <= 1.5;
         let strong_at_global = w_score >= 0.25 && near_z >= 1.8;
         let local_peak_ok = w_score >= 0.18 && near_z >= 2.5 && near_score >= far_max - 0.08;
         let ok = strict_ok || strong_at_global || local_peak_ok;
         supported.push(ok);
+        tight_supported.push(tight_ok);
         conflicting.push(!ok && far_max >= 0.35 && far_z >= 4.5);
 
         window_offsets.push((local_offset * 10.0).round() / 10.0);
@@ -1185,11 +1212,21 @@ fn evaluate_rate(
             .filter(|(_, &ok)| ok)
             .all(|(&s, _)| s >= 0.18)
         && supported_mean >= 0.25;
+    let has_conflict = conflicting.iter().any(|&c| c);
+    let tight_count = tight_supported.iter().filter(|&&b| b).count();
+    let tight_mean = window_scores
+        .iter()
+        .zip(&tight_supported)
+        .filter(|(_, &ok)| ok)
+        .map(|(&s, _)| s)
+        .sum::<f64>()
+        / (tight_count.max(1) as f64);
+
     // Handles quiet dramas, moody thrillers, and 24-minute anime episodes (3-4 dialogue windows + OP/ED edges)
     // where 1-2 windows overlap music/silence while >=2/3 of windows lock tightly with zero conflict.
     let majority_strong_ok = supported.len() >= 3
         && supported_count * 3 >= supported.len() * 2
-        && !conflicting.iter().any(|&c| c)
+        && !has_conflict
         && ((best_score >= 0.25 && peak_z >= 4.5 && supported_mean >= 0.26)
             || (best_score >= 0.20 && peak_z >= 5.5 && supported_mean >= 0.22));
     // Near-zero-offset exact match: avoids multiple-testing penalty across ±120s when the subtitle
@@ -1199,11 +1236,22 @@ fn evaluate_rate(
         && peak_z >= 3.2
         && supported_count >= 2
         && supported_count * 3 >= supported.len() * 2
-        && !conflicting.iter().any(|&c| c);
+        && !has_conflict;
+    // Independent argmax consensus cluster for 2.0 stereo mixes with loud music/ambience windows:
+    // the probability that >=3 independent windows all peak within ±1.5s across a 240s range with
+    // strong correlation and zero conflicting windows is < 10^-6.
+    let consensus_cluster_ok = !has_conflict
+        && ((tight_count >= 3 && tight_mean >= 0.28 && peak_z >= 4.0)
+            || (supported.len() <= 4
+                && tight_count >= 2
+                && best_offset.abs() <= 2.0
+                && tight_mean >= 0.24
+                && peak_z >= 3.2));
 
     let accepted = ((strong_peak || strong_corr)
         && (all_supported || interior_outlier_ok || majority_strong_ok))
-        || near_zero_sync_ok;
+        || near_zero_sync_ok
+        || consensus_cluster_ok;
 
     Some(RateEval {
         rate,
