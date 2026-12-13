@@ -19,7 +19,7 @@ use utoipa::ToSchema;
 
 use crate::error::{AppError, AppResult};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const HZ: usize = 10; // 100 ms bins
 const MAX_OFFSET_SECS: f64 = 120.0;
 const FRACTIONS_LONG: &[f64] = &[0.10, 0.23, 0.36, 0.50, 0.64, 0.77, 0.90];
@@ -845,6 +845,129 @@ pub async fn extract_or_load_reference(
         .unwrap_or((0, false));
 
     let sem = Arc::new(Semaphore::new(4));
+
+    // Priority 0: Embedded text subtitle track (ASS/SRT) as a zero-noise, 0.2s ground-truth
+    // timeline reference for non-Remux files (< 15 GB). Completely immune to BGM/jazz/action
+    // masking in 2.0 stereo mixes (works regardless of embedded subtitle language!).
+    if !is_large_remux {
+        let best_text_stream = probe
+            .streams
+            .iter()
+            .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
+            .filter(|s| {
+                matches!(
+                    s.codec_name.as_deref().unwrap_or(""),
+                    "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "mov_text"
+                )
+            })
+            .filter(|s| {
+                if s.disposition.get("forced").copied().unwrap_or(0) != 0
+                    || s.disposition.get("comment").copied().unwrap_or(0) != 0
+                {
+                    return false;
+                }
+                let title = s
+                    .tags
+                    .get("title")
+                    .map(|v| v.to_lowercase())
+                    .unwrap_or_default();
+                !(title.contains("forced")
+                    || title.contains("signs")
+                    || title.contains("songs")
+                    || title.contains("commentary")
+                    || title.contains("karaoke"))
+            })
+            .max_by_key(|s| {
+                let lang = s
+                    .tags
+                    .get("language")
+                    .map(|v| v.to_lowercase())
+                    .unwrap_or_default();
+                let lang_score = if matches!(lang.as_str(), "eng" | "en") {
+                    30i64
+                } else if matches!(lang.as_str(), "jpn" | "ja") {
+                    25
+                } else if matches!(lang.as_str(), "chi" | "zho" | "zh") {
+                    20
+                } else {
+                    15
+                };
+                let is_default = s.disposition.get("default").copied().unwrap_or(0);
+                (lang_score, is_default, -(s.index as i64))
+            });
+
+        if let Some(sub_stream) = best_text_stream {
+            let vpath = video_path.to_path_buf();
+            let s_idx = sub_stream.index;
+            let starts_c = starts.clone();
+            let extracted_wins = tokio::task::spawn_blocking(move || -> Option<Vec<Vec<f32>>> {
+                let out = Command::new("ffmpeg")
+                    .args(["-nostdin", "-v", "error", "-i"])
+                    .arg(&vpath)
+                    .args([
+                        "-vn",
+                        "-an",
+                        "-dn",
+                        "-map",
+                        &format!("0:{s_idx}"),
+                        "-f",
+                        "ass",
+                        "pipe:1",
+                    ])
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                let intervals = parse_subtitle_intervals(&text);
+                if intervals.len() < 40 {
+                    return None;
+                }
+                let width = (window_secs.round() as usize) * HZ;
+                let mut wins = Vec::with_capacity(starts_c.len());
+                for &st in &starts_c {
+                    let mut win = vec![0.0f32; width];
+                    for &(l, r) in &intervals {
+                        let li = ((l - st) * (HZ as f64)).round() as isize;
+                        let ri = ((r - st) * (HZ as f64)).round() as isize;
+                        let lo = li.clamp(0, width as isize) as usize;
+                        let hi = ri.clamp(0, width as isize) as usize;
+                        for slot in &mut win[lo..hi] {
+                            *slot = 1.0;
+                        }
+                    }
+                    wins.push(win);
+                }
+                Some(wins)
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(windows) = extracted_wins {
+                let informative = windows.iter().filter(|w| is_window_informative(w)).count();
+                if informative >= 3 {
+                    let reference = TimingReference {
+                        version: CACHE_VERSION,
+                        source: "embedded_text_sub".to_string(),
+                        duration_secs,
+                        window_secs,
+                        hz: HZ,
+                        audio_stream_index: audio_idx,
+                        use_center_channel: use_center,
+                        bitmap_stream_index: None,
+                        bitmap_codec: None,
+                        format_start_time,
+                        starts,
+                        windows,
+                    };
+                    save_reference_cache(&cache_path, &reference);
+                    return Ok(reference);
+                }
+            }
+        }
+    }
 
     // Priority 1: Parallel 5.1 center-channel / mono speech VAD via fast `ffmpeg -ss` keyframe seek
     // (15x faster than `ffprobe -read_intervals` on large MKV files over NFS!)
