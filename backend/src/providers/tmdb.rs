@@ -959,6 +959,35 @@ impl TmdbClient {
             .filter_map(|item| map_raw_item(item, Some(kind)))
             .collect())
     }
+
+    /// Resolves the canonical IMDb ID (e.g. `tt0209144`) for a TMDB movie or TV show.
+    pub async fn fetch_imdb_id(&self, media_type: &str, tmdb_id: i64) -> Option<String> {
+        let api_key = self.settings.api_key.trim();
+        if api_key.is_empty() || tmdb_id <= 0 {
+            return None;
+        }
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/{kind}/{tmdb_id}/external_ids"))
+            .timeout(std::time::Duration::from_secs(6))
+            .query(&[("api_key", api_key)])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct ExternalIds {
+            imdb_id: Option<String>,
+        }
+        let parsed: ExternalIds = resp.json().await.ok()?;
+        parsed
+            .imdb_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("tt") && s.len() >= 5)
+    }
 }
 
 fn map_raw_item(raw: RawItem, forced_type: Option<&str>) -> Option<TmdbSummary> {

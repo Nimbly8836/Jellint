@@ -1185,17 +1185,25 @@ fn evaluate_rate(
             .filter(|(_, &ok)| ok)
             .all(|(&s, _)| s >= 0.18)
         && supported_mean >= 0.25;
-    // Handles quiet dramas / silent epilogue or credits edge windows where 1-2 windows
-    // have sparse speech, while >=2/3 of windows lock onto the exact same offset with zero conflict.
-    let majority_strong_ok = supported.len() >= 5
+    // Handles quiet dramas, moody thrillers, and 24-minute anime episodes (3-4 dialogue windows + OP/ED edges)
+    // where 1-2 windows overlap music/silence while >=2/3 of windows lock tightly with zero conflict.
+    let majority_strong_ok = supported.len() >= 3
         && supported_count * 3 >= supported.len() * 2
         && !conflicting.iter().any(|&c| c)
-        && best_score >= 0.25
-        && peak_z >= 5.5
-        && supported_mean >= 0.30;
+        && ((best_score >= 0.25 && peak_z >= 4.5 && supported_mean >= 0.26)
+            || (best_score >= 0.20 && peak_z >= 5.5 && supported_mean >= 0.22));
+    // Near-zero-offset exact match: avoids multiple-testing penalty across ±120s when the subtitle
+    // is already natively synced (|offset| <= 1.5s) with solid correlation and zero conflicting windows.
+    let near_zero_sync_ok = best_offset.abs() <= 1.5
+        && best_score >= 0.24
+        && peak_z >= 3.2
+        && supported_count >= 2
+        && supported_count * 3 >= supported.len() * 2
+        && !conflicting.iter().any(|&c| c);
 
-    let accepted =
-        (strong_peak || strong_corr) && (all_supported || interior_outlier_ok || majority_strong_ok);
+    let accepted = ((strong_peak || strong_corr)
+        && (all_supported || interior_outlier_ok || majority_strong_ok))
+        || near_zero_sync_ok;
 
     Some(RateEval {
         rate,

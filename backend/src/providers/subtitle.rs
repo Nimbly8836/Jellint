@@ -38,8 +38,10 @@ pub struct SubtitleCandidate {
 #[derive(Debug, Clone)]
 pub struct SubtitleSearchQuery {
     pub tmdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
     pub media_type: Option<String>, // "movie" | "tv"
     pub title: String,
+    pub alt_titles: Vec<String>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
     pub languages: Vec<String>,
@@ -1145,7 +1147,7 @@ impl SubtitleProvider for SubDlProvider {
             .as_deref()
             .or_else(|| (query.season.is_some() || query.episode.is_some()).then_some("tv"));
 
-        let build_params = |use_tmdb: bool| -> Vec<(&'static str, String)> {
+        let build_params = |mode: u8| -> Vec<(&'static str, String)> {
             let mut params: Vec<(&'static str, String)> = vec![
                 ("api_key", self.api_key.trim().to_string()),
                 ("languages", subdl_langs.to_string()),
@@ -1156,12 +1158,20 @@ impl SubtitleProvider for SubDlProvider {
                     params.push(("type", mt.to_string()));
                 }
             }
-            if use_tmdb {
-                if let Some(tmdb_id) = query.tmdb_id {
-                    params.push(("tmdb_id", tmdb_id.to_string()));
+            match mode {
+                0 => {
+                    if let Some(tmdb_id) = query.tmdb_id {
+                        params.push(("tmdb_id", tmdb_id.to_string()));
+                    }
                 }
-            } else {
-                params.push(("film_name", query.title.clone()));
+                1 => {
+                    if let Some(imdb_id) = query.imdb_id.as_deref() {
+                        params.push(("imdb_id", imdb_id.to_string()));
+                    }
+                }
+                _ => {
+                    params.push(("film_name", query.title.clone()));
+                }
             }
             if let Some(s) = query.season {
                 params.push(("season_number", s.to_string()));
@@ -1172,11 +1182,17 @@ impl SubtitleProvider for SubDlProvider {
             params
         };
 
-        let first_use_tmdb = query.tmdb_id.is_some();
+        let first_mode = if query.tmdb_id.is_some() {
+            0
+        } else if query.imdb_id.is_some() {
+            1
+        } else {
+            2
+        };
         let resp = self
             .http
             .get("https://api.subdl.com/api/v1/subtitles")
-            .query(&build_params(first_use_tmdb))
+            .query(&build_params(first_mode))
             .send()
             .await?;
 
@@ -1188,12 +1204,36 @@ impl SubtitleProvider for SubDlProvider {
         }
 
         let mut body: SubDlResponse = resp.json().await?;
-        // Fallback to film_name if tmdb_id search returned empty/false
-        if first_use_tmdb && (!body.status || body.subtitles.is_empty()) && !query.title.trim().is_empty() {
+        // Fallback to imdb_id if tmdb_id search returned empty
+        if first_mode == 0
+            && (!body.status || body.subtitles.is_empty())
+            && query.imdb_id.is_some()
+        {
             if let Ok(fb_resp) = self
                 .http
                 .get("https://api.subdl.com/api/v1/subtitles")
-                .query(&build_params(false))
+                .query(&build_params(1))
+                .send()
+                .await
+            {
+                if fb_resp.status().is_success() {
+                    if let Ok(fb_body) = fb_resp.json::<SubDlResponse>().await {
+                        if fb_body.status && !fb_body.subtitles.is_empty() {
+                            body = fb_body;
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback to film_name if ID searches returned empty/false
+        if first_mode != 2
+            && (!body.status || body.subtitles.is_empty())
+            && !query.title.trim().is_empty()
+        {
+            if let Ok(fb_resp) = self
+                .http
+                .get("https://api.subdl.com/api/v1/subtitles")
+                .query(&build_params(2))
                 .send()
                 .await
             {
@@ -1455,6 +1495,177 @@ impl SubtitleProvider for OpenSubtitlesProvider {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. OpenSubtitles Public v3 Provider — 100% Free Zero-Key IMDb-Indexed SRTs
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct OpenSubtitlesPublicProvider {
+    http: Client,
+}
+
+impl OpenSubtitlesPublicProvider {
+    pub fn new(http: Client) -> Self {
+        Self { http }
+    }
+}
+
+#[async_trait]
+impl SubtitleProvider for OpenSubtitlesPublicProvider {
+    fn name(&self) -> &'static str {
+        "opensubtitles_v3"
+    }
+
+    async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
+        let Some(imdb_id) = query
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("tt"))
+        else {
+            return Ok(vec![]);
+        };
+
+        let is_tv = query.media_type.as_deref() == Some("tv")
+            || query.season.is_some()
+            || query.episode.is_some();
+
+        let url = if is_tv {
+            let Some(ep) = query.episode else {
+                // Public endpoint requires concrete season:episode for series
+                return Ok(vec![]);
+            };
+            let season = query.season.unwrap_or(1).max(1);
+            format!("https://opensubtitles-v3.strem.io/subtitles/series/{imdb_id}:{season}:{ep}.json")
+        } else {
+            format!("https://opensubtitles-v3.strem.io/subtitles/movie/{imdb_id}.json")
+        };
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("User-Agent", "Jellint/1.0")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Ok(vec![]);
+        }
+
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let Some(subs) = body.get("subtitles").and_then(Value::as_array) else {
+            return Ok(vec![]);
+        };
+
+        let (want_zh, want_en) = query_wants_languages(&query.languages);
+        let mut out = Vec::new();
+        for (idx, item) in subs.iter().enumerate() {
+            let Some(dl_url) = item
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("http"))
+            else {
+                continue;
+            };
+            let raw_lang = item
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let is_zh = matches!(
+                raw_lang.as_str(),
+                "zho" | "zht" | "chi" | "zh" | "zh-cn" | "zh-tw" | "ze" | "zhe"
+            );
+            let is_en = matches!(raw_lang.as_str(), "eng" | "en");
+
+            if want_zh && !want_en && !is_zh {
+                continue;
+            }
+            if want_en && !want_zh && !is_en {
+                continue;
+            }
+            if !is_zh && !is_en {
+                continue;
+            }
+
+            let filename = item
+                .get("subtitleFileName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| item.get("movieReleaseName").and_then(Value::as_str))
+                .map(|s| {
+                    if s.to_lowercase().ends_with(".srt") || s.to_lowercase().ends_with(".ass") {
+                        s.to_string()
+                    } else {
+                        format!("{s}.srt")
+                    }
+                })
+                .unwrap_or_else(|| format!("{imdb_id}-{idx}.srt"));
+
+            let combined = format!("{raw_lang} {filename}").to_lowercase();
+            let language = if is_zh {
+                if raw_lang == "zht"
+                    || combined.contains("繁")
+                    || combined.contains("cht")
+                    || combined.contains("big5")
+                {
+                    "zh-Hant".to_string()
+                } else {
+                    "zh-Hans".to_string()
+                }
+            } else {
+                "en".to_string()
+            };
+
+            let mut score = if language == "zh-Hans" {
+                90
+            } else if language == "zh-Hant" {
+                88
+            } else {
+                86
+            };
+            if combined.contains("双语") || combined.contains("雙語") || combined.contains("bilingual")
+            {
+                score += 3;
+            }
+
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .unwrap_or_else(|| format!("v3-{idx}"));
+
+            out.push(SubtitleCandidate {
+                id,
+                provider: "opensubtitles_v3".to_string(),
+                language,
+                filename,
+                download_url: dl_url.to_string(),
+                score,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let resp = self
+            .http
+            .get(&candidate.download_url)
+            .header("User-Agent", "Jellint/1.0")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "OpenSubtitles v3 字幕下载失败 (HTTP {})",
+                resp.status()
+            )));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4. TsukiHime Provider — 100% Free Zero-Key Anime Fansub Native ASS Tracks
 // ---------------------------------------------------------------------------
 
@@ -1468,7 +1679,43 @@ impl TsukiHimeProvider {
         Self { http }
     }
 
-    async fn resolve_anilist_id(&self, title: &str) -> Option<i64> {
+    async fn fetch_anilist_sequel_id(&self, anilist_id: i64) -> Option<i64> {
+        let gql = json!({
+            "query": "query ($id: Int) { Media(id: $id, type: ANIME) { relations { edges { relationType node { id format } } } } }",
+            "variables": { "id": anilist_id }
+        });
+        let resp = self
+            .http
+            .post("https://graphql.anilist.co")
+            .timeout(Duration::from_secs(8))
+            .json(&gql)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        let edges = body
+            .get("data")?
+            .get("Media")?
+            .get("relations")?
+            .get("edges")?
+            .as_array()?;
+        edges
+            .iter()
+            .filter(|e| e.get("relationType").and_then(Value::as_str) == Some("SEQUEL"))
+            .filter_map(|e| e.get("node"))
+            .find(|node| {
+                matches!(
+                    node.get("format").and_then(Value::as_str),
+                    Some("TV" | "TV_SHORT" | "ONA")
+                )
+            })
+            .and_then(|node| node.get("id")?.as_i64())
+    }
+
+    async fn resolve_anilist_id(&self, title: &str, season: Option<i32>) -> Option<i64> {
         let gql = json!({
             "query": "query ($search: String) { Media(search: $search, type: ANIME) { id title { romaji english native } } }",
             "variables": { "search": title }
@@ -1486,7 +1733,7 @@ impl TsukiHimeProvider {
         }
         let body: Value = resp.json().await.ok()?;
         let media = body.get("data")?.get("Media")?;
-        let id = media.get("id")?.as_i64()?;
+        let base_id = media.get("id")?.as_i64()?;
         let t = media.get("title")?;
         let titles = [
             t.get("romaji").and_then(Value::as_str).unwrap_or(""),
@@ -1516,8 +1763,45 @@ impl TsukiHimeProvider {
             })
             .max()
             .unwrap_or(0);
-        (best_rel >= 80).then_some(id)
+        if best_rel < 80 {
+            return None;
+        }
+
+        // For Season 2+, walk AniList TV SEQUEL chain so multi-season anime (e.g. Frieren S02)
+        // resolve to the right season entry instead of Season 1.
+        let target_season = season.unwrap_or(1);
+        if target_season <= 1 {
+            return Some(base_id);
+        }
+        let mut cur_id = base_id;
+        for _ in 1..target_season.min(6) {
+            match self.fetch_anilist_sequel_id(cur_id).await {
+                Some(next_id) => cur_id = next_id,
+                None => break,
+            }
+        }
+        Some(cur_id)
     }
+}
+
+pub fn is_likely_batch_torrent(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("batch")
+        || lower.contains("complete")
+        || lower.contains("全集")
+        || lower.contains("season")
+        || lower.contains("01-")
+        || lower.contains("01~")
+        || lower.contains("01 ~")
+        || lower.contains("01 - ")
+        || lower.contains("01-12")
+        || lower.contains("01-13")
+        || lower.contains("01-24")
+        || lower.contains("01-26")
+        || lower.contains("s01 ")
+        || lower.contains("s02 ")
+        || lower.contains("[s01]")
+        || lower.contains("[s02]")
 }
 
 fn is_chinese_tsukihime_lang(code: &str) -> bool {
@@ -1538,7 +1822,7 @@ impl SubtitleProvider for TsukiHimeProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
-        let Some(anilist_id) = self.resolve_anilist_id(&query.title).await else {
+        let Some(anilist_id) = self.resolve_anilist_id(&query.title, query.season).await else {
             return Ok(vec![]);
         };
 
@@ -1576,8 +1860,9 @@ impl SubtitleProvider for TsukiHimeProvider {
         };
 
         let (want_zh, want_en) = query_wants_languages(&query.languages);
-        // Pick top 3 completed torrents carrying requested subtitle tracks
-        let top_torrents: Vec<(i64, String, bool)> = results
+        // Prioritize batch/complete torrents when searching a whole season so single-episode
+        // releases (e.g. multiple copies of Ep 12) never crowd out full-season packs.
+        let mut eligible_torrents: Vec<(i64, String, bool, bool)> = results
             .iter()
             .filter(|e| e.get("state").and_then(Value::as_str) == Some("completed"))
             .filter(|e| {
@@ -1599,9 +1884,19 @@ impl SubtitleProvider for TsukiHimeProvider {
                     .unwrap_or("tsukihime-release")
                     .to_string();
                 let is_tosho = e.get("animetosho").and_then(Value::as_bool).unwrap_or(false);
-                Some((id, name, is_tosho))
+                let is_batch = is_likely_batch_torrent(&name);
+                Some((id, name, is_tosho, is_batch))
             })
-            .take(3)
+            .collect();
+
+        if query.episode.is_none() {
+            eligible_torrents.sort_by_key(|(_, _, _, is_batch)| if *is_batch { 0u8 } else { 1u8 });
+        }
+
+        let top_torrents: Vec<(i64, String, bool)> = eligible_torrents
+            .into_iter()
+            .take(6)
+            .map(|(id, name, is_tosho, _)| (id, name, is_tosho))
             .collect();
 
         let target_ep = query.episode;
@@ -1688,7 +1983,8 @@ impl SubtitleProvider for TsukiHimeProvider {
                         } else {
                             format!("[{track_name}] {file_name}.{codec}")
                         };
-                        let norm_lang = normalize_lang_tag(lang);
+                        let lang_hint = format!("{lang} {track_name}");
+                        let norm_lang = normalize_lang_tag(&lang_hint);
                         let mut score = if norm_lang == "zh-Hans" { 94 } else { 90 };
                         if codec == "ass" {
                             score += 4;
@@ -1739,12 +2035,103 @@ impl SubtitleProvider for TsukiHimeProvider {
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
+fn re_r3sub_card_link() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"href=["'](?:https?://r3sub\.com/)?show\.php\?id=([A-Za-z0-9]+)[^"']*["'][^>]*class=["'][^"']*movie__title[^"']*["'][^>]*>([^<]+)<"#,
+        )
+        .unwrap()
+    })
+}
+
+fn re_r3sub_option() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"<p\s+class=["']movie__option["']>([^<]+)</p>"#).unwrap())
+}
+
+fn re_r3sub_imdb() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"imdb\.com/title/(tt\d+)"#).unwrap())
+}
+
 fn re_r3sub_link() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"href=["'](?:https?://r3sub\.com/)?show\.php\?id=([A-Za-z0-9]+)[^"']*["'][^>]*>([^<]+)<"#)
             .unwrap()
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct R3SubEntry {
+    pub id: String,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub imdb_id: Option<String>,
+}
+
+/// Parses real R3Sub search result cards (`class="movie__title ..."`), extracting the Taiwan Chinese
+/// title, the original English title + year (`<p class="movie__option">`), and the IMDb ID while
+/// completely ignoring unrelated sidebar "latest uploads" links.
+pub fn parse_r3sub_search_cards(html: &str) -> Vec<R3SubEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let card_matches: Vec<_> = re_r3sub_card_link().captures_iter(html).collect();
+    if !card_matches.is_empty() {
+        for (i, caps) in card_matches.iter().enumerate() {
+            let full = caps.get(0).unwrap();
+            let id = caps[1].trim().to_string();
+            let title = caps[2].trim().to_string();
+            if id.is_empty() || title.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            let slice_start = full.end();
+            let next_start = card_matches
+                .get(i + 1)
+                .and_then(|c| c.get(0))
+                .map(|m| m.start())
+                .unwrap_or(html.len());
+            let slice_end = (slice_start + 700).min(next_start).min(html.len());
+            // Ensure valid UTF-8 char boundary
+            let mut safe_end = slice_end;
+            while safe_end > slice_start && !html.is_char_boundary(safe_end) {
+                safe_end -= 1;
+            }
+            let tail = &html[slice_start..safe_end];
+            let original_title = re_r3sub_option()
+                .captures(tail)
+                .map(|c| c[1].trim().to_string())
+                .filter(|s| !s.is_empty());
+            let imdb_id = re_r3sub_imdb()
+                .captures(tail)
+                .map(|c| c[1].trim().to_string());
+            out.push(R3SubEntry {
+                id,
+                title,
+                original_title,
+                imdb_id,
+            });
+        }
+        return out;
+    }
+
+    // Minimal fallback for simplified HTML without movie__title class
+    for (id, title) in parse_r3sub_search_html(html) {
+        out.push(R3SubEntry {
+            id,
+            title,
+            original_title: None,
+            imdb_id: None,
+        });
+    }
+    out
+}
+
+fn strip_trailing_year_paren(s: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\s*\((?:19|20)\d{2}\)\s*$").unwrap());
+    re.replace(s.trim(), "").trim().to_string()
 }
 
 fn re_r3sub_hidden_filename() -> &'static Regex {
@@ -1797,12 +2184,16 @@ impl SubtitleProvider for R3SubProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
+        let mut params: Vec<(&str, &str)> = vec![("s", query.title.as_str())];
+        if query.media_type.as_deref() == Some("movie") {
+            params.push(("type", "movie"));
+        }
         let resp = self
             .http
             .get("https://r3sub.com/search.php")
             .header("User-Agent", BROWSER_UA)
             .timeout(Duration::from_secs(12))
-            .query(&[("s", query.title.as_str()), ("type", "movie")])
+            .query(&params)
             .send()
             .await?;
 
@@ -1814,23 +2205,57 @@ impl SubtitleProvider for R3SubProvider {
         }
 
         let html = resp.text().await?;
-        let rows = parse_r3sub_search_html(&html);
+        let cards = parse_r3sub_search_cards(&html);
 
-        Ok(rows
+        let mut query_variants: Vec<&str> = vec![query.title.as_str()];
+        for alt in &query.alt_titles {
+            if !alt.trim().is_empty() {
+                query_variants.push(alt.as_str());
+            }
+        }
+
+        Ok(cards
             .into_iter()
             .take(12)
-            .map(|(id, title)| {
-                let mut score = score_title_relevance(&title, &query.title);
-                if score >= 50 {
-                    // Official human-translated Blu-ray/streaming Chinese subtitle bonus
-                    score += 8;
-                }
+            .map(|entry| {
+                let score = match (query.imdb_id.as_deref(), entry.imdb_id.as_deref()) {
+                    (Some(q_id), Some(e_id)) if q_id.eq_ignore_ascii_case(e_id) => 98,
+                    (Some(_), Some(_)) => 25,
+                    _ => {
+                        let orig_clean = entry
+                            .original_title
+                            .as_deref()
+                            .map(strip_trailing_year_paren)
+                            .unwrap_or_default();
+                        let mut best = 0i32;
+                        for qv in &query_variants {
+                            best = best.max(score_title_relevance(&entry.title, qv));
+                            if let Some(ref orig) = entry.original_title {
+                                best = best.max(score_title_relevance(orig, qv));
+                            }
+                            if !orig_clean.is_empty() {
+                                best = best.max(score_title_relevance(&orig_clean, qv));
+                            }
+                        }
+                        if best >= 50 {
+                            (best + 8).min(96)
+                        } else {
+                            best
+                        }
+                    }
+                };
+
+                let display_name = match entry.original_title.as_deref() {
+                    Some(orig) if !orig.is_empty() => format!("{} · {orig}.srt", entry.title),
+                    _ => format!("{}.srt", entry.title),
+                };
+
                 SubtitleCandidate {
-                    id: id.clone(),
+                    id: entry.id.clone(),
                     provider: "r3sub".to_string(),
                     language: "zh-Hant".to_string(),
-                    filename: format!("{title}.srt"),
-                    download_url: format!("https://r3sub.com/show.php?id={id}"),
+                    filename: display_name,
+                    download_url: format!("https://r3sub.com/show.php?id={}", entry.id),
                     score,
                 }
             })
@@ -1838,6 +2263,30 @@ impl SubtitleProvider for R3SubProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let mut cookies: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let collect_cookies = |headers: &reqwest::header::HeaderMap,
+                               jar: &mut std::collections::HashMap<String, String>| {
+            for val in headers.get_all(reqwest::header::SET_COOKIE) {
+                if let Ok(s) = val.to_str() {
+                    if let Some(pair) = s.split(';').next() {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            let k = k.trim();
+                            let v = v.trim();
+                            if !k.is_empty() {
+                                jar.insert(k.to_string(), v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let format_cookie_header = |jar: &std::collections::HashMap<String, String>| -> String {
+            jar.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+
         let show_url = format!("https://r3sub.com/show.php?id={}", candidate.id);
         let show_resp = self
             .http
@@ -1852,6 +2301,7 @@ impl SubtitleProvider for R3SubProvider {
                 show_resp.status()
             )));
         }
+        collect_cookies(show_resp.headers(), &mut cookies);
         let show_html = show_resp.text().await?;
         let filename = re_r3sub_hidden_filename()
             .captures(&show_html)
@@ -1859,7 +2309,8 @@ impl SubtitleProvider for R3SubProvider {
             .unwrap_or_default();
 
         for lang in ["zh", "tw", "cn"] {
-            let inter_resp = self
+            let cookie_hdr = format_cookie_header(&cookies);
+            let mut inter_req = self
                 .http
                 .post("https://r3sub.com/download.php")
                 .header("User-Agent", BROWSER_UA)
@@ -1869,12 +2320,15 @@ impl SubtitleProvider for R3SubProvider {
                     ("id", candidate.id.as_str()),
                     ("lang", lang),
                     ("filename", filename.as_str()),
-                ])
-                .send()
-                .await?;
+                ]);
+            if !cookie_hdr.is_empty() {
+                inter_req = inter_req.header("Cookie", cookie_hdr);
+            }
+            let inter_resp = inter_req.send().await?;
             if !inter_resp.status().is_success() {
                 continue;
             }
+            collect_cookies(inter_resp.headers(), &mut cookies);
             let inter_html = inter_resp.text().await?;
             let Some(form_match) = re_r3sub_jpdown_form().find(&inter_html) else {
                 continue;
@@ -1889,15 +2343,18 @@ impl SubtitleProvider for R3SubProvider {
                 }
             }
 
-            let dl_resp = self
+            let cookie_hdr2 = format_cookie_header(&cookies);
+            let mut dl_req = self
                 .http
                 .post("https://r3sub.com/jpdown1.php")
                 .header("User-Agent", BROWSER_UA)
                 .header("Referer", "https://r3sub.com/download.php")
                 .timeout(Duration::from_secs(25))
-                .form(&[("id", form_id.as_str()), ("lang", form_lang.as_str())])
-                .send()
-                .await?;
+                .form(&[("id", form_id.as_str()), ("lang", form_lang.as_str())]);
+            if !cookie_hdr2.is_empty() {
+                dl_req = dl_req.header("Cookie", cookie_hdr2);
+            }
+            let dl_resp = dl_req.send().await?;
             if dl_resp.status().is_success() {
                 let bytes = dl_resp.bytes().await?.to_vec();
                 if bytes.len() >= 16 {
@@ -2377,11 +2834,28 @@ mod tests {
 
     #[test]
     fn parses_r3sub_html_and_converts_trad_to_simp() {
-        let html = r#"<div class="movie"><a href="show.php?id=S8g2H021493">沙丘：第二部 Dune Part Two (2024)</a></div>"#;
-        let rows = parse_r3sub_search_html(html);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, "S8g2H021493");
-        assert!(rows[0].1.contains("Dune Part Two"));
+        let html = r#"
+            <div class="col-sm-10 col-md-10">
+                <a href="show.php?id=uACe7w15648" class="movie__title link--huge">記憶拼圖</a>
+                <p class="movie__option">Memento (2000)</p>
+                <p class="movie__option bbb">
+                    <a href="https://www.imdb.com/title/tt0209144/" target="_blank">8.4</a>
+                </p>
+            </div>
+            <aside class="sidebar">
+                <a href="show.php?id=rx2eqz23573">奧德賽 The Odyssey</a>
+            </aside>
+        "#;
+        let cards = parse_r3sub_search_cards(html);
+        assert_eq!(cards.len(), 1, "sidebar link must be ignored");
+        assert_eq!(cards[0].id, "uACe7w15648");
+        assert_eq!(cards[0].title, "記憶拼圖");
+        assert_eq!(cards[0].original_title.as_deref(), Some("Memento (2000)"));
+        assert_eq!(cards[0].imdb_id.as_deref(), Some("tt0209144"));
+
+        assert!(is_likely_batch_torrent("[Erai-raws] Tengoku Daimakyou - 01 ~ 13 [720p]"));
+        assert!(is_likely_batch_torrent("[Sav1or] Spy Kyoushitsu Season 1 [Batch]"));
+        assert!(!is_likely_batch_torrent("[SubsPlease] Spy Classroom - 12 (1080p)"));
 
         if let Some(converted) = convert_trad_to_simp_bytes("繁體字幕測試".as_bytes()) {
             let s = String::from_utf8_lossy(&converted);

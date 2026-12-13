@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -48,8 +48,8 @@ use crate::providers::subtitle::{
     extract_embedded_text_cues_with_pid, load_cached_cues, normalize_lang_tag,
     parse_episode_key_from_filename, save_cached_cues, score_title_relevance, subtitle_cache_path,
     AnimeToshoProvider, ExtractedSubtitleFile, OpenAiSubtitleTranslator, OpenSubtitlesProvider,
-    R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider, SubtitleSearchQuery,
-    TsukiHimeProvider,
+    OpenSubtitlesPublicProvider, R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider,
+    SubtitleSearchQuery, TsukiHimeProvider,
 };
 use crate::providers::tmdb::{
     TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbPersonFilmography, TmdbPersonSummary,
@@ -127,6 +127,8 @@ pub struct AppState {
     pub http: Client,
     pub jobs: JobControlRegistry,
     pub disk_stats_cache: Arc<Mutex<Option<DiskStatsSnapshot>>>,
+    pub imdb_id_cache: Arc<Mutex<HashMap<(String, i64), Option<String>>>>,
+    pub subtitle_autopilot_cursor: Arc<AtomicUsize>,
 }
 
 impl AppState {
@@ -137,8 +139,36 @@ impl AppState {
             http,
             jobs: JobControlRegistry::default(),
             disk_stats_cache: Arc::new(Mutex::new(None)),
+            imdb_id_cache: Arc::new(Mutex::new(HashMap::new())),
+            subtitle_autopilot_cursor: Arc::new(AtomicUsize::new(0)),
         }
     }
+}
+
+async fn resolve_imdb_id(
+    state: &AppState,
+    settings: &AppSettings,
+    media_type: &str,
+    tmdb_id: i64,
+) -> Option<String> {
+    if tmdb_id <= 0 {
+        return None;
+    }
+    let key = (
+        if media_type == "tv" { "tv" } else { "movie" }.to_string(),
+        tmdb_id,
+    );
+    if let Ok(cache) = state.imdb_id_cache.lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+    }
+    let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+    let resolved = tmdb.fetch_imdb_id(&key.0, tmdb_id).await;
+    if let Ok(mut cache) = state.imdb_id_cache.lock() {
+        cache.insert(key, resolved.clone());
+    }
+    resolved
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -5794,10 +5824,24 @@ async fn search_subtitles(
     };
     let include_r3sub = lang_mode != "en";
 
+    let imdb_id = match params.tmdb_id {
+        Some(tid) if tid > 0 => {
+            let mt = params
+                .media_type
+                .as_deref()
+                .or_else(|| (params.season.is_some() || params.episode.is_some()).then_some("tv"))
+                .unwrap_or("movie");
+            resolve_imdb_id(&state, &settings, mt, tid).await
+        }
+        _ => None,
+    };
+
     let query = SubtitleSearchQuery {
         tmdb_id: params.tmdb_id,
+        imdb_id,
         media_type: params.media_type,
         title: params.title,
+        alt_titles: vec![],
         season: params.season,
         episode: params.episode,
         languages,
@@ -5808,6 +5852,7 @@ async fn search_subtitles(
         state.http.clone(),
         settings.subtitles.opensubtitles_api_key,
     );
+    let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
     let tsukihime = TsukiHimeProvider::new(state.http.clone());
     let r3sub = R3SubProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
@@ -5820,9 +5865,10 @@ async fn search_subtitles(
         }
     };
 
-    let (subdl_res, opensub_res, tsukihime_res, r3sub_res, tosho_res) = tokio::join!(
+    let (subdl_res, opensub_res, opensub_pub_res, tsukihime_res, r3sub_res, tosho_res) = tokio::join!(
         subdl.search(&query),
         opensub.search(&query),
+        opensub_pub.search(&query),
         tsukihime.search(&query),
         r3sub_fut,
         tosho.search(&query)
@@ -5831,6 +5877,7 @@ async fn search_subtitles(
     let mut results = Vec::new();
     for (provider, res) in [
         ("opensubtitles", opensub_res),
+        ("opensubtitles_v3", opensub_pub_res),
         ("tsukihime", tsukihime_res),
         ("r3sub", r3sub_res),
         ("subdl", subdl_res),
@@ -5903,6 +5950,9 @@ async fn download_subtitle(
             .download(&candidate)
             .await
         }
+        "opensubtitles_v3" => OpenSubtitlesPublicProvider::new(state.http.clone())
+            .download(&candidate)
+            .await,
         "tsukihime" => TsukiHimeProvider::new(state.http.clone())
             .download(&candidate)
             .await,
@@ -6543,11 +6593,19 @@ async fn execute_auto_grab_subtitles(
             .take(limit)
             .collect()
     } else {
-        all_media
+        let mut pool: Vec<MediaItem> = all_media
             .into_iter()
             .filter(|m| m.subtitle_status == "missing" && m.library_path.is_some())
-            .take(limit)
-            .collect()
+            .collect();
+        // Rotate across Autopilot/batch runs so stuck titles never starve the rest of the library
+        if pool.len() > limit {
+            let offset = state
+                .subtitle_autopilot_cursor
+                .fetch_add(limit, Ordering::Relaxed)
+                % pool.len();
+            pool.rotate_left(offset);
+        }
+        pool.into_iter().take(limit).collect()
     };
 
     let total_targets = targets.len();
@@ -6702,10 +6760,19 @@ async fn execute_auto_grab_subtitles(
                 .await;
         }
 
+        let imdb_id = resolve_imdb_id(&state, &settings, &media.media_type, media.tmdb_id).await;
+        let alt_titles = if !media.title.eq_ignore_ascii_case(&search_title) {
+            vec![media.title.clone()]
+        } else {
+            vec![]
+        };
+
         let query = SubtitleSearchQuery {
             tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+            imdb_id,
             media_type: Some(media.media_type.clone()),
             title: search_title.clone(),
+            alt_titles,
             season: None,
             episode: None,
             languages: settings.subtitles.languages.clone(),
@@ -6716,11 +6783,13 @@ async fn execute_auto_grab_subtitles(
             state.http.clone(),
             settings.subtitles.opensubtitles_api_key.clone(),
         );
+        let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
         let tsukihime = TsukiHimeProvider::new(state.http.clone());
         let r3sub = R3SubProvider::new(state.http.clone());
         let tosho = AnimeToshoProvider::new(state.http.clone());
-        let (r1, r2, r3, r4, r5) = tokio::join!(
+        let (r1, r1b, r2, r3, r4, r5) = tokio::join!(
             opensub.search(&query),
+            opensub_pub.search(&query),
             tsukihime.search(&query),
             r3sub.search(&query),
             subdl.search(&query),
@@ -6728,7 +6797,7 @@ async fn execute_auto_grab_subtitles(
         );
 
         let mut candidates = Vec::new();
-        for r in [r1, r2, r3, r4, r5].into_iter().flatten() {
+        for r in [r1, r1b, r2, r3, r4, r5].into_iter().flatten() {
             candidates.extend(r);
         }
         // Dual-title fallback when original_title != media.title (e.g. Japanese original vs Chinese/English title)
@@ -7537,6 +7606,9 @@ async fn download_candidate_bytes(
             .download(cand)
             .await
         }
+        "opensubtitles_v3" => OpenSubtitlesPublicProvider::new(state.http.clone())
+            .download(cand)
+            .await,
         "tsukihime" => TsukiHimeProvider::new(state.http.clone()).download(cand).await,
         "r3sub" => R3SubProvider::new(state.http.clone()).download(cand).await,
         "subdl" => {
@@ -7610,11 +7682,25 @@ async fn auto_grab_tv_series_subtitles(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| media.title.clone());
 
+    let imdb_id = resolve_imdb_id(state, settings, &media.media_type, media.tmdb_id).await;
+    let alt_titles = if !media.title.eq_ignore_ascii_case(&search_title) {
+        vec![media.title.clone()]
+    } else {
+        vec![]
+    };
+    let missing_seasons: HashSet<i32> = missing_eps.iter().map(|e| e.season).collect();
+    let only_missing_season = if missing_seasons.len() == 1 {
+        missing_seasons.iter().next().copied()
+    } else {
+        None
+    };
+
     let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
     let opensub = OpenSubtitlesProvider::new(
         state.http.clone(),
         settings.subtitles.opensubtitles_api_key.clone(),
     );
+    let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
     let tsukihime = TsukiHimeProvider::new(state.http.clone());
     let r3sub = R3SubProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
@@ -7645,9 +7731,11 @@ async fn auto_grab_tv_series_subtitles(
 
     let pack_query = SubtitleSearchQuery {
         tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+        imdb_id: imdb_id.clone(),
         media_type: Some(media.media_type.clone()),
         title: search_title.clone(),
-        season: None,
+        alt_titles: alt_titles.clone(),
+        season: only_missing_season,
         episode: None,
         languages: settings.subtitles.languages.clone(),
     };
@@ -7976,21 +8064,24 @@ async fn auto_grab_tv_series_subtitles(
 
             let ep_query = SubtitleSearchQuery {
                 tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+                imdb_id: imdb_id.clone(),
                 media_type: Some(media.media_type.clone()),
                 title: search_title.clone(),
+                alt_titles: alt_titles.clone(),
                 season: Some(ep.season),
                 episode: Some(ep.episode),
                 languages: settings.subtitles.languages.clone(),
             };
-            let (e1, e2, e3, e4, e5) = tokio::join!(
+            let (e1, e1b, e2, e3, e4, e5) = tokio::join!(
                 opensub.search(&ep_query),
+                opensub_pub.search(&ep_query),
                 tsukihime.search(&ep_query),
                 r3sub.search(&ep_query),
                 subdl.search(&ep_query),
                 tosho.search(&ep_query)
             );
             let mut ep_cands = Vec::new();
-            for r in [e1, e2, e3, e4, e5].into_iter().flatten() {
+            for r in [e1, e1b, e2, e3, e4, e5].into_iter().flatten() {
                 ep_cands.extend(r);
             }
             if !media.title.eq_ignore_ascii_case(&search_title)
@@ -8826,10 +8917,19 @@ async fn fetch_online_english_cues(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| media.title.clone());
 
+    let imdb_id = resolve_imdb_id(state, settings, &media.media_type, media.tmdb_id).await;
+    let alt_titles = if !media.title.eq_ignore_ascii_case(&search_title) {
+        vec![media.title.clone()]
+    } else {
+        vec![]
+    };
+
     let query = SubtitleSearchQuery {
         tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+        imdb_id,
         media_type: Some(media.media_type.clone()),
         title: search_title.clone(),
+        alt_titles,
         season,
         episode,
         languages: vec!["en".to_string()],
@@ -8839,19 +8939,21 @@ async fn fetch_online_english_cues(
         state.http.clone(),
         settings.subtitles.opensubtitles_api_key.clone(),
     );
+    let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
     let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
     let tsukihime = TsukiHimeProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
 
-    let (r1, r2, r3, r4) = tokio::join!(
+    let (r1, r1b, r2, r3, r4) = tokio::join!(
         opensub.search(&query),
+        opensub_pub.search(&query),
         subdl.search(&query),
         tsukihime.search(&query),
         tosho.search(&query)
     );
 
     let mut candidates = Vec::new();
-    for r in [r1, r2, r3, r4].into_iter().flatten() {
+    for r in [r1, r1b, r2, r3, r4].into_iter().flatten() {
         candidates.extend(r);
     }
     candidates.sort_by(|a, b| b.score.cmp(&a.score));
