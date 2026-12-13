@@ -49,7 +49,7 @@ use crate::providers::subtitle::{
     parse_episode_key_from_filename, save_cached_cues, score_title_relevance, subtitle_cache_path,
     AnimeToshoProvider, ExtractedSubtitleFile, OpenAiSubtitleTranslator, OpenSubtitlesProvider,
     OpenSubtitlesPublicProvider, R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider,
-    SubtitleSearchQuery, TsukiHimeProvider,
+    SubtitleSearchQuery, TsukiHimeProvider, XunleiProvider,
 };
 use crate::providers::tmdb::{
     TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbPersonFilmography, TmdbPersonSummary,
@@ -4847,22 +4847,41 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
         }
     }
 
-    // 6. Optional LLM bilingual ASS fallback (at most 1 embedded-text movie per cycle to stay gentle on quota)
+    // 6. Optional LLM bilingual ASS fallback (at most 1 missing movie or series per cycle to stay gentle on quota)
     if ap.auto_llm_translate_fallback
         && settings.subtitles.llm_enabled
         && !settings.subtitles.llm_base_url.trim().is_empty()
         && !settings.subtitles.llm_model.trim().is_empty()
+        && llm_guard::check_available(&settings.subtitles).is_ok()
     {
         if let Ok(all_media) = state.db.list_media().await {
-            let candidate = all_media.into_iter().find(|m| {
-                m.media_type == "movie"
-                    && m.subtitle_status == "missing"
-                    && m.subtitle_summary
-                        .as_deref()
-                        .map(|s| s.contains("可直接 LLM 翻译"))
-                        .unwrap_or(false)
+            let mut pool: Vec<MediaItem> = all_media
+                .into_iter()
+                .filter(|m| m.subtitle_status == "missing" && m.library_path.is_some())
+                .collect();
+            // Prefer embedded-text movies first, then regular movies, then missing-episode TV series
+            pool.sort_by_key(|m| {
+                let has_emb = m
+                    .subtitle_summary
+                    .as_deref()
+                    .map(|s| s.contains("可直接 LLM 翻译"))
+                    .unwrap_or(false);
+                if has_emb && m.media_type == "movie" {
+                    0u8
+                } else if m.media_type == "movie" {
+                    1u8
+                } else {
+                    2u8
+                }
             });
-            if let Some(media) = candidate {
+            if pool.len() > 1 {
+                let offset = state
+                    .subtitle_autopilot_cursor
+                    .load(Ordering::Relaxed)
+                    % pool.len();
+                pool.rotate_left(offset);
+            }
+            if let Some(media) = pool.into_iter().next() {
                 if let Some(jid) = job_id {
                     let _ = state
                         .db
@@ -4870,7 +4889,10 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
                             jid,
                             0.92,
                             &format!("步骤 6/6：触发 LLM 双语翻译兜底《{}》...", media.title),
-                            &format!("为缺中字且含内封软字幕的《{}》启动 LLM 双语 ASS 兜底翻译", media.title),
+                            &format!(
+                                "为缺中字作品《{}》({}) 启动后台 LLM 双语 ASS 兜底翻译",
+                                media.title, media.media_type
+                            ),
                         )
                         .await;
                 }
@@ -5855,6 +5877,7 @@ async fn search_subtitles(
     let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
     let tsukihime = TsukiHimeProvider::new(state.http.clone());
     let r3sub = R3SubProvider::new(state.http.clone());
+    let xunlei = XunleiProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
 
     let r3sub_fut = async {
@@ -5865,12 +5888,13 @@ async fn search_subtitles(
         }
     };
 
-    let (subdl_res, opensub_res, opensub_pub_res, tsukihime_res, r3sub_res, tosho_res) = tokio::join!(
+    let (subdl_res, opensub_res, opensub_pub_res, tsukihime_res, r3sub_res, xunlei_res, tosho_res) = tokio::join!(
         subdl.search(&query),
         opensub.search(&query),
         opensub_pub.search(&query),
         tsukihime.search(&query),
         r3sub_fut,
+        xunlei.search(&query),
         tosho.search(&query)
     );
 
@@ -5880,6 +5904,7 @@ async fn search_subtitles(
         ("opensubtitles_v3", opensub_pub_res),
         ("tsukihime", tsukihime_res),
         ("r3sub", r3sub_res),
+        ("xunlei", xunlei_res),
         ("subdl", subdl_res),
         ("animetosho", tosho_res),
     ] {
@@ -5957,6 +5982,9 @@ async fn download_subtitle(
             .download(&candidate)
             .await,
         "r3sub" => R3SubProvider::new(state.http.clone())
+            .download(&candidate)
+            .await,
+        "xunlei" => XunleiProvider::new(state.http.clone())
             .download(&candidate)
             .await,
         "subdl" => {
@@ -6786,18 +6814,20 @@ async fn execute_auto_grab_subtitles(
         let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
         let tsukihime = TsukiHimeProvider::new(state.http.clone());
         let r3sub = R3SubProvider::new(state.http.clone());
+        let xunlei = XunleiProvider::new(state.http.clone());
         let tosho = AnimeToshoProvider::new(state.http.clone());
-        let (r1, r1b, r2, r3, r4, r5) = tokio::join!(
+        let (r1, r1b, r2, r3, r3b, r4, r5) = tokio::join!(
             opensub.search(&query),
             opensub_pub.search(&query),
             tsukihime.search(&query),
             r3sub.search(&query),
+            xunlei.search(&query),
             subdl.search(&query),
             tosho.search(&query)
         );
 
         let mut candidates = Vec::new();
-        for r in [r1, r1b, r2, r3, r4, r5].into_iter().flatten() {
+        for r in [r1, r1b, r2, r3, r3b, r4, r5].into_iter().flatten() {
             candidates.extend(r);
         }
         // Dual-title fallback when original_title != media.title (e.g. Japanese original vs Chinese/English title)
@@ -7611,6 +7641,7 @@ async fn download_candidate_bytes(
             .await,
         "tsukihime" => TsukiHimeProvider::new(state.http.clone()).download(cand).await,
         "r3sub" => R3SubProvider::new(state.http.clone()).download(cand).await,
+        "xunlei" => XunleiProvider::new(state.http.clone()).download(cand).await,
         "subdl" => {
             SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone())
                 .download(cand)
@@ -7703,6 +7734,7 @@ async fn auto_grab_tv_series_subtitles(
     let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
     let tsukihime = TsukiHimeProvider::new(state.http.clone());
     let r3sub = R3SubProvider::new(state.http.clone());
+    let xunlei = XunleiProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
 
     let mut saved_total = 0usize;
@@ -7739,15 +7771,16 @@ async fn auto_grab_tv_series_subtitles(
         episode: None,
         languages: settings.subtitles.languages.clone(),
     };
-    let (r1, r2, r3, r4, r5) = tokio::join!(
+    let (r1, r2, r3, r3b, r4, r5) = tokio::join!(
         opensub.search(&pack_query),
         tsukihime.search(&pack_query),
         r3sub.search(&pack_query),
+        xunlei.search(&pack_query),
         subdl.search(&pack_query),
         tosho.search(&pack_query)
     );
     let mut pack_candidates = Vec::new();
-    for r in [r1, r2, r3, r4, r5].into_iter().flatten() {
+    for r in [r1, r2, r3, r3b, r4, r5].into_iter().flatten() {
         pack_candidates.extend(r);
     }
     if !media.title.eq_ignore_ascii_case(&search_title)
@@ -8072,16 +8105,17 @@ async fn auto_grab_tv_series_subtitles(
                 episode: Some(ep.episode),
                 languages: settings.subtitles.languages.clone(),
             };
-            let (e1, e1b, e2, e3, e4, e5) = tokio::join!(
+            let (e1, e1b, e2, e3, e3b, e4, e5) = tokio::join!(
                 opensub.search(&ep_query),
                 opensub_pub.search(&ep_query),
                 tsukihime.search(&ep_query),
                 r3sub.search(&ep_query),
+                xunlei.search(&ep_query),
                 subdl.search(&ep_query),
                 tosho.search(&ep_query)
             );
             let mut ep_cands = Vec::new();
-            for r in [e1, e1b, e2, e3, e4, e5].into_iter().flatten() {
+            for r in [e1, e1b, e2, e3, e3b, e4, e5].into_iter().flatten() {
                 ep_cands.extend(r);
             }
             if !media.title.eq_ignore_ascii_case(&search_title)
@@ -8942,18 +8976,20 @@ async fn fetch_online_english_cues(
     let opensub_pub = OpenSubtitlesPublicProvider::new(state.http.clone());
     let subdl = SubDlProvider::new(state.http.clone(), settings.subtitles.subdl_api_key.clone());
     let tsukihime = TsukiHimeProvider::new(state.http.clone());
+    let xunlei = XunleiProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
 
-    let (r1, r1b, r2, r3, r4) = tokio::join!(
+    let (r1, r1b, r2, r3, r3b, r4) = tokio::join!(
         opensub.search(&query),
         opensub_pub.search(&query),
         subdl.search(&query),
         tsukihime.search(&query),
+        xunlei.search(&query),
         tosho.search(&query)
     );
 
     let mut candidates = Vec::new();
-    for r in [r1, r1b, r2, r3, r4].into_iter().flatten() {
+    for r in [r1, r1b, r2, r3, r3b, r4].into_iter().flatten() {
         candidates.extend(r);
     }
     candidates.sort_by(|a, b| b.score.cmp(&a.score));
@@ -8996,6 +9032,7 @@ async fn fetch_online_english_cues(
             "opensubtitles_v3" => opensub_pub.download(&cand).await,
             "subdl" => subdl.download(&cand).await,
             "tsukihime" => tsukihime.download(&cand).await,
+            "xunlei" => xunlei.download(&cand).await,
             "animetosho" => tosho.download(&cand).await,
             _ => continue,
         };

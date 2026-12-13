@@ -583,6 +583,7 @@ pub fn extract_all_subtitles(
 /// (handles `S01E02`, `Chernobyl_S01E02`, `1x02`, `EP02`, `E02`, `第02集`, `[02]`, `02.chs.srt`,
 /// and season folder names like `Season 1/02.srt`).
 pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>) {
+    static RE_SXE: OnceLock<Regex> = OnceLock::new();
     static RE_1X02: OnceLock<Regex> = OnceLock::new();
     static RE_EP_ONLY: OnceLock<Regex> = OnceLock::new();
     static RE_LEADING_NUM: OnceLock<Regex> = OnceLock::new();
@@ -598,6 +599,19 @@ pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>)
 
     let mut season = parsed.season;
     let mut episode = parsed.episode;
+
+    // Try `S01E02` without Unicode `\b` so CJK-adjacent tags like `街角魔族S01E01` match cleanly
+    if episode.is_none() {
+        let re = RE_SXE.get_or_init(|| {
+            Regex::new(r"(?i)(?:^|[^0-9a-z])s(\d{1,2})[\s._-]*e(\d{1,4})(?:[^0-9a-z]|$)").unwrap()
+        });
+        if let Some(caps) = re.captures(&clean_base) {
+            if season.is_none() {
+                season = caps[1].parse().ok();
+            }
+            episode = caps[2].parse().ok();
+        }
+    }
 
     // Try `1x02`
     if episode.is_none() {
@@ -2370,6 +2384,316 @@ impl SubtitleProvider for R3SubProvider {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Xunlei Oracle Provider — 100% Free Zero-Key Chinese Anime/TV/Movie Fansubs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct XunleiResponse {
+    #[serde(default)]
+    data: Vec<XunleiItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct XunleiItem {
+    #[serde(default)]
+    cid: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    ext: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    simple_name: String,
+    #[serde(default)]
+    languages: Vec<String>,
+}
+
+fn re_trailing_ep_code() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)[sS]\d{1,2}[eE]\d{1,3}|[eE][pP]?\d{1,3}").unwrap())
+}
+
+fn is_probably_cjk_title(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn is_probably_kana_only_jp(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c))
+}
+
+fn score_xunlei_candidate(
+    item: &XunleiItem,
+    query: &SubtitleSearchQuery,
+    query_variants: &[String],
+) -> Option<SubtitleCandidate> {
+    if !item.url.starts_with("http") {
+        return None;
+    }
+    let ext = item.ext.trim().to_lowercase();
+    if !matches!(ext.as_str(), "ass" | "ssa" | "srt" | "vtt") {
+        return None;
+    }
+
+    let (want_zh, want_en) = query_wants_languages(&query.languages);
+    let lang_joined = item.languages.join(" ").to_lowercase();
+    let combined_meta = format!("{} {} {}", lang_joined, item.simple_name, item.name).to_lowercase();
+
+    let is_zh = lang_joined.contains("简")
+        || lang_joined.contains("繁")
+        || lang_joined.contains("中")
+        || lang_joined.contains("双语")
+        || lang_joined.contains("zh")
+        || lang_joined.contains("chi")
+        || combined_meta.contains("简体")
+        || combined_meta.contains("繁体")
+        || combined_meta.contains("簡體")
+        || combined_meta.contains("繁體")
+        || combined_meta.contains("中文字幕")
+        || combined_meta.contains("双语")
+        || combined_meta.contains(".chs.")
+        || combined_meta.contains(".cht.")
+        || combined_meta.contains(".sc.")
+        || combined_meta.contains(".tc.")
+        || combined_meta.contains(".gb.")
+        || combined_meta.contains(".big5.")
+        || combined_meta.contains("繁日")
+        || combined_meta.contains("简日");
+
+    let is_en = lang_joined.contains("英")
+        || lang_joined.contains("eng")
+        || combined_meta.contains(".eng.")
+        || combined_meta.contains(".en.");
+
+    // Reject obvious Russian/Korean/etc. uploads when Chinese is not present
+    let is_other_foreign = combined_meta.contains("серия")
+        || lang_joined.contains("俄")
+        || lang_joined.contains("韩")
+        || lang_joined.contains("法")
+        || lang_joined.contains("西")
+        || lang_joined.contains("阿");
+    if is_other_foreign && !is_zh && !is_en {
+        return None;
+    }
+
+    if want_zh && !want_en && !is_zh {
+        return None;
+    }
+    if want_en && !want_zh && !is_en {
+        return None;
+    }
+    if !is_zh && !is_en {
+        return None;
+    }
+
+    // Strict episode & season guard
+    let (ns, ne) = parse_episode_key_from_filename(&item.name);
+    let (ss, se) = parse_episode_key_from_filename(&item.simple_name);
+    let eff_ep = ne.or(se);
+    let eff_season = ns.or(ss);
+
+    if let Some(target_ep) = query.episode {
+        if let Some(ep) = eff_ep {
+            if ep != target_ep {
+                return None;
+            }
+        }
+        if let (Some(target_s), Some(found_s)) = (query.season, eff_season) {
+            if found_s != target_s {
+                return None;
+            }
+        }
+    }
+
+    // Strip embedded S01E01 suffix from simple_name so "繁体[ASS]街角魔族S01E01" scores 92 against "街角魔族"
+    let clean_simple = re_trailing_ep_code()
+        .replace_all(&item.simple_name, " ")
+        .to_string();
+    let mut best_rel = 0i32;
+    for qv in query_variants {
+        if qv.trim().is_empty() {
+            continue;
+        }
+        best_rel = best_rel.max(score_title_relevance(&item.name, qv));
+        best_rel = best_rel.max(score_title_relevance(&clean_simple, qv));
+    }
+
+    let mut score = if best_rel >= 80 {
+        let mut s = 88;
+        if ext == "ass" {
+            s += 4;
+        } else if ext == "srt" {
+            s += 2;
+        }
+        if combined_meta.contains("双语") || combined_meta.contains("简") {
+            s += 2;
+        }
+        s.min(95)
+    } else if best_rel >= 50 {
+        72 + if ext == "ass" { 4 } else { 0 }
+    } else {
+        best_rel.min(45)
+    };
+
+    // If searching a specific episode and candidate carries NO episode marker, demote so movies don't slip in
+    if query.episode.is_some() && eff_ep.is_none() {
+        score = (score - 35).max(10);
+    }
+
+    let language = if is_zh {
+        if (lang_joined.contains("繁") || combined_meta.contains("繁体") || combined_meta.contains(".tc.") || combined_meta.contains(".cht."))
+            && !(lang_joined.contains("简") || combined_meta.contains("简体") || combined_meta.contains(".sc.") || combined_meta.contains(".chs."))
+        {
+            "zh-Hant".to_string()
+        } else {
+            "zh-Hans".to_string()
+        }
+    } else {
+        "en".to_string()
+    };
+
+    let filename = if item.name.trim().is_empty() {
+        format!("{}.{ext}", item.simple_name.trim())
+    } else {
+        item.name.trim().to_string()
+    };
+
+    let id = if !item.cid.is_empty() {
+        item.cid.clone()
+    } else {
+        item.url.clone()
+    };
+
+    Some(SubtitleCandidate {
+        id,
+        provider: "xunlei".to_string(),
+        language,
+        filename,
+        download_url: item.url.clone(),
+        score,
+    })
+}
+
+#[derive(Clone)]
+pub struct XunleiProvider {
+    http: Client,
+}
+
+impl XunleiProvider {
+    pub fn new(http: Client) -> Self {
+        Self { http }
+    }
+
+    async fn fetch_items(&self, q: &str) -> AppResult<Vec<XunleiItem>> {
+        let resp = self
+            .http
+            .get("https://api-shoulei-ssl.xunlei.com/oracle/subtitle")
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(8))
+            .query(&[("name", q)])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(vec![]);
+        }
+        let parsed: XunleiResponse = resp.json().await.unwrap_or(XunleiResponse { data: vec![] });
+        Ok(parsed.data)
+    }
+}
+
+#[async_trait]
+impl SubtitleProvider for XunleiProvider {
+    fn name(&self) -> &'static str {
+        "xunlei"
+    }
+
+    async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
+        let mut variants: Vec<String> = Vec::new();
+        for alt in &query.alt_titles {
+            let t = alt.trim();
+            if !t.is_empty() && !variants.iter().any(|v| v.eq_ignore_ascii_case(t)) {
+                variants.push(t.to_string());
+            }
+        }
+        let primary = query.title.trim();
+        if !primary.is_empty() && !variants.iter().any(|v| v.eq_ignore_ascii_case(primary)) {
+            variants.push(primary.to_string());
+        }
+        if variants.is_empty() {
+            return Ok(vec![]);
+        }
+        // Prefer Chinese titles first, then English/Latin, then Japanese Kana last
+        variants.sort_by_key(|t| {
+            if is_probably_cjk_title(t) && !is_probably_kana_only_jp(t) {
+                0u8
+            } else if !is_probably_kana_only_jp(t) {
+                1u8
+            } else {
+                2u8
+            }
+        });
+
+        let mut search_terms: Vec<String> = Vec::new();
+        for v in variants.iter().take(2) {
+            match (query.season, query.episode) {
+                (Some(s), Some(e)) => {
+                    search_terms.push(format!("{v} S{s:02}E{e:02}"));
+                    if s == 1 {
+                        search_terms.push(format!("{v} {e:02}"));
+                    }
+                }
+                (None, Some(e)) => {
+                    search_terms.push(format!("{v} {e:02}"));
+                }
+                _ => {
+                    search_terms.push(v.clone());
+                }
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for term in search_terms.into_iter().take(3) {
+            if let Ok(items) = self.fetch_items(&term).await {
+                for item in items {
+                    if let Some(cand) = score_xunlei_candidate(&item, query, &variants) {
+                        if seen.insert(cand.id.clone()) {
+                            out.push(cand);
+                        }
+                    }
+                }
+            }
+            // Early exit once we already have strong qualifying hits
+            if out.iter().filter(|c| c.score >= 85).count() >= 4 {
+                break;
+            }
+        }
+
+        out.sort_by(|a, b| b.score.cmp(&a.score));
+        out.truncate(15);
+        Ok(out)
+    }
+
+    async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let resp = self
+            .http
+            .get(&candidate.download_url)
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "迅雷字幕下载失败 (HTTP {})",
+                resp.status()
+            )));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 6. Embedded Subtitle Extraction via ffprobe/ffmpeg + OpenAI/Ollama Translator
 // ---------------------------------------------------------------------------
 
@@ -3032,5 +3356,62 @@ mod tests {
 
         let picked = select_best_embedded_text_stream(&streams).unwrap();
         assert_eq!(picked.index, 6, "must skip Forced default track #7 and pick full track #6");
+    }
+
+    #[test]
+    fn xunlei_scorer_accepts_exact_chinese_anime_and_rejects_wrong_episode_or_movie() {
+        let q = SubtitleSearchQuery {
+            tmdb_id: Some(88806),
+            imdb_id: None,
+            media_type: Some("tv".into()),
+            title: "まちカドまぞく".into(),
+            alt_titles: vec!["街角魔族".into()],
+            season: Some(1),
+            episode: Some(1),
+            languages: vec!["zh-Hans".into(), "zh-Hant".into()],
+        };
+        let variants = vec!["街角魔族".to_string(), "まちカドまぞく".to_string()];
+
+        let good = XunleiItem {
+            cid: "abc1".into(),
+            url: "https://subtitle.v.geilijiasu.com/17/54/abc1.ass".into(),
+            ext: "ass".into(),
+            name: "Machikado Mazoku - 01.[Airota&Nekomoe kissaten].TC.ass".into(),
+            simple_name: "繁体[ASS]街角魔族S01E01".into(),
+            languages: vec!["繁体".into()],
+        };
+        let c = score_xunlei_candidate(&good, &q, &variants).unwrap();
+        assert!(c.score >= 90, "expected >=90, got {}", c.score);
+        assert_eq!(c.language, "zh-Hant");
+
+        // Wrong episode must be filtered out completely
+        let wrong_ep = XunleiItem {
+            name: "Machikado Mazoku - 05.ass".into(),
+            simple_name: "简体[ASS]街角魔族S01E05".into(),
+            ..good.clone()
+        };
+        assert!(score_xunlei_candidate(&wrong_ep, &q, &variants).is_none());
+
+        // Wrong unrelated movie ("Stigmata.srt") must score <= 45
+        let q2 = SubtitleSearchQuery {
+            tmdb_id: Some(38112),
+            imdb_id: None,
+            media_type: Some("tv".into()),
+            title: "The Qwaser of Stigmata".into(),
+            alt_titles: vec![],
+            season: Some(1),
+            episode: Some(1),
+            languages: vec!["zh-Hans".into()],
+        };
+        let wrong_movie = XunleiItem {
+            cid: "bad1".into(),
+            url: "https://subtitle.v.geilijiasu.com/00/00/bad1.srt".into(),
+            ext: "srt".into(),
+            name: "Stigmata.srt".into(),
+            simple_name: "简体[SRT]Stigmata".into(),
+            languages: vec!["简体".into()],
+        };
+        let bad = score_xunlei_candidate(&wrong_movie, &q2, &[q2.title.clone()]).unwrap();
+        assert!(bad.score <= 45, "unrelated movie must stay <=45, got {}", bad.score);
     }
 }
