@@ -5,6 +5,7 @@ import { AppShell } from "@/components/app-shell"
 import { DashboardPage } from "@/pages/dashboard-page"
 import { DiscoverPage } from "@/pages/discover-page"
 import { DownloadsPage } from "@/pages/downloads-page"
+import { GuidePage } from "@/pages/guide-page"
 import { LibraryPage } from "@/pages/library-page"
 import { RequestsPage } from "@/pages/requests-page"
 import { SettingsPage } from "@/pages/settings-page"
@@ -31,6 +32,7 @@ export function App() {
             <Route path="downloads" element={<DownloadsPage />} />
             <Route path="library" element={<LibraryPage />} />
             <Route path="tasks" element={<TasksPage />} />
+            <Route path="guide" element={<GuidePage />} />
             <Route path="settings" element={<SettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>

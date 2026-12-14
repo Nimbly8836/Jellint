@@ -12,6 +12,7 @@ import {
   Download,
   Film,
   FolderKanban,
+  HelpCircle,
   Inbox,
   LayoutDashboard,
   Library,
@@ -52,6 +53,7 @@ const PRIMARY_NAV = [
   { to: "/requests", label: "请求队列", shortLabel: "请求", icon: Inbox, end: false },
   { to: "/downloads", label: "下载与搜种", shortLabel: "下载", icon: Download, end: false },
   { to: "/tasks", label: "任务中心", shortLabel: "任务", icon: Activity, end: false },
+  { to: "/guide", label: "运行原理与引导", shortLabel: "引导", icon: HelpCircle, end: false },
 ] as const
 
 const MOBILE_NAV = [
@@ -439,6 +441,15 @@ export function AppShell() {
               <Activity />
             </Button>
             <Button
+              variant={location.pathname === "/guide" ? "secondary" : "ghost"}
+              size="icon-sm"
+              onClick={() => navigate("/guide")}
+              aria-label="运行原理与配置引导"
+              title="运行原理与配置引导"
+            >
+              <HelpCircle />
+            </Button>
+            <Button
               variant={location.pathname === "/settings" ? "secondary" : "ghost"}
               size="icon-sm"
               onClick={() => navigate("/settings")}
@@ -507,6 +518,14 @@ export function AppShell() {
             aria-label="切换明暗"
           >
             {isDark ? <Sun /> : <Moon />}
+          </Button>
+          <Button
+            variant={location.pathname === "/guide" ? "secondary" : "ghost"}
+            size="icon-sm"
+            onClick={() => navigate("/guide")}
+            aria-label="运行原理与引导"
+          >
+            <HelpCircle />
           </Button>
           <Button
             variant="ghost"

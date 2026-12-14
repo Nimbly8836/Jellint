@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Link, useSearchParams } from "react-router-dom"
 import {
   Bot,
   CheckCircle2,
   Download,
+  HelpCircle,
   Plug,
   Plus,
   RefreshCw,
@@ -87,6 +89,17 @@ function previewTemplate(
 
 export function SettingsPage() {
   const queryClient = useQueryClient()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const validTabs = new Set([
+    "autopilot",
+    "services",
+    "downloader",
+    "indexers",
+    "organizer",
+    "subtitles",
+  ])
+  const tabParam = searchParams.get("tab") ?? "autopilot"
+  const activeTab = validTabs.has(tabParam) ? tabParam : "autopilot"
   const settingsQuery = useQuery({
     queryKey: ["settings"],
     queryFn: api.getSettings,
@@ -169,15 +182,26 @@ export function SettingsPage() {
         title="系统设置"
         description="统一配置 Autopilot 全自动托管、TMDB、Jellyfin、Transmission、Torznab/RSS 索引源、硬链接命名模板与内置字幕引擎。"
         actions={
-          <Button
-            size="sm"
-            className="w-full rounded-xl sm:w-auto"
-            disabled={saveMutation.isPending}
-            onClick={() => saveMutation.mutate(form)}
-          >
-            <Save data-icon="inline-start" />
-            {saveMutation.isPending ? "保存中..." : "保存全部设置"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-xl"
+              render={<Link to="/guide" />}
+            >
+              <HelpCircle data-icon="inline-start" />
+              运行原理与引导
+            </Button>
+            <Button
+              size="sm"
+              className="w-full rounded-xl sm:w-auto"
+              disabled={saveMutation.isPending}
+              onClick={() => saveMutation.mutate(form)}
+            >
+              <Save data-icon="inline-start" />
+              {saveMutation.isPending ? "保存中..." : "保存全部设置"}
+            </Button>
+          </div>
         }
       />
 
@@ -226,7 +250,14 @@ export function SettingsPage() {
         ]}
       />
 
-      <Tabs defaultValue="autopilot">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => {
+          const next = new URLSearchParams(searchParams)
+          next.set("tab", String(v))
+          setSearchParams(next, { replace: true })
+        }}
+      >
         <div className="w-full overflow-x-auto pb-1">
           <TabsList className="w-max">
             <TabsTrigger value="autopilot">全自动托管</TabsTrigger>

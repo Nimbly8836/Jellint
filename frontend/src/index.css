@@ -337,10 +337,29 @@
   animation: jellint-fade-up 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+@keyframes jellint-dash-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.jellint-dash-flow {
+  animation: jellint-dash-flow 1.4s linear infinite;
+}
+
+.jellint-dash-flow-reverse {
+  animation: jellint-dash-flow 1.8s linear infinite reverse;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .jellint-atmosphere,
   .jellint-starfield,
-  .jellint-fade-up {
+  .jellint-fade-up,
+  .jellint-dash-flow,
+  .jellint-dash-flow-reverse {
     animation: none;
   }
 }
