@@ -2648,6 +2648,107 @@ async fn get_media_image(
         }
     }
 
+    // 4. Self-healing fallback: when Jellyfin & local disk have no artwork yet and poster_path
+    //    is still NULL (typical for newly added/split titles), resolve poster/backdrop from TMDB
+    //    once, cache the paths in SQLite, and persist `poster.jpg` / `fanart.jpg` to the NAS folder
+    //    so both Jellint and Jellyfin immediately get crisp local cover art.
+    if media.tmdb_id > 0 && !settings.tmdb.api_key.trim().is_empty() {
+        let missing_db_path = if is_backdrop {
+            media.backdrop_path.as_deref().is_none_or(|s| s.trim().is_empty())
+        } else {
+            media.poster_path.as_deref().is_none_or(|s| s.trim().is_empty())
+        };
+        if missing_db_path {
+            let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+            if let Ok(detail) = tmdb.detail(&media.media_type, media.tmdb_id).await {
+                let p_path = detail
+                    .summary
+                    .poster_path
+                    .filter(|s| !s.trim().is_empty());
+                let b_path = detail
+                    .summary
+                    .backdrop_path
+                    .filter(|s| !s.trim().is_empty());
+
+                if p_path.is_some() || b_path.is_some() {
+                    let _ = sqlx::query(
+                        "UPDATE media_items \
+                         SET poster_path = COALESCE(NULLIF(poster_path, ''), ?), \
+                             backdrop_path = COALESCE(NULLIF(backdrop_path, ''), ?), \
+                             updated_at = datetime('now') \
+                         WHERE id = ?",
+                    )
+                    .bind(&p_path)
+                    .bind(&b_path)
+                    .bind(media.id)
+                    .execute(state.db.pool())
+                    .await;
+                }
+
+                let chosen_rel = if is_backdrop { b_path } else { p_path };
+                if let Some(rel) = chosen_rel {
+                    let size = if is_backdrop { "w1280" } else { "w500" };
+                    let url = format!("https://image.tmdb.org/t/p/{size}{rel}");
+                    if let Ok(resp) = state
+                        .http
+                        .get(&url)
+                        .timeout(std::time::Duration::from_secs(10))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            let ct = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("image/jpeg")
+                                .to_string();
+                            if let Ok(bytes) = resp.bytes().await {
+                                if !bytes.is_empty() {
+                                    // Persist local poster.jpg / fanart.jpg into NAS directory so Jellyfin picks it up too
+                                    if let Some(raw_path) = media
+                                        .library_path
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        let local = PathBuf::from(map_jellyfin_path_to_local(
+                                            raw_path,
+                                            &settings.jellyfin.path_prefix,
+                                            &settings.jellyfin.local_path_prefix,
+                                        ));
+                                        let target_dir = if local.is_file() {
+                                            local.parent().map(PathBuf::from)
+                                        } else if local.is_dir() {
+                                            Some(local)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(dir) = target_dir {
+                                            let dest_name = if is_backdrop {
+                                                "fanart.jpg"
+                                            } else {
+                                                "poster.jpg"
+                                            };
+                                            let dest = dir.join(dest_name);
+                                            let bytes_c = bytes.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                if !dest.exists() {
+                                                    let _ = std::fs::write(&dest, &bytes_c);
+                                                }
+                                            })
+                                            .await;
+                                        }
+                                    }
+                                    return build_img_resp(ct, bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     StatusCode::NOT_FOUND.into_response()
 }
 
