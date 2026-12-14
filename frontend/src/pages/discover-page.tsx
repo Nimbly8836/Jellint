@@ -874,7 +874,6 @@ export function DiscoverPage() {
         iconTone="bg-chart-1/15 text-chart-1 ring-chart-1/30"
         eyebrow="TMDB 发现"
         title="发现影视与番剧"
-        description="基于本地片库的个性推荐、Seerr 风格多维筛选，以及点击导演/演员/厂牌/类型的联动探索。"
         inlineSlot={
           isPersonView ? (
             <Badge
