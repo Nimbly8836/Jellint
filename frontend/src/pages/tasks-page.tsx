@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Link } from "react-router-dom"
 import {
   Activity,
   Bot,
@@ -7,6 +8,7 @@ import {
   ChevronRight,
   Clock,
   Download,
+  HelpCircle,
   ListChecks,
   RefreshCw,
   RotateCcw,
@@ -352,6 +354,15 @@ export function TasksPage() {
             >
               <Subtitles data-icon="inline-start" />
               {autoGrabMutation.isPending ? "启动中..." : "抓缺失字幕"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              render={<Link to="/guide#tasks" />}
+            >
+              <HelpCircle data-icon="inline-start" />
+              任务说明
             </Button>
             <Button
               size="sm"

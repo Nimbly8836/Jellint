@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Link } from "react-router-dom"
+import { Link, useLocation } from "react-router-dom"
 import {
   Activity,
   ArrowRight,
@@ -11,7 +11,9 @@ import {
   Download,
   Film,
   FolderKanban,
+  FolderSync,
   HelpCircle,
+  ListChecks,
   Pause,
   Play,
   Rss,
@@ -96,9 +98,70 @@ const BUILT_IN_FEATURES = [
   },
 ] as const
 
+const TASK_TYPE_GUIDE = [
+  {
+    kind: "sync",
+    badge: "同步 · sync",
+    title: "媒体库同步与全自动巡检",
+    icon: FolderSync,
+    tone: "bg-chart-3/15 text-chart-3",
+    examples: ["从 Jellyfin 增量同步已有库", "Autopilot 全自动定时巡检"],
+    trigger: "手动点击「同步 / 全自动巡检」，或由 Autopilot 定时触发",
+    behavior:
+      "只读拉取 Jellyfin 资料库（自动忽略排除库），刷新本地缺字幕与命名状态；Autopilot 会按顺序依次串联下方 6 个巡检子步骤。",
+    safety: "不改动任何视频文件，可随时重复运行。",
+  },
+  {
+    kind: "download",
+    badge: "下载 · download",
+    title: "自动搜种、推种与入库追踪",
+    icon: Download,
+    tone: "bg-chart-1/15 text-chart-1",
+    examples: ["求片自动搜种推种", "下载页手动推送种子", "完成后硬链接入库"],
+    trigger: "发现页求片、请求队列重试、下载页手动推种",
+    behavior:
+      "并发检索已启用的 Torznab / 番剧 RSS → 按规则打分（模糊灰区交 LLM 复核防错片）→ 推送 Transmission 并打上 jellint 标签，完成后自动硬链接入库。",
+    safety: "任务中心默认只展示 Jellint 自身发起的任务，不干扰外部做种。",
+  },
+  {
+    kind: "organize",
+    badge: "整理 · organize",
+    title: "硬链重命名、体检与字幕去重",
+    icon: FolderKanban,
+    tone: "bg-chart-2/15 text-chart-2",
+    examples: ["单部/批量规范整理", "剧集分季文件整理", "LLM 目录体检", "重复字幕字节去重"],
+    trigger: "媒体库「预览整理 / 整理剧集文件」、文件检查页清理、Autopilot 自动整理",
+    behavior:
+      "先 dry-run 预览路径变更再执行；优先硬链接零空间整理不伤保种；自动避开 OP/ED/映像特典，清理重复字幕副本时永远保留主字幕。",
+    safety: "不覆盖同名文件，所有危险删除操作均有二次确认。",
+  },
+  {
+    kind: "subtitle",
+    badge: "字幕 · subtitle",
+    title: "多语抓字幕、验轴与 LLM 翻译",
+    icon: Subtitles,
+    tone: "bg-chart-6/15 text-chart-6",
+    examples: ["单条字幕下载验轴", "剧集整季包拆解", "批量/巡检补中字", "LLM 双语 ASS 翻译"],
+    trigger: "搜字幕手动下载、媒体库批量自动抓字幕、LLM 一键翻译、Autopilot 补字",
+    behavior:
+      "TMDB 多语言片名 7 源并发检索 → 离线参考轴 FFT 对齐（自动移轴/分段校准）→ 错轴自动记入黑名单并顺延测试后续候选；LLM 翻译带断点缓存与 429 限流熔断。",
+    safety: "运行中随时可点「取消」（连带终止 ffmpeg 子进程），失败可「原地重试」不堆叠新任务。",
+  },
+] as const
+
 export function GuidePage() {
+  const location = useLocation()
   const [selectedStage, setSelectedStage] = useState<StageId>("discover")
   const [autoPlay, setAutoPlay] = useState(true)
+
+  useEffect(() => {
+    if (location.hash === "#tasks") {
+      const el = document.getElementById("tasks")
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" })
+      }
+    }
+  }, [location.hash])
 
   const settingsQuery = useQuery({
     queryKey: ["settings"],
@@ -410,6 +473,47 @@ export function GuidePage() {
   const optionalDone = optionalItems.filter((i) => i.configured).length
   const activeStage = stages.find((st) => st.id === selectedStage) ?? stages[0]
   const autopilotActive = Boolean(s?.autopilot.enabled)
+  const autopilotSteps = useMemo(
+    () => [
+      {
+        num: "1",
+        label: "同步 Jellyfin 媒体库",
+        enabled: Boolean(s?.autopilot.auto_sync_jellyfin),
+        desc: "增量拉取新片并更新字幕覆盖率与命名规范状态",
+      },
+      {
+        num: "2",
+        label: "重试待搜种求片请求",
+        enabled: Boolean(s?.autopilot.auto_retry_requests),
+        desc: "对未找到种子的求片自动复搜 Torznab / RSS",
+      },
+      {
+        num: "3",
+        label: "清理重复垃圾字幕",
+        enabled: Boolean(s?.autopilot.auto_cleanup_dup_subtitles),
+        desc: "字节去重冗余字幕编号副本，始终保留主字幕",
+      },
+      {
+        num: "4",
+        label: "自动整理规范命名",
+        enabled: Boolean(s?.autopilot.auto_organize_library),
+        desc: "按模板硬链/重命名待整理条目并补充 tmdbid",
+      },
+      {
+        num: "5",
+        label: "轮询抓取缺失中字",
+        enabled: Boolean(s?.autopilot.auto_grab_subtitles),
+        desc: "多语言 7 源并发检索 + FFT 验轴 + 跳过黑名单",
+      },
+      {
+        num: "6",
+        label: "LLM 双语翻译兜底",
+        enabled: Boolean(s?.autopilot.auto_llm_translate_fallback && s?.subtitles.llm_enabled),
+        desc: "无中字时提取内封或拉取已验轴英字生成双语 ASS",
+      },
+    ],
+    [s]
+  )
 
   // Node X centers inside viewBox 0..1080
   const nodePositions: Array<{ id: StageId; cx: number }> = [
@@ -842,6 +946,160 @@ export function GuidePage() {
                   <ArrowRight data-icon="inline-end" />
                 </Button>
               </div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Task Types & Autopilot Execution Reference */}
+      <Card
+        id="tasks"
+        className="scroll-mt-6 rounded-2xl border-0 bg-card/90 shadow-xs ring-1 ring-border/80"
+      >
+        <CardContent className="flex flex-col gap-5 p-5">
+          <BentoCardHeader
+            icon={ListChecks}
+            iconTone="bg-chart-4/15 text-chart-4"
+            title="各种后台任务说明（对应「任务中心」4 大分类）"
+            description="了解每类后台任务何时触发、在后台做什么、以及是否支持取消或原地重试"
+            action={
+              <Button
+                size="sm"
+                variant="outline"
+                className="rounded-xl"
+                render={<Link to="/tasks" />}
+              >
+                前往任务中心
+                <ArrowRight data-icon="inline-end" />
+              </Button>
+            }
+          />
+
+          <div className="grid gap-3.5 md:grid-cols-2">
+            {TASK_TYPE_GUIDE.map((item) => {
+              const Icon = item.icon
+              return (
+                <div
+                  key={item.kind}
+                  className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-4"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div
+                        className={cn(
+                          "flex size-8 shrink-0 items-center justify-center rounded-lg",
+                          item.tone
+                        )}
+                      >
+                        <Icon className="size-4" />
+                      </div>
+                      <span className="text-sm font-semibold">{item.title}</span>
+                    </div>
+                    <Badge variant="secondary" className="font-mono text-[11px]">
+                      {item.badge}
+                    </Badge>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {item.examples.map((ex) => (
+                      <Badge key={ex} variant="outline" className="text-[11px]">
+                        {ex}
+                      </Badge>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-col gap-1 text-xs leading-relaxed text-muted-foreground">
+                    <div>
+                      <span className="font-medium text-foreground">触发方式：</span>
+                      {item.trigger}
+                    </div>
+                    <div>
+                      <span className="font-medium text-foreground">执行内容：</span>
+                      {item.behavior}
+                    </div>
+                    <div>
+                      <span className="font-medium text-foreground">安全与控制：</span>
+                      {item.safety}
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+
+          {/* Autopilot 6-Step Live Pipeline Strip */}
+          <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Bot className="size-4 text-primary" />
+                <span className="text-sm font-semibold">
+                  Autopilot 全自动巡检 6 步执行顺序
+                </span>
+                <Badge
+                  className={cn(
+                    "border-0 text-[11px]",
+                    autopilotActive
+                      ? "bg-success/15 text-success"
+                      : "bg-muted text-muted-foreground"
+                  )}
+                >
+                  {autopilotActive
+                    ? `定时托管已开启 · 每 ${s?.autopilot.interval_minutes} 分钟`
+                    : "定时托管已关闭（可手动点「全自动巡检」单次运行）"}
+                </Badge>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="rounded-xl"
+                render={<Link to="/settings?tab=autopilot" />}
+              >
+                调整巡检开关
+                <ArrowRight data-icon="inline-end" />
+              </Button>
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {autopilotSteps.map((step) => (
+                <div
+                  key={step.num}
+                  className={cn(
+                    "flex items-start gap-2.5 rounded-xl border px-3 py-2.5",
+                    step.enabled
+                      ? "border-border/75 bg-card/80"
+                      : "border-border/50 bg-background/30 opacity-65"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-semibold tabular-nums",
+                      step.enabled
+                        ? "bg-success/15 text-success"
+                        : "bg-muted text-muted-foreground"
+                    )}
+                  >
+                    {step.num}
+                  </span>
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {step.label}
+                      </span>
+                      <span
+                        className={cn(
+                          "shrink-0 text-[10px] font-medium",
+                          step.enabled ? "text-success" : "text-muted-foreground"
+                        )}
+                      >
+                        {step.enabled ? "已开启" : "已跳过"}
+                      </span>
+                    </div>
+                    <span className="text-[11px] leading-snug text-muted-foreground">
+                      {step.desc}
+                    </span>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         </CardContent>
