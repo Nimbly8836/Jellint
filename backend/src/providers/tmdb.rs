@@ -46,6 +46,18 @@ pub struct TmdbEpisodeSummary {
     pub air_date: Option<String>,
 }
 
+/// Multilingual title bundle resolved from TMDB (`en-US` + `translations` + `alternative_titles` + `external_ids`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbMultilingualTitles {
+    pub en_title: Option<String>,
+    pub zh_cn_title: Option<String>,
+    pub zh_tw_title: Option<String>,
+    pub original_title: Option<String>,
+    #[serde(default)]
+    pub alt_titles: Vec<String>,
+    pub imdb_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TmdbGenre {
     pub id: i64,
@@ -1071,6 +1083,170 @@ impl TmdbClient {
                 air_date: e.air_date,
             })
             .collect())
+    }
+
+    /// Fetches English, Simplified/Traditional Chinese, original, and alternative titles plus IMDb ID
+    /// in a single TMDB request (`append_to_response=translations,alternative_titles,external_ids`).
+    pub async fn fetch_multilingual_titles(
+        &self,
+        media_type: &str,
+        tmdb_id: i64,
+    ) -> Option<TmdbMultilingualTitles> {
+        let api_key = self.settings.api_key.trim();
+        if api_key.is_empty() || tmdb_id <= 0 {
+            return None;
+        }
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/{kind}/{tmdb_id}"))
+            .timeout(std::time::Duration::from_secs(8))
+            .query(&[
+                ("api_key", api_key),
+                ("language", "en-US"),
+                (
+                    "append_to_response",
+                    "translations,alternative_titles,external_ids",
+                ),
+            ])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+
+        #[derive(Deserialize)]
+        struct RawTransData {
+            title: Option<String>,
+            name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct RawTransEntry {
+            iso_639_1: Option<String>,
+            iso_3166_1: Option<String>,
+            data: Option<RawTransData>,
+        }
+        #[derive(Deserialize)]
+        struct RawTransWrap {
+            #[serde(default)]
+            translations: Vec<RawTransEntry>,
+        }
+        #[derive(Deserialize)]
+        struct RawAltEntry {
+            iso_3166_1: Option<String>,
+            title: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct RawAltWrap {
+            #[serde(default)]
+            titles: Vec<RawAltEntry>,
+            #[serde(default)]
+            results: Vec<RawAltEntry>,
+        }
+        #[derive(Deserialize)]
+        struct RawExtIds {
+            imdb_id: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct RawMultiResp {
+            title: Option<String>,
+            name: Option<String>,
+            original_title: Option<String>,
+            original_name: Option<String>,
+            translations: Option<RawTransWrap>,
+            alternative_titles: Option<RawAltWrap>,
+            external_ids: Option<RawExtIds>,
+        }
+
+        let raw: RawMultiResp = resp.json().await.ok()?;
+        let mut en_title = raw
+            .title
+            .or(raw.name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let original_title = raw
+            .original_title
+            .or(raw.original_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut zh_cn_title: Option<String> = None;
+        let mut zh_tw_title: Option<String> = None;
+
+        if let Some(tw) = raw.translations {
+            for t in tw.translations {
+                let lang = t.iso_639_1.as_deref().unwrap_or("");
+                let region = t.iso_3166_1.as_deref().unwrap_or("");
+                let val = t
+                    .data
+                    .and_then(|d| d.title.or(d.name))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let Some(val) = val else { continue };
+                match (lang, region) {
+                    ("en", "US") | ("en", "GB") if en_title.is_none() => en_title = Some(val),
+                    ("zh", "CN") if zh_cn_title.is_none() => zh_cn_title = Some(val),
+                    ("zh", "TW") | ("zh", "HK") if zh_tw_title.is_none() => zh_tw_title = Some(val),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut alt_titles = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        if let Some(ref en) = en_title {
+            seen.insert(en.to_lowercase());
+        }
+        if let Some(ref cn) = zh_cn_title {
+            seen.insert(cn.to_lowercase());
+        }
+        if let Some(ref tw) = zh_tw_title {
+            seen.insert(tw.to_lowercase());
+        }
+        if let Some(ref orig) = original_title {
+            seen.insert(orig.to_lowercase());
+        }
+
+        if let Some(alts) = raw.alternative_titles {
+            let entries = if !alts.titles.is_empty() {
+                alts.titles
+            } else {
+                alts.results
+            };
+            // Prioritize English/US/GB, then JP (often Romaji!), then CN/TW/HK
+            for target_regions in [&["US", "GB", "CA", "AU"][..], &["JP"][..], &["CN", "TW", "HK"][..]] {
+                for e in &entries {
+                    if alt_titles.len() >= 6 {
+                        break;
+                    }
+                    let reg = e.iso_3166_1.as_deref().unwrap_or("");
+                    if target_regions.contains(&reg) {
+                        if let Some(ref t) = e.title {
+                            let trimmed = t.trim();
+                            if trimmed.chars().count() >= 2 && seen.insert(trimmed.to_lowercase()) {
+                                alt_titles.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let imdb_id = raw
+            .external_ids
+            .and_then(|e| e.imdb_id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("tt") && s.len() >= 5);
+
+        Some(TmdbMultilingualTitles {
+            en_title,
+            zh_cn_title,
+            zh_tw_title,
+            original_title,
+            alt_titles,
+            imdb_id,
+        })
     }
 }
 

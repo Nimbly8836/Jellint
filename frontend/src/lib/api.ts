@@ -488,6 +488,15 @@ export interface SubtitleCandidate {
   filename: string
   download_url: string
   score: number
+  rejected?: boolean
+  rejection_reason?: string | null
+  rejection_source?: string | null
+}
+
+export interface RejectSubtitleResponse {
+  ok: boolean
+  count: number
+  message: string
 }
 
 export interface TimingSegment {
@@ -910,15 +919,49 @@ export const api = {
     lang: "zh" | "en" | "all" = "zh",
     season?: number,
     episode?: number,
-    mediaType?: string
+    mediaType?: string,
+    mediaId?: number,
+    relativePath?: string
   ) =>
     request<SubtitleCandidate[]>(
       `/api/subtitles/search?title=${encodeURIComponent(title)}${
         tmdbId ? `&tmdb_id=${tmdbId}` : ""
-      }${mediaType ? `&media_type=${encodeURIComponent(mediaType)}` : ""}&lang=${encodeURIComponent(lang)}${
+      }${mediaId ? `&media_id=${mediaId}` : ""}${
+        mediaType ? `&media_type=${encodeURIComponent(mediaType)}` : ""
+      }${
+        relativePath ? `&relative_path=${encodeURIComponent(relativePath)}` : ""
+      }&lang=${encodeURIComponent(lang)}${
         season !== undefined ? `&season=${season}` : ""
       }${episode !== undefined ? `&episode=${episode}` : ""}`
     ),
+  rejectSubtitle: (payload: {
+    media_id: number
+    provider: string
+    candidate_id: string
+    download_url: string
+    filename: string
+    relative_path?: string
+    episode?: number
+    reason?: string
+  }) =>
+    request<RejectSubtitleResponse>("/api/subtitles/reject", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  clearSubtitleRejections: (
+    mediaId: number,
+    relativePath?: string,
+    episode?: number
+  ) => {
+    const qs = new URLSearchParams()
+    if (relativePath) qs.set("relative_path", relativePath)
+    if (episode !== undefined) qs.set("episode", String(episode))
+    const q = qs.toString()
+    return request<RejectSubtitleResponse>(
+      `/api/subtitles/rejections/${mediaId}${q ? `?${q}` : ""}`,
+      { method: "DELETE" }
+    )
+  },
   downloadSubtitle: (payload: {
     media_id: number
     provider: string

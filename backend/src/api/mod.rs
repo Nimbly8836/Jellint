@@ -52,13 +52,14 @@ use crate::providers::subtitle::{
     convert_trad_to_simp_bytes, extract_all_subtitles, extract_best_subtitle,
     extract_embedded_text_cues_with_pid, load_cached_cues, normalize_lang_tag,
     parse_episode_key_from_filename, save_cached_cues, score_title_relevance, subtitle_cache_path,
-    AnimeToshoProvider, ExtractedSubtitleFile, OpenAiSubtitleTranslator, OpenSubtitlesProvider,
-    OpenSubtitlesPublicProvider, R3SubProvider, SubDlProvider, SubtitleCandidate, SubtitleProvider,
-    SubtitleSearchQuery, TsukiHimeProvider, XunleiProvider,
+    canonical_subtitle_rejection_key, AnimeToshoProvider, ExtractedSubtitleFile,
+    OpenAiSubtitleTranslator, OpenSubtitlesProvider, OpenSubtitlesPublicProvider, R3SubProvider,
+    SubDlProvider, SubtitleCandidate, SubtitleProvider, SubtitleSearchQuery, TsukiHimeProvider,
+    XunleiProvider,
 };
 use crate::providers::tmdb::{
-    TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbPersonFilmography, TmdbPersonSummary,
-    TmdbSummary,
+    TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbMultilingualTitles, TmdbPersonFilmography,
+    TmdbPersonSummary, TmdbSummary,
 };
 use crate::providers::torznab::search_torznab;
 
@@ -133,6 +134,8 @@ pub struct AppState {
     pub jobs: JobControlRegistry,
     pub disk_stats_cache: Arc<Mutex<Option<DiskStatsSnapshot>>>,
     pub imdb_id_cache: Arc<Mutex<HashMap<(String, i64), Option<String>>>>,
+    pub multilingual_titles_cache:
+        Arc<Mutex<HashMap<(String, i64), Option<TmdbMultilingualTitles>>>>,
     pub subtitle_autopilot_cursor: Arc<AtomicUsize>,
 }
 
@@ -145,9 +148,169 @@ impl AppState {
             jobs: JobControlRegistry::default(),
             disk_stats_cache: Arc::new(Mutex::new(None)),
             imdb_id_cache: Arc::new(Mutex::new(HashMap::new())),
+            multilingual_titles_cache: Arc::new(Mutex::new(HashMap::new())),
             subtitle_autopilot_cursor: Arc::new(AtomicUsize::new(0)),
         }
     }
+}
+
+/// Increment when timing-verifier accuracy improves so old automatic timing rejections auto-expire
+/// while `user_rejected` manual blacklists stay active forever.
+const SUBTITLE_VERIFIER_VERSION: i64 = 1;
+
+fn compute_video_fingerprint(video_path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(video_path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(format!(
+        "{}|{}|{mtime}",
+        video_path.to_string_lossy(),
+        meta.len()
+    ))
+}
+
+/// Deterministic 128-bit content hash (zero extra crate deps) to catch identical bad subtitles
+/// re-uploaded across different providers under different IDs.
+fn subtitle_content_hash(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x100000001b3u64.wrapping_mul(0x9e3779b97f4a7c15);
+    for (i, &b) in bytes.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add((i as u64).rotate_left(7));
+        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    format!("{:016x}{:016x}:{:x}", h1, h2, bytes.len())
+}
+
+async fn resolve_multilingual_titles(
+    state: &AppState,
+    settings: &AppSettings,
+    media_type: &str,
+    tmdb_id: i64,
+) -> Option<TmdbMultilingualTitles> {
+    if tmdb_id <= 0 {
+        return None;
+    }
+    let key = (
+        if media_type == "tv" { "tv" } else { "movie" }.to_string(),
+        tmdb_id,
+    );
+    if let Ok(cache) = state.multilingual_titles_cache.lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+    }
+    let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+    let resolved = tmdb.fetch_multilingual_titles(&key.0, tmdb_id).await;
+    if let Some(ref info) = resolved {
+        if let Some(ref imdb) = info.imdb_id {
+            if let Ok(mut imdb_cache) = state.imdb_id_cache.lock() {
+                imdb_cache.insert(key.clone(), Some(imdb.clone()));
+            }
+        }
+    }
+    if let Ok(mut cache) = state.multilingual_titles_cache.lock() {
+        cache.insert(key, resolved.clone());
+    }
+    resolved
+}
+
+fn is_latin_query_str(s: &str) -> bool {
+    let latin = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let non_ascii = s
+        .chars()
+        .filter(|c| !c.is_ascii() && c.is_alphanumeric())
+        .count();
+    latin >= 3 && latin >= non_ascii * 2
+}
+
+/// Builds `(primary_title, alt_titles)` from user/media titles + TMDB multilingual metadata.
+/// - When `lang_mode == "en"`, promotes the TMDB English title (e.g. `Final Yamato`) to primary so
+///   English subtitle searches actually search English sites with the English title.
+/// - In all modes, keeps Chinese (CN/TW), English, original, and TMDB aliases in `alt_titles` so
+///   each provider can select its optimal script.
+fn build_multilingual_query_titles(
+    user_title: &str,
+    extra_titles: &[&str],
+    multi: Option<&TmdbMultilingualTitles>,
+    lang_mode: &str,
+) -> (String, Vec<String>) {
+    let mut pool: Vec<String> = Vec::new();
+    let mut push_unique = |s: &str| {
+        let t = s.trim();
+        if !t.is_empty() && !pool.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            pool.push(t.to_string());
+        }
+    };
+
+    if lang_mode == "en" {
+        if let Some(m) = multi {
+            if let Some(ref en) = m.en_title {
+                push_unique(en);
+            }
+            for a in &m.alt_titles {
+                if is_latin_query_str(a) {
+                    push_unique(a);
+                }
+            }
+        }
+        push_unique(user_title);
+        for e in extra_titles {
+            push_unique(e);
+        }
+        if let Some(m) = multi {
+            if let Some(ref orig) = m.original_title {
+                push_unique(orig);
+            }
+            if let Some(ref cn) = m.zh_cn_title {
+                push_unique(cn);
+            }
+            if let Some(ref tw) = m.zh_tw_title {
+                push_unique(tw);
+            }
+            for a in &m.alt_titles {
+                push_unique(a);
+            }
+        }
+    } else {
+        push_unique(user_title);
+        for e in extra_titles {
+            push_unique(e);
+        }
+        if let Some(m) = multi {
+            if let Some(ref en) = m.en_title {
+                push_unique(en);
+            }
+            if let Some(ref cn) = m.zh_cn_title {
+                push_unique(cn);
+            }
+            if let Some(ref tw) = m.zh_tw_title {
+                push_unique(tw);
+            }
+            if let Some(ref orig) = m.original_title {
+                push_unique(orig);
+            }
+            for a in &m.alt_titles {
+                push_unique(a);
+            }
+        }
+    }
+
+    let primary = pool
+        .first()
+        .cloned()
+        .unwrap_or_else(|| user_title.trim().to_string());
+    let alt_titles = if pool.len() > 1 {
+        pool.into_iter().skip(1).collect()
+    } else {
+        vec![]
+    };
+    (primary, alt_titles)
 }
 
 async fn resolve_imdb_id(
@@ -273,11 +436,38 @@ pub struct GrabReleaseResponse {
 pub struct SubtitleSearchParams {
     pub title: String,
     pub tmdb_id: Option<i64>,
+    pub media_id: Option<i64>,
     pub media_type: Option<String>,
+    pub relative_path: Option<String>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
     /// Optional language mode: "zh" (default), "en", or "all"
     pub lang: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RejectSubtitleInput {
+    pub media_id: i64,
+    pub provider: String,
+    pub candidate_id: String,
+    pub download_url: String,
+    pub filename: String,
+    pub relative_path: Option<String>,
+    pub episode: Option<i32>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClearRejectionsQuery {
+    pub relative_path: Option<String>,
+    pub episode: Option<i32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RejectSubtitleResponse {
+    pub ok: bool,
+    pub count: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -776,6 +966,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/autopilot/run", post(run_autopilot))
         .route("/subtitles/search", get(search_subtitles))
         .route("/subtitles/download", post(download_subtitle))
+        .route("/subtitles/reject", post(reject_subtitle_candidate))
+        .route(
+            "/subtitles/rejections/{media_id}",
+            delete(clear_media_subtitle_rejections),
+        )
         .route("/subtitles/auto-grab", post(auto_grab_subtitles))
         .route("/subtitles/dedupe-all", post(dedupe_all_subtitles))
         .route("/subtitles/translate", post(translate_subtitle))
@@ -5857,24 +6052,54 @@ async fn search_subtitles(
     };
     let include_r3sub = lang_mode != "en";
 
-    let imdb_id = match params.tmdb_id {
-        Some(tid) if tid > 0 => {
-            let mt = params
-                .media_type
-                .as_deref()
-                .or_else(|| (params.season.is_some() || params.episode.is_some()).then_some("tv"))
-                .unwrap_or("movie");
-            resolve_imdb_id(&state, &settings, mt, tid).await
-        }
+    let target_media = match params.media_id {
+        Some(mid) if mid > 0 => state.db.get_media(mid).await.ok().flatten(),
         _ => None,
     };
+    let effective_tmdb_id = params
+        .tmdb_id
+        .filter(|id| *id > 0)
+        .or_else(|| target_media.as_ref().map(|m| m.tmdb_id).filter(|id| *id > 0));
+    let effective_media_type = params
+        .media_type
+        .clone()
+        .or_else(|| target_media.as_ref().map(|m| m.media_type.clone()))
+        .or_else(|| (params.season.is_some() || params.episode.is_some()).then(|| "tv".to_string()));
+
+    let multi_titles = match effective_tmdb_id {
+        Some(tid) => {
+            let mt = effective_media_type.as_deref().unwrap_or("movie");
+            resolve_multilingual_titles(&state, &settings, mt, tid).await
+        }
+        None => None,
+    };
+    let imdb_id = multi_titles
+        .as_ref()
+        .and_then(|m| m.imdb_id.clone())
+        .or(match effective_tmdb_id {
+            Some(tid) => {
+                let mt = effective_media_type.as_deref().unwrap_or("movie");
+                resolve_imdb_id(&state, &settings, mt, tid).await
+            }
+            None => None,
+        });
+
+    let mut extra_refs: Vec<&str> = Vec::new();
+    if let Some(ref m) = target_media {
+        extra_refs.push(m.title.as_str());
+        if let Some(ref orig) = m.original_title {
+            extra_refs.push(orig.as_str());
+        }
+    }
+    let (primary_title, alt_titles) =
+        build_multilingual_query_titles(&params.title, &extra_refs, multi_titles.as_ref(), lang_mode);
 
     let query = SubtitleSearchQuery {
-        tmdb_id: params.tmdb_id,
+        tmdb_id: effective_tmdb_id,
         imdb_id,
-        media_type: params.media_type,
-        title: params.title,
-        alt_titles: vec![],
+        media_type: effective_media_type,
+        title: primary_title,
+        alt_titles,
         season: params.season,
         episode: params.episode,
         languages,
@@ -5910,6 +6135,7 @@ async fn search_subtitles(
     );
 
     let mut results = Vec::new();
+    let mut seen_keys = HashSet::new();
     for (provider, res) in [
         ("opensubtitles", opensub_res),
         ("opensubtitles_v3", opensub_pub_res),
@@ -5920,13 +6146,176 @@ async fn search_subtitles(
         ("animetosho", tosho_res),
     ] {
         match res {
-            Ok(items) => results.extend(items),
+            Ok(items) => {
+                for item in items {
+                    let key = canonical_subtitle_rejection_key(
+                        &item.provider,
+                        &item.id,
+                        &item.download_url,
+                    );
+                    if seen_keys.insert(key) {
+                        results.push(item);
+                    }
+                }
+            }
             Err(err) => tracing::warn!(provider, error = %err, "subtitle provider search failed"),
         }
     }
 
-    results.sort_by(|a, b| b.score.cmp(&a.score));
+    // Annotate candidates previously rejected for this exact video file (version-aware negative cache)
+    if let Some(ref media) = target_media {
+        if let Some(raw_path) = media.library_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            let local_media_path = PathBuf::from(map_jellyfin_path_to_local(
+                raw_path,
+                &settings.jellyfin.path_prefix,
+                &settings.jellyfin.local_path_prefix,
+            ));
+            let video_file = if let Some(ref rel) = params.relative_path {
+                resolve_safe_relative_video(&local_media_path, rel).ok()
+            } else if local_media_path.is_file() {
+                Some(local_media_path.clone())
+            } else if local_media_path.is_dir() {
+                find_video_in_dir(&local_media_path, params.episode)
+            } else {
+                None
+            };
+            if let Some(fp) = video_file.as_deref().and_then(compute_video_fingerprint) {
+                if let Ok(rejections) = state
+                    .db
+                    .list_subtitle_rejections_for_video(&fp, SUBTITLE_VERIFIER_VERSION)
+                    .await
+                {
+                    let rej_map: HashMap<String, (String, String)> = rejections
+                        .into_iter()
+                        .map(|r| (r.candidate_key, (r.reason, r.source)))
+                        .collect();
+                    for cand in &mut results {
+                        let key = canonical_subtitle_rejection_key(
+                            &cand.provider,
+                            &cand.id,
+                            &cand.download_url,
+                        );
+                        if let Some((reason, source)) = rej_map.get(&key) {
+                            cand.rejected = true;
+                            cand.rejection_reason = Some(reason.clone());
+                            cand.rejection_source = Some(source.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort active (non-rejected) candidates first by score desc, sinking rejected ones to the bottom
+    results.sort_by(|a, b| a.rejected.cmp(&b.rejected).then_with(|| b.score.cmp(&a.score)));
     Ok(Json(results))
+}
+
+async fn reject_subtitle_candidate(
+    State(state): State<AppState>,
+    Json(input): Json<RejectSubtitleInput>,
+) -> AppResult<Json<RejectSubtitleResponse>> {
+    let media = state
+        .db
+        .get_media(input.media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let raw_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体无本地路径".into()))?;
+    let local_media_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    let video_file = if let Some(ref rel) = input.relative_path {
+        Some(resolve_safe_relative_video(&local_media_path, rel)?)
+    } else if local_media_path.is_file() {
+        Some(local_media_path.clone())
+    } else {
+        find_video_in_dir(&local_media_path, input.episode)
+    };
+    let fp = video_file
+        .as_deref()
+        .and_then(compute_video_fingerprint)
+        .ok_or_else(|| AppError::BadRequest("找不到目标视频文件，无法绑定拉黑指纹".into()))?;
+    let key = canonical_subtitle_rejection_key(
+        &input.provider,
+        &input.candidate_id,
+        &input.download_url,
+    );
+    let reason = input
+        .reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "用户手动标记为错轴/低质字幕".to_string());
+
+    state
+        .db
+        .record_subtitle_rejection(
+            media.id,
+            &fp,
+            &key,
+            None,
+            &input.provider,
+            &input.filename,
+            &reason,
+            "user_rejected",
+            SUBTITLE_VERIFIER_VERSION,
+        )
+        .await?;
+
+    Ok(Json(RejectSubtitleResponse {
+        ok: true,
+        count: 1,
+        message: format!("已拉黑字幕《{}》，后续自动抓取与巡检将永久跳过", input.filename),
+    }))
+}
+
+async fn clear_media_subtitle_rejections(
+    State(state): State<AppState>,
+    Path(media_id): Path<i64>,
+    Query(query): Query<ClearRejectionsQuery>,
+) -> AppResult<Json<RejectSubtitleResponse>> {
+    let media = state
+        .db
+        .get_media(media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{media_id} not found")))?;
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let fp = if let Some(raw_path) = media.library_path.as_deref().filter(|p| !p.trim().is_empty()) {
+        let local_media_path = PathBuf::from(map_jellyfin_path_to_local(
+            raw_path,
+            &settings.jellyfin.path_prefix,
+            &settings.jellyfin.local_path_prefix,
+        ));
+        if let Some(ref rel) = query.relative_path {
+            resolve_safe_relative_video(&local_media_path, rel)
+                .ok()
+                .as_deref()
+                .and_then(compute_video_fingerprint)
+        } else if query.episode.is_some() && local_media_path.is_dir() {
+            find_video_in_dir(&local_media_path, query.episode)
+                .as_deref()
+                .and_then(compute_video_fingerprint)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cleared = state
+        .db
+        .clear_subtitle_rejections_for_media(media_id, fp.as_deref())
+        .await?;
+    Ok(Json(RejectSubtitleResponse {
+        ok: true,
+        count: cleared,
+        message: format!("已重置 {cleared} 条字幕校验淘汰记录，可重新拉取验证"),
+    }))
 }
 
 #[utoipa::path(post, path = "/api/subtitles/download", request_body = DownloadSubtitleInput, responses((status = 200, body = DownloadSubtitleResponse)))]
@@ -5966,6 +6355,9 @@ async fn download_subtitle(
         filename: input.filename.clone(),
         download_url: input.download_url,
         score: 0,
+        rejected: false,
+        rejection_reason: None,
+        rejection_source: None,
     };
 
     let job_id = state
@@ -6303,8 +6695,31 @@ async fn download_subtitle(
                     )
                     .await;
                     if !verdict.accepted {
+                        // Persist timing rejection so future searches & autopilot skip this known-bad candidate
+                        if let Some(fp) = compute_video_fingerprint(vf) {
+                            let ckey = canonical_subtitle_rejection_key(
+                                &candidate.provider,
+                                &candidate.id,
+                                &candidate.download_url,
+                            );
+                            let chash = subtitle_content_hash(&sub_bytes);
+                            let _ = state
+                                .db
+                                .record_subtitle_rejection(
+                                    media.id,
+                                    &fp,
+                                    &ckey,
+                                    Some(&chash),
+                                    &candidate.provider,
+                                    &candidate.filename,
+                                    &verdict.summary,
+                                    "auto_timing",
+                                    SUBTITLE_VERIFIER_VERSION,
+                                )
+                                .await;
+                        }
                         let err_msg = format!(
-                            "时间轴校验未通过（已拒绝保存）：{}",
+                            "时间轴校验未通过（已拒绝保存并记入黑名单）：{}",
                             verdict.summary
                         );
                         if let Some(jid) = job_id {
@@ -6799,18 +7214,24 @@ async fn execute_auto_grab_subtitles(
                 .await;
         }
 
-        let imdb_id = resolve_imdb_id(&state, &settings, &media.media_type, media.tmdb_id).await;
-        let alt_titles = if !media.title.eq_ignore_ascii_case(&search_title) {
-            vec![media.title.clone()]
-        } else {
-            vec![]
-        };
+        let multi_titles =
+            resolve_multilingual_titles(&state, &settings, &media.media_type, media.tmdb_id).await;
+        let imdb_id = multi_titles
+            .as_ref()
+            .and_then(|m| m.imdb_id.clone())
+            .or(resolve_imdb_id(&state, &settings, &media.media_type, media.tmdb_id).await);
+        let (primary_title, alt_titles) = build_multilingual_query_titles(
+            &search_title,
+            &[media.title.as_str()],
+            multi_titles.as_ref(),
+            "zh",
+        );
 
         let query = SubtitleSearchQuery {
             tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
             imdb_id,
             media_type: Some(media.media_type.clone()),
-            title: search_title.clone(),
+            title: primary_title,
             alt_titles,
             season: None,
             episode: None,
@@ -6867,6 +7288,64 @@ async fn execute_auto_grab_subtitles(
             }
         }
         candidates.sort_by(|a, b| b.score.cmp(&a.score));
+
+        // Skip candidates previously rejected for this exact video file (0 network cost; naturally shifts
+        // racing window to untested candidates ranked further down!)
+        let pre_video_file = if local_path.is_file() {
+            Some(local_path.clone())
+        } else {
+            find_video_in_dir(&local_path, None)
+        };
+        let video_fp = pre_video_file.as_deref().and_then(compute_video_fingerprint);
+        let mut rejected_keys: HashSet<String> = HashSet::new();
+        let mut rejected_hashes: HashSet<String> = HashSet::new();
+        if let Some(ref fp) = video_fp {
+            if let Ok(rejs) = state
+                .db
+                .list_subtitle_rejections_for_video(fp, SUBTITLE_VERIFIER_VERSION)
+                .await
+            {
+                for r in rejs {
+                    rejected_keys.insert(r.candidate_key);
+                    if let Some(h) = r.content_sha256 {
+                        rejected_hashes.insert(h);
+                    }
+                }
+            }
+        }
+        let skipped_blacklisted = if !rejected_keys.is_empty() {
+            let before = candidates.len();
+            candidates.retain(|c| {
+                !rejected_keys.contains(&canonical_subtitle_rejection_key(
+                    &c.provider,
+                    &c.id,
+                    &c.download_url,
+                ))
+            });
+            before.saturating_sub(candidates.len())
+        } else {
+            0
+        };
+        if skipped_blacklisted > 0 {
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        ((idx as f64) + 0.4) / (total_targets.max(1) as f64),
+                        &format!(
+                            "({step_num}/{total_targets}) 《{}》已跳过 {skipped_blacklisted} 条已知错轴字幕，剩余 {} 条候选",
+                            media.title,
+                            candidates.len()
+                        ),
+                        &format!(
+                            "({step_num}/{total_targets}) 命中负缓存：自动跳过 {skipped_blacklisted} 条历史错轴候选，顺延测试剩余 {} 条",
+                            candidates.len()
+                        ),
+                    )
+                    .await;
+            }
+        }
 
         let top_score = candidates.first().map(|c| c.score);
         let auto_accept = settings.subtitles.llm_auto_accept_score.max(min_score);
@@ -7070,19 +7549,25 @@ async fn execute_auto_grab_subtitles(
         if let Some(reference) = shared_ref {
             let mut join_set = tokio::task::JoinSet::new();
             let auto_shift = settings.subtitles.timing_auto_shift;
+            let rej_hashes_arc = Arc::new(rejected_hashes.clone());
             for (rank, cand) in race_pool.iter().cloned().enumerate() {
                 let opensub_c = opensub.clone();
+                let opensub_pub_c = opensub_pub.clone();
                 let tsukihime_c = tsukihime.clone();
                 let r3sub_c = r3sub.clone();
+                let xunlei_c = xunlei.clone();
                 let subdl_c = subdl.clone();
                 let tosho_c = tosho.clone();
                 let ref_c = reference.clone();
                 let vf_c = video_file.clone();
+                let rej_h = rej_hashes_arc.clone();
                 join_set.spawn(async move {
                     let dl_res = match cand.provider.as_str() {
                         "opensubtitles" => opensub_c.download(&cand).await,
+                        "opensubtitles_v3" => opensub_pub_c.download(&cand).await,
                         "tsukihime" => tsukihime_c.download(&cand).await,
                         "r3sub" => r3sub_c.download(&cand).await,
+                        "xunlei" => xunlei_c.download(&cand).await,
                         "subdl" => subdl_c.download(&cand).await,
                         "animetosho" => tosho_c.download(&cand).await,
                         other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),
@@ -7092,14 +7577,33 @@ async fn execute_auto_grab_subtitles(
                             Ok(pair) => pair,
                             Err(err) => return (rank, cand, Err(err.to_string())),
                         };
-                    let sub_text = String::from_utf8_lossy(&sub_bytes).into_owned();
+                    let content_hash = subtitle_content_hash(&sub_bytes);
+                    if rej_h.contains(&content_hash) {
+                        let dup_verdict = TimingVerdict {
+                            accepted: false,
+                            method: "rejection_cache".into(),
+                            score: 0.0,
+                            peak_z: 0.0,
+                            offset_secs: 0.0,
+                            rate: 1.0,
+                            segmented: false,
+                            cut_point_secs: None,
+                            corrected: false,
+                            segments: vec![],
+                            window_offsets: vec![],
+                            window_scores: vec![],
+                            summary: "内容哈希与历史错轴字幕完全一致（跨站搬运），已自动跳过".into(),
+                        };
+                        return (rank, cand, Ok((ext, sub_bytes, content_hash, dup_verdict)));
+                    }
+                    let sub_text = decode_subtitle_bytes(&sub_bytes);
                     let (verdict, aligned) =
                         validate_and_align_subtitle(&ref_c, &sub_text, auto_shift, vf_c.as_deref())
                             .await;
                     if let Some(fixed) = aligned {
                         sub_bytes = fixed.into_bytes();
                     }
-                    (rank, cand, Ok((ext, sub_bytes, verdict)))
+                    (rank, cand, Ok((ext, sub_bytes, content_hash, verdict)))
                 });
             }
 
@@ -7110,7 +7614,7 @@ async fn execute_auto_grab_subtitles(
                     continue;
                 };
                 match res {
-                    Ok((ext, bytes, verdict)) => {
+                    Ok((ext, bytes, content_hash, verdict)) => {
                         if verdict.accepted {
                             // Rank score: exact alignment bonus + timing correlation + provider score
                             let exact_bonus = if !verdict.corrected { 0.08 } else { 0.0 };
@@ -7121,6 +7625,27 @@ async fn execute_auto_grab_subtitles(
                                 + (cand.score as f64) * 0.001;
                             winners.push((composite, rank, cand, ext, bytes, verdict));
                         } else {
+                            if let Some(ref fp) = video_fp {
+                                let ckey = canonical_subtitle_rejection_key(
+                                    &cand.provider,
+                                    &cand.id,
+                                    &cand.download_url,
+                                );
+                                let _ = state
+                                    .db
+                                    .record_subtitle_rejection(
+                                        media.id,
+                                        fp,
+                                        &ckey,
+                                        Some(&content_hash),
+                                        &cand.provider,
+                                        &cand.filename,
+                                        &verdict.summary,
+                                        "auto_timing",
+                                        SUBTITLE_VERIFIER_VERSION,
+                                    )
+                                    .await;
+                            }
                             timing_reject_notes
                                 .push(format!("[{}] {}", cand.provider, verdict.summary));
                         }
@@ -7156,8 +7681,10 @@ async fn execute_auto_grab_subtitles(
             }
             let dl_res = match candidate.provider.as_str() {
                 "opensubtitles" => opensub.download(&candidate).await,
+                "opensubtitles_v3" => opensub_pub.download(&candidate).await,
                 "tsukihime" => tsukihime.download(&candidate).await,
                 "r3sub" => r3sub.download(&candidate).await,
+                "xunlei" => xunlei.download(&candidate).await,
                 "subdl" => subdl.download(&candidate).await,
                 "animetosho" => tosho.download(&candidate).await,
                 other => Err(AppError::BadRequest(format!("unsupported provider: {other}"))),
@@ -7724,12 +8251,18 @@ async fn auto_grab_tv_series_subtitles(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| media.title.clone());
 
-    let imdb_id = resolve_imdb_id(state, settings, &media.media_type, media.tmdb_id).await;
-    let alt_titles = if !media.title.eq_ignore_ascii_case(&search_title) {
-        vec![media.title.clone()]
-    } else {
-        vec![]
-    };
+    let multi_titles =
+        resolve_multilingual_titles(state, settings, &media.media_type, media.tmdb_id).await;
+    let imdb_id = multi_titles
+        .as_ref()
+        .and_then(|m| m.imdb_id.clone())
+        .or(resolve_imdb_id(state, settings, &media.media_type, media.tmdb_id).await);
+    let (search_title, alt_titles) = build_multilingual_query_titles(
+        &search_title,
+        &[media.title.as_str()],
+        multi_titles.as_ref(),
+        "zh",
+    );
     let missing_seasons: HashSet<i32> = missing_eps.iter().map(|e| e.season).collect();
     let only_missing_season = if missing_seasons.len() == 1 {
         missing_seasons.iter().next().copied()
@@ -9098,18 +9631,25 @@ async fn fetch_online_english_cues(
     episode: Option<i32>,
     job_id: Option<i64>,
 ) -> AppResult<Vec<DialogueCue>> {
-    let search_title = media
+    let raw_search_title = media
         .original_title
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| media.title.clone());
 
-    let imdb_id = resolve_imdb_id(state, settings, &media.media_type, media.tmdb_id).await;
-    let alt_titles = if !media.title.eq_ignore_ascii_case(&search_title) {
-        vec![media.title.clone()]
-    } else {
-        vec![]
-    };
+    let multi_titles =
+        resolve_multilingual_titles(state, settings, &media.media_type, media.tmdb_id).await;
+    let imdb_id = multi_titles
+        .as_ref()
+        .and_then(|m| m.imdb_id.clone())
+        .or(resolve_imdb_id(state, settings, &media.media_type, media.tmdb_id).await);
+    // Explicitly promote TMDB English title to primary for English subtitle search!
+    let (search_title, alt_titles) = build_multilingual_query_titles(
+        &raw_search_title,
+        &[media.title.as_str()],
+        multi_titles.as_ref(),
+        "en",
+    );
 
     let query = SubtitleSearchQuery {
         tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
@@ -9147,9 +9687,37 @@ async fn fetch_online_english_cues(
     }
     candidates.sort_by(|a, b| b.score.cmp(&a.score));
 
+    // Filter out English candidates previously rejected for this exact video file
+    let video_fp = compute_video_fingerprint(video_path);
+    let mut rejected_keys: HashSet<String> = HashSet::new();
+    let mut rejected_hashes: HashSet<String> = HashSet::new();
+    if let Some(ref fp) = video_fp {
+        if let Ok(rejs) = state
+            .db
+            .list_subtitle_rejections_for_video(fp, SUBTITLE_VERIFIER_VERSION)
+            .await
+        {
+            for r in rejs {
+                rejected_keys.insert(r.candidate_key);
+                if let Some(h) = r.content_sha256 {
+                    rejected_hashes.insert(h);
+                }
+            }
+        }
+    }
+    if !rejected_keys.is_empty() {
+        candidates.retain(|c| {
+            !rejected_keys.contains(&canonical_subtitle_rejection_key(
+                &c.provider,
+                &c.id,
+                &c.download_url,
+            ))
+        });
+    }
+
     if candidates.is_empty() {
         return Err(AppError::NotFound(format!(
-            "未在线搜到《{search_title}》的英文字幕"
+            "未在线搜到《{search_title}》的可用英文字幕（或候选均已验轴淘汰）"
         )));
     }
 
@@ -9225,6 +9793,12 @@ async fn fetch_online_english_cues(
             }
         };
 
+        let content_hash = subtitle_content_hash(&sub_bytes);
+        if rejected_hashes.contains(&content_hash) {
+            last_err = format!("英文字幕内容与历史淘汰字幕一致，已跳过（{}）", cand.filename);
+            continue;
+        }
+
         if let Some(ref reference) = timing_ref {
             let sub_text = decode_subtitle_bytes(&sub_bytes);
             let (verdict, aligned) = validate_and_align_subtitle(
@@ -9235,6 +9809,27 @@ async fn fetch_online_english_cues(
             )
             .await;
             if !verdict.accepted {
+                if let Some(ref fp) = video_fp {
+                    let ckey = canonical_subtitle_rejection_key(
+                        &cand.provider,
+                        &cand.id,
+                        &cand.download_url,
+                    );
+                    let _ = state
+                        .db
+                        .record_subtitle_rejection(
+                            media.id,
+                            fp,
+                            &ckey,
+                            Some(&content_hash),
+                            &cand.provider,
+                            &cand.filename,
+                            &verdict.summary,
+                            "auto_timing",
+                            SUBTITLE_VERIFIER_VERSION,
+                        )
+                        .await;
+                }
                 last_err = format!("英文字幕验轴未通过（{}）：{}", cand.filename, verdict.summary);
                 continue;
             }

@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router-dom"
 import {
   Activity,
   AlertTriangle,
+  Ban,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -21,6 +22,7 @@ import {
   List,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -29,6 +31,8 @@ import {
   Wand2,
   X,
 } from "lucide-react"
+
+import { cn } from "@/lib/utils"
 
 import { KpiStrip, PageHeader } from "@/components/page-chrome"
 import {
@@ -829,15 +833,19 @@ export function LibraryPage() {
     queryKey: ["unmatched"],
     queryFn: api.listUnmatched,
   })
+  const [hideRejectedSubs, setHideRejectedSubs] = useState(false)
+
   const subtitlesQuery = useQuery({
     queryKey: [
       "subtitle-search",
       subQuery,
+      subTarget?.id,
       subTarget?.tmdb_id,
       subTarget?.media_type,
       subLang,
       subEpisodeTarget?.season,
       subEpisodeTarget?.episode,
+      subEpisodeTarget?.relativePath,
     ],
     queryFn: () =>
       api.searchSubtitles(
@@ -846,7 +854,9 @@ export function LibraryPage() {
         subLang,
         subEpisodeTarget?.season,
         subEpisodeTarget?.episode,
-        subTarget?.media_type
+        subTarget?.media_type,
+        subTarget?.id,
+        subEpisodeTarget?.relativePath
       ),
     enabled: subQuery.trim().length > 0,
   })
@@ -873,7 +883,38 @@ export function LibraryPage() {
       }
       setBanner({ ok: true, text: res.message })
     },
-    onError: (err) => setBanner({ ok: false, text: `下载字幕失败：${err.message}` }),
+    onError: (err) => {
+      // Refresh candidate list immediately so timing-rejected subtitles show their blacklist badge
+      queryClient.invalidateQueries({ queryKey: ["subtitle-search"] })
+      setBanner({ ok: false, text: `下载字幕失败：${err.message}` })
+    },
+  })
+
+  const rejectSubMutation = useMutation({
+    mutationFn: (payload: {
+      media_id: number
+      provider: string
+      candidate_id: string
+      download_url: string
+      filename: string
+      relative_path?: string
+      episode?: number
+    }) => api.rejectSubtitle(payload),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["subtitle-search"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `拉黑字幕失败：${err.message}` }),
+  })
+
+  const clearSubRejectionsMutation = useMutation({
+    mutationFn: (vars: { mediaId: number; relativePath?: string; episode?: number }) =>
+      api.clearSubtitleRejections(vars.mediaId, vars.relativePath, vars.episode),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["subtitle-search"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `重置黑名单失败：${err.message}` }),
   })
 
   const translateSubMutation = useMutation({
@@ -2131,16 +2172,71 @@ export function LibraryPage() {
 
           <Card>
             <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Subtitles className="size-4" />
-                字幕候选结果 ({subtitlesQuery.data?.length ?? 0})
-              </CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2">
+                  <Subtitles className="size-4" />
+                  <span>
+                    字幕候选结果 (
+                    <span className="tabular-nums">
+                      {subtitlesQuery.data?.length ?? 0}
+                    </span>
+                    )
+                  </span>
+                </CardTitle>
+                {(() => {
+                  const rejectedCount = (subtitlesQuery.data ?? []).filter(
+                    (s) => s.rejected
+                  ).length
+                  if (rejectedCount === 0) return null
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="rounded-lg"
+                        onClick={() => setHideRejectedSubs((v) => !v)}
+                      >
+                        {hideRejectedSubs ? (
+                          <Eye data-icon="inline-start" />
+                        ) : (
+                          <EyeOff data-icon="inline-start" />
+                        )}
+                        {hideRejectedSubs
+                          ? `显示已淘汰 (${rejectedCount})`
+                          : `隐藏已淘汰 (${rejectedCount})`}
+                      </Button>
+                      {subTarget && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="rounded-lg"
+                          disabled={clearSubRejectionsMutation.isPending}
+                          onClick={() =>
+                            clearSubRejectionsMutation.mutate({
+                              mediaId: subTarget.id,
+                              relativePath: subEpisodeTarget?.relativePath,
+                              episode: subEpisodeTarget?.episode,
+                            })
+                          }
+                        >
+                          <RotateCcw data-icon="inline-start" />
+                          重置淘汰记录
+                        </Button>
+                      )}
+                    </div>
+                  )
+                })()}
+              </div>
               <CardDescription>
-                聚合 TsukiHime（日漫原轨）、R3Sub（港台官中）、AnimeTosho、OpenSubtitles（屏蔽 AI 字幕）与 SubDL；下载剧集整季压缩包自动按集拆解匹配、离线验轴并落盘。
+                自动聚合 TMDB 中/英/日多语言片名并发检索（英文模式优先用英文官方片名），覆盖 TsukiHime、R3Sub、迅雷、AnimeTosho、OpenSubtitles 与 SubDL；验轴失败或手动拉黑的字幕自动记入黑名单并沉底，后续巡检不再重复抓取。
               </CardDescription>
             </CardHeader>
             <CardContent>
-              {subtitlesQuery.data && subtitlesQuery.data.length > 0 ? (
+              {(() => {
+                const visibleSubs = (subtitlesQuery.data ?? []).filter(
+                  (s) => !hideRejectedSubs || !s.rejected
+                )
+                return visibleSubs.length > 0 ? (
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -2152,16 +2248,43 @@ export function LibraryPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {subtitlesQuery.data.map((sub) => (
-                      <TableRow key={`${sub.provider}-${sub.id}`}>
-                        <TableCell className="max-w-md truncate font-medium">
-                          {sub.filename}
+                    {visibleSubs.map((sub) => (
+                      <TableRow
+                        key={`${sub.provider}-${sub.id}`}
+                        className={cn(sub.rejected && "opacity-60")}
+                      >
+                        <TableCell className="max-w-md">
+                          <div className="flex flex-col gap-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                title={sub.filename}
+                                className="truncate font-medium"
+                              >
+                                {sub.filename}
+                              </span>
+                              {sub.rejected && (
+                                <Badge className="shrink-0 border-0 bg-destructive/15 text-destructive">
+                                  {sub.rejection_source === "user_rejected"
+                                    ? "已拉黑"
+                                    : "已验轴淘汰"}
+                                </Badge>
+                              )}
+                            </div>
+                            {sub.rejected && sub.rejection_reason && (
+                              <span
+                                title={sub.rejection_reason}
+                                className="truncate text-xs text-muted-foreground"
+                              >
+                                {sub.rejection_reason}
+                              </span>
+                            )}
+                          </div>
                         </TableCell>
                         <TableCell>
                           <Badge variant="secondary">{sub.provider}</Badge>
                         </TableCell>
                         <TableCell>{sub.language}</TableCell>
-                        <TableCell>{sub.score}</TableCell>
+                        <TableCell className="tabular-nums">{sub.score}</TableCell>
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-1.5">
                             {subTarget ? (
@@ -2192,7 +2315,11 @@ export function LibraryPage() {
                                 )}
                                 <Button
                                   size="sm"
-                                  variant={/^en/i.test(sub.language) ? "outline" : "default"}
+                                  variant={
+                                    sub.rejected || /^en/i.test(sub.language)
+                                      ? "outline"
+                                      : "default"
+                                  }
                                   className="rounded-lg"
                                   disabled={downloadSubMutation.isPending}
                                   onClick={() =>
@@ -2209,8 +2336,31 @@ export function LibraryPage() {
                                   }
                                 >
                                   <Download data-icon="inline-start" />
-                                  下载到媒体目录
+                                  {sub.rejected ? "仍尝试下载" : "下载到媒体目录"}
                                 </Button>
+                                {!sub.rejected && (
+                                  <Button
+                                    size="icon-sm"
+                                    variant="ghost"
+                                    className="rounded-lg"
+                                    aria-label={`拉黑 ${sub.filename}`}
+                                    title="拉黑此字幕（后续自动抓字幕和巡检将永久跳过）"
+                                    disabled={rejectSubMutation.isPending}
+                                    onClick={() =>
+                                      rejectSubMutation.mutate({
+                                        media_id: subTarget.id,
+                                        provider: sub.provider,
+                                        candidate_id: sub.id,
+                                        download_url: sub.download_url,
+                                        filename: sub.filename,
+                                        relative_path: subEpisodeTarget?.relativePath,
+                                        episode: subEpisodeTarget?.episode,
+                                      })
+                                    }
+                                  >
+                                    <Ban />
+                                  </Button>
+                                )}
                               </>
                             ) : (
                               <Button
@@ -2256,7 +2406,8 @@ export function LibraryPage() {
                     </Button>
                   )}
                 </Empty>
-              )}
+              )
+              })()}
             </CardContent>
           </Card>
         </TabsContent>

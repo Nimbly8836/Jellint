@@ -33,6 +33,25 @@ pub struct SubtitleCandidate {
     pub filename: String,
     pub download_url: String,
     pub score: i32,
+    #[serde(default)]
+    pub rejected: bool,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub rejection_source: Option<String>,
+}
+
+/// Stable deterministic key for persisting subtitle verification rejections across searches
+/// (immune to volatile download URL tokens/cookies).
+pub fn canonical_subtitle_rejection_key(provider: &str, id: &str, download_url: &str) -> String {
+    let prov = provider.trim().to_ascii_lowercase();
+    let trimmed_id = id.trim();
+    if !trimmed_id.is_empty() && !trimmed_id.starts_with("http") {
+        format!("{prov}:{trimmed_id}")
+    } else {
+        let base_url = download_url.split('?').next().unwrap_or(download_url).trim();
+        format!("{prov}:{base_url}")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +64,85 @@ pub struct SubtitleSearchQuery {
     pub season: Option<i32>,
     pub episode: Option<i32>,
     pub languages: Vec<String>,
+}
+
+fn is_latin_title(s: &str) -> bool {
+    let latin = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let non_ascii = s
+        .chars()
+        .filter(|c| !c.is_ascii() && c.is_alphanumeric())
+        .count();
+    latin >= 3 && latin >= non_ascii * 2
+}
+
+impl SubtitleSearchQuery {
+    /// Returns all unique non-empty title variants (`title` + `alt_titles`).
+    pub fn all_titles(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for raw in std::iter::once(self.title.as_str())
+            .chain(self.alt_titles.iter().map(String::as_str))
+        {
+            let t = raw.trim();
+            if !t.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Returns English/Latin-script titles first (ideal for English search and Western/anime-torrent
+    /// providers such as SubDL, OpenSubtitles, AnimeTosho), falling back to remaining titles.
+    pub fn english_titles(&self) -> Vec<&str> {
+        let mut latin: Vec<&str> = Vec::new();
+        let mut others: Vec<&str> = Vec::new();
+        for t in self.all_titles() {
+            if is_latin_title(t) {
+                latin.push(t);
+            } else {
+                others.push(t);
+            }
+        }
+        latin.extend(others);
+        latin
+    }
+
+    /// Returns Chinese (CJK non-Kana) titles first, then English/Latin, then Japanese Kana/other.
+    pub fn chinese_first_titles(&self) -> Vec<&str> {
+        let mut titles = self.all_titles();
+        titles.sort_by_key(|t| {
+            if is_probably_cjk_title(t) && !is_probably_kana_only_jp(t) {
+                0u8
+            } else if is_latin_title(t) {
+                1u8
+            } else {
+                2u8
+            }
+        });
+        titles
+    }
+
+    /// Best English/Latin title if available, otherwise `self.title`.
+    pub fn preferred_english_title(&self) -> &str {
+        self.english_titles()
+            .into_iter()
+            .next()
+            .unwrap_or(self.title.as_str())
+    }
+
+    /// Best relevance score of `candidate_text` against ALL known multilingual titles.
+    pub fn best_title_relevance(&self, candidate_text: &str) -> i32 {
+        self.all_titles()
+            .into_iter()
+            .map(|t| score_title_relevance(candidate_text, t))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True when the search explicitly targets English-only (`lang=en`).
+    pub fn is_english_only(&self) -> bool {
+        let (want_zh, want_en) = query_wants_languages(&self.languages);
+        !want_zh && want_en
+    }
 }
 
 /// Built-in subtitle provider interface (replaces external Bazarr).
@@ -934,32 +1032,58 @@ impl SubtitleProvider for AnimeToshoProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
-        let search_q = match query.episode {
-            Some(ep) => format!("{} {:02}", query.title, ep),
-            None => query.title.clone(),
-        };
-        let resp = self
-            .http
-            .get("https://feed.animetosho.net/json")
-            .header("User-Agent", "Jellint/1.0")
-            .timeout(Duration::from_secs(8))
-            .query(&[("q", search_q.as_str())])
-            .send()
-            .await?;
+        // AnimeTosho indexes English & Romaji release titles; query up to 2 distinct English/Latin
+        // titles first so searching by Chinese/Japanese still finds Western/English anime releases.
+        let candidate_terms: Vec<&str> = query.english_titles().into_iter().take(2).collect();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut top_items: Vec<ToshoSearchItem> = Vec::new();
+        let mut last_err: Option<AppError> = None;
 
-        if !resp.status().is_success() {
-            return Err(AppError::Upstream(format!(
-                "AnimeTosho search returned HTTP {}",
-                resp.status()
-            )));
+        for term in candidate_terms {
+            let search_q = match query.episode {
+                Some(ep) => format!("{term} {:02}", ep),
+                None => term.to_string(),
+            };
+            let resp = match self
+                .http
+                .get("https://feed.animetosho.net/json")
+                .header("User-Agent", "Jellint/1.0")
+                .timeout(Duration::from_secs(8))
+                .query(&[("q", search_q.as_str())])
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                last_err = Some(AppError::Upstream(format!(
+                    "AnimeTosho search returned HTTP {}",
+                    resp.status()
+                )));
+                continue;
+            }
+            let entries: Vec<ToshoSearchItem> = resp.json().await.unwrap_or_default();
+            for it in entries {
+                if top_items.len() >= 6 {
+                    break;
+                }
+                if seen_ids.insert(it.id) && query.best_title_relevance(&it.title) >= 45 {
+                    top_items.push(it);
+                }
+            }
+            if top_items.len() >= 4 {
+                break;
+            }
         }
-
-        let entries: Vec<ToshoSearchItem> = resp.json().await.unwrap_or_default();
-        let top_items: Vec<_> = entries
-            .into_iter()
-            .filter(|it| score_title_relevance(&it.title, &query.title) >= 45)
-            .take(6)
-            .collect();
+        if top_items.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
 
         // Fetch top 6 matching torrent attachment details concurrently
         let mut handles = Vec::with_capacity(top_items.len());
@@ -1081,6 +1205,9 @@ impl SubtitleProvider for AnimeToshoProvider {
                     filename: label,
                     download_url: url,
                     score,
+                    rejected: false,
+                    rejection_reason: None,
+                    rejection_source: None,
                 });
             }
         }
@@ -1161,7 +1288,7 @@ impl SubtitleProvider for SubDlProvider {
             .as_deref()
             .or_else(|| (query.season.is_some() || query.episode.is_some()).then_some("tv"));
 
-        let build_params = |mode: u8| -> Vec<(&'static str, String)> {
+        let build_params = |mode: u8, film_name_override: Option<&str>| -> Vec<(&'static str, String)> {
             let mut params: Vec<(&'static str, String)> = vec![
                 ("api_key", self.api_key.trim().to_string()),
                 ("languages", subdl_langs.to_string()),
@@ -1184,7 +1311,8 @@ impl SubtitleProvider for SubDlProvider {
                     }
                 }
                 _ => {
-                    params.push(("film_name", query.title.clone()));
+                    let name = film_name_override.unwrap_or_else(|| query.preferred_english_title());
+                    params.push(("film_name", name.to_string()));
                 }
             }
             if let Some(s) = query.season {
@@ -1206,7 +1334,7 @@ impl SubtitleProvider for SubDlProvider {
         let resp = self
             .http
             .get("https://api.subdl.com/api/v1/subtitles")
-            .query(&build_params(first_mode))
+            .query(&build_params(first_mode, None))
             .send()
             .await?;
 
@@ -1226,7 +1354,7 @@ impl SubtitleProvider for SubDlProvider {
             if let Ok(fb_resp) = self
                 .http
                 .get("https://api.subdl.com/api/v1/subtitles")
-                .query(&build_params(1))
+                .query(&build_params(1, None))
                 .send()
                 .await
             {
@@ -1239,22 +1367,29 @@ impl SubtitleProvider for SubDlProvider {
                 }
             }
         }
-        // Fallback to film_name if ID searches returned empty/false
-        if first_mode != 2
-            && (!body.status || body.subtitles.is_empty())
-            && !query.title.trim().is_empty()
-        {
-            if let Ok(fb_resp) = self
-                .http
-                .get("https://api.subdl.com/api/v1/subtitles")
-                .query(&build_params(2))
-                .send()
-                .await
-            {
-                if fb_resp.status().is_success() {
-                    if let Ok(fb_body) = fb_resp.json::<SubDlResponse>().await {
-                        if fb_body.status && !fb_body.subtitles.is_empty() {
-                            body = fb_body;
+        // Fallback to English/multilingual film_name if ID searches returned empty/false
+        if (!body.status || body.subtitles.is_empty()) && !query.all_titles().is_empty() {
+            let mut tried = std::collections::HashSet::new();
+            if first_mode == 2 {
+                tried.insert(query.preferred_english_title().to_lowercase());
+            }
+            for cand_name in query.english_titles().into_iter().take(2) {
+                if !tried.insert(cand_name.to_lowercase()) {
+                    continue;
+                }
+                if let Ok(fb_resp) = self
+                    .http
+                    .get("https://api.subdl.com/api/v1/subtitles")
+                    .query(&build_params(2, Some(cand_name)))
+                    .send()
+                    .await
+                {
+                    if fb_resp.status().is_success() {
+                        if let Ok(fb_body) = fb_resp.json::<SubDlResponse>().await {
+                            if fb_body.status && !fb_body.subtitles.is_empty() {
+                                body = fb_body;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1295,6 +1430,9 @@ impl SubtitleProvider for SubDlProvider {
                     filename,
                     download_url,
                     score,
+                    rejected: false,
+                    rejection_reason: None,
+                    rejection_source: None,
                 })
             })
             .collect())
@@ -1348,27 +1486,31 @@ impl SubtitleProvider for OpenSubtitlesProvider {
         let is_tv = query.media_type.as_deref() == Some("tv")
             || query.season.is_some()
             || query.episode.is_some();
-        let mut params: Vec<(&str, String)> = vec![
-            ("ai_translated", "exclude".to_string()),
-            ("languages", os_langs.to_string()),
-            ("order_by", "download_count".to_string()),
-            ("order_direction", "desc".to_string()),
-        ];
-
-        if let Some(tmdb_id) = query.tmdb_id {
-            let key = if is_tv { "parent_tmdb_id" } else { "tmdb_id" };
-            params.push((key, tmdb_id.to_string()));
-        } else {
-            params.push(("query", query.title.clone()));
-        }
-        if let Some(s) = query.season {
-            params.push(("season_number", s.to_string()));
-        }
-        if let Some(e) = query.episode {
-            params.push(("episode_number", e.to_string()));
-        }
-        // OpenSubtitles API enforces canonical alphabetical query order (avoids extra 301 redirect)
-        params.sort_by(|a, b| a.0.cmp(b.0));
+        let build_os_params = |use_text_fallback: Option<&str>| {
+            let mut params: Vec<(&str, String)> = vec![
+                ("ai_translated", "exclude".to_string()),
+                ("languages", os_langs.to_string()),
+                ("order_by", "download_count".to_string()),
+                ("order_direction", "desc".to_string()),
+            ];
+            if let Some(q_text) = use_text_fallback {
+                params.push(("query", q_text.to_string()));
+            } else if let Some(tmdb_id) = query.tmdb_id {
+                let key = if is_tv { "parent_tmdb_id" } else { "tmdb_id" };
+                params.push((key, tmdb_id.to_string()));
+            } else {
+                params.push(("query", query.preferred_english_title().to_string()));
+            }
+            if let Some(s) = query.season {
+                params.push(("season_number", s.to_string()));
+            }
+            if let Some(e) = query.episode {
+                params.push(("episode_number", e.to_string()));
+            }
+            // OpenSubtitles API enforces canonical alphabetical query order (avoids extra 301 redirect)
+            params.sort_by(|a, b| a.0.cmp(b.0));
+            params
+        };
 
         let resp = self
             .http
@@ -1377,7 +1519,7 @@ impl SubtitleProvider for OpenSubtitlesProvider {
             .header("User-Agent", "Jellint v0.1.0")
             .header("Accept", "application/json")
             .timeout(Duration::from_secs(10))
-            .query(&params)
+            .query(&build_os_params(None))
             .send()
             .await?;
 
@@ -1388,7 +1530,43 @@ impl SubtitleProvider for OpenSubtitlesProvider {
             )));
         }
 
-        let body: Value = resp.json().await?;
+        let mut body: Value = resp.json().await?;
+        let mut used_text_fallback = query.tmdb_id.is_none();
+        // If TMDB ID search returned empty (common for older anime movies), fall back to English text query
+        if query.tmdb_id.is_some()
+            && body
+                .get("data")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty())
+        {
+            let en_q = query.preferred_english_title();
+            if !en_q.trim().is_empty() {
+                if let Ok(fb_resp) = self
+                    .http
+                    .get("https://api.opensubtitles.com/api/v1/subtitles")
+                    .header("Api-Key", self.api_key.trim())
+                    .header("User-Agent", "Jellint v0.1.0")
+                    .header("Accept", "application/json")
+                    .timeout(Duration::from_secs(10))
+                    .query(&build_os_params(Some(en_q)))
+                    .send()
+                    .await
+                {
+                    if fb_resp.status().is_success() {
+                        if let Ok(fb_body) = fb_resp.json::<Value>().await {
+                            if fb_body
+                                .get("data")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                            {
+                                body = fb_body;
+                                used_text_fallback = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Some(data) = body.get("data").and_then(Value::as_array) else {
             return Ok(vec![]);
         };
@@ -1437,8 +1615,8 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 if dl_count >= 50 {
                     score += 3;
                 }
-                if query.tmdb_id.is_none() {
-                    let rel = score_title_relevance(&filename, &query.title);
+                if used_text_fallback {
+                    let rel = query.best_title_relevance(&filename);
                     if rel < 50 {
                         score = rel;
                     }
@@ -1451,6 +1629,9 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                     filename,
                     download_url: format!("opensubtitles://file/{file_id}"),
                     score,
+                    rejected: false,
+                    rejection_reason: None,
+                    rejection_source: None,
                 })
             })
             .collect())
@@ -1656,6 +1837,9 @@ impl SubtitleProvider for OpenSubtitlesPublicProvider {
                 filename,
                 download_url: dl_url.to_string(),
                 score,
+                rejected: false,
+                rejection_reason: None,
+                rejection_source: None,
             });
         }
         Ok(out)
@@ -1836,7 +2020,15 @@ impl SubtitleProvider for TsukiHimeProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
-        let Some(anilist_id) = self.resolve_anilist_id(&query.title, query.season).await else {
+        // Try primary title first, then fall back through multilingual/English/original aliases for AniList
+        let mut anilist_id = None;
+        for cand_title in query.all_titles().into_iter().take(3) {
+            if let Some(aid) = self.resolve_anilist_id(cand_title, query.season).await {
+                anilist_id = Some(aid);
+                break;
+            }
+        }
+        let Some(anilist_id) = anilist_id else {
             return Ok(vec![]);
         };
 
@@ -2010,6 +2202,9 @@ impl SubtitleProvider for TsukiHimeProvider {
                             filename: label,
                             download_url: url,
                             score,
+                            rejected: false,
+                            rejection_reason: None,
+                            rejection_source: None,
                         });
                     }
                 }
@@ -2198,35 +2393,58 @@ impl SubtitleProvider for R3SubProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
-        let mut params: Vec<(&str, &str)> = vec![("s", query.title.as_str())];
-        if query.media_type.as_deref() == Some("movie") {
-            params.push(("type", "movie"));
-        }
-        let resp = self
-            .http
-            .get("https://r3sub.com/search.php")
-            .header("User-Agent", BROWSER_UA)
-            .timeout(Duration::from_secs(12))
-            .query(&params)
-            .send()
-            .await?;
+        // R3Sub indexes Taiwan Traditional Chinese and English titles (rarely Japanese Kanji).
+        // Query up to 2 complementary titles (e.g. Chinese + English) and deduplicate cards.
+        let search_terms: Vec<&str> = query.chinese_first_titles().into_iter().take(2).collect();
+        let mut cards = Vec::new();
+        let mut seen_card_ids = std::collections::HashSet::new();
+        let mut last_err: Option<AppError> = None;
 
-        if !resp.status().is_success() {
-            return Err(AppError::Upstream(format!(
-                "R3Sub search returned HTTP {}",
-                resp.status()
-            )));
-        }
-
-        let html = resp.text().await?;
-        let cards = parse_r3sub_search_cards(&html);
-
-        let mut query_variants: Vec<&str> = vec![query.title.as_str()];
-        for alt in &query.alt_titles {
-            if !alt.trim().is_empty() {
-                query_variants.push(alt.as_str());
+        for term in search_terms {
+            let mut params: Vec<(&str, &str)> = vec![("s", term)];
+            if query.media_type.as_deref() == Some("movie") {
+                params.push(("type", "movie"));
+            }
+            let resp = match self
+                .http
+                .get("https://r3sub.com/search.php")
+                .header("User-Agent", BROWSER_UA)
+                .timeout(Duration::from_secs(12))
+                .query(&params)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                last_err = Some(AppError::Upstream(format!(
+                    "R3Sub search returned HTTP {}",
+                    resp.status()
+                )));
+                continue;
+            }
+            if let Ok(html) = resp.text().await {
+                for c in parse_r3sub_search_cards(&html) {
+                    if seen_card_ids.insert(c.id.clone()) {
+                        cards.push(c);
+                    }
+                }
+            }
+            if cards.len() >= 8 {
+                break;
             }
         }
+        if cards.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+
+        let query_variants = query.all_titles();
 
         Ok(cards
             .into_iter()
@@ -2271,6 +2489,9 @@ impl SubtitleProvider for R3SubProvider {
                     filename: display_name,
                     download_url: format!("https://r3sub.com/show.php?id={}", entry.id),
                     score,
+                    rejected: false,
+                    rejection_reason: None,
+                    rejection_source: None,
                 }
             })
             .collect())
@@ -2572,6 +2793,9 @@ fn score_xunlei_candidate(
         filename,
         download_url: item.url.clone(),
         score,
+        rejected: false,
+        rejection_reason: None,
+        rejection_source: None,
     })
 }
 
@@ -2609,33 +2833,21 @@ impl SubtitleProvider for XunleiProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
-        let mut variants: Vec<String> = Vec::new();
-        for alt in &query.alt_titles {
-            let t = alt.trim();
-            if !t.is_empty() && !variants.iter().any(|v| v.eq_ignore_ascii_case(t)) {
-                variants.push(t.to_string());
-            }
+        // Xunlei subtitle oracle primarily indexes Chinese subtitles; skip during English-only search
+        if query.is_english_only() {
+            return Ok(vec![]);
         }
-        let primary = query.title.trim();
-        if !primary.is_empty() && !variants.iter().any(|v| v.eq_ignore_ascii_case(primary)) {
-            variants.push(primary.to_string());
-        }
+        let variants: Vec<String> = query
+            .chinese_first_titles()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
         if variants.is_empty() {
             return Ok(vec![]);
         }
-        // Prefer Chinese titles first, then English/Latin, then Japanese Kana last
-        variants.sort_by_key(|t| {
-            if is_probably_cjk_title(t) && !is_probably_kana_only_jp(t) {
-                0u8
-            } else if !is_probably_kana_only_jp(t) {
-                1u8
-            } else {
-                2u8
-            }
-        });
 
         let mut search_terms: Vec<String> = Vec::new();
-        for v in variants.iter().take(2) {
+        for v in variants.iter().take(3) {
             match (query.season, query.episode) {
                 (Some(s), Some(e)) => {
                     search_terms.push(format!("{v} S{s:02}E{e:02}"));
@@ -3413,5 +3625,43 @@ mod tests {
         };
         let bad = score_xunlei_candidate(&wrong_movie, &q2, &[q2.title.clone()]).unwrap();
         assert!(bad.score <= 45, "unrelated movie must stay <=45, got {}", bad.score);
+    }
+
+    #[test]
+    fn multilingual_query_prioritizes_english_for_english_search_and_normalizes_rejection_key() {
+        let q = SubtitleSearchQuery {
+            tmdb_id: Some(49734),
+            imdb_id: Some("tt0140644".into()),
+            media_type: Some("movie".into()),
+            title: "宇宙戦艦ヤマト 完結編".into(),
+            alt_titles: vec![
+                "宇宙战舰大和号 完结篇".into(),
+                "Final Yamato".into(),
+                "Space Battleship Yamato: Final Chapter".into(),
+            ],
+            season: None,
+            episode: None,
+            languages: vec!["en".into()],
+        };
+        assert!(q.is_english_only());
+        assert_eq!(q.preferred_english_title(), "Final Yamato");
+        assert_eq!(q.english_titles()[0], "Final Yamato");
+        assert_eq!(q.chinese_first_titles()[0], "宇宙战舰大和号 完结篇");
+        assert!(
+            q.best_title_relevance("Final.Yamato.1983.1080p.BluRay.srt") >= 80,
+            "English release should match multilingual query even when primary title is Japanese"
+        );
+        assert_eq!(
+            canonical_subtitle_rejection_key("SubDL", "12345", "https://dl.subdl.com/sub.zip?token=abc"),
+            "subdl:12345"
+        );
+        assert_eq!(
+            canonical_subtitle_rejection_key(
+                "r3sub",
+                "https://r3sub.com/dl?id=9",
+                "https://r3sub.com/dl?id=9&sig=xyz"
+            ),
+            "r3sub:https://r3sub.com/dl"
+        );
     }
 }

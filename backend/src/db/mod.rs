@@ -661,6 +661,10 @@ impl Database {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM subtitle_rejections WHERE media_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         let res = sqlx::query("DELETE FROM media_items WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -713,4 +717,95 @@ impl Database {
             .await?;
         Ok(res.rows_affected())
     }
+
+    pub async fn record_subtitle_rejection(
+        &self,
+        media_id: i64,
+        video_fingerprint: &str,
+        candidate_key: &str,
+        content_sha256: Option<&str>,
+        provider: &str,
+        filename: &str,
+        reason: &str,
+        source: &str,
+        verifier_version: i64,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO subtitle_rejections
+                (media_id, video_fingerprint, candidate_key, content_sha256, provider, filename, reason, source, verifier_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(video_fingerprint, candidate_key) DO UPDATE SET
+                content_sha256 = COALESCE(excluded.content_sha256, subtitle_rejections.content_sha256),
+                reason = excluded.reason,
+                source = excluded.source,
+                verifier_version = excluded.verifier_version,
+                created_at = datetime('now')",
+        )
+        .bind(media_id)
+        .bind(video_fingerprint)
+        .bind(candidate_key)
+        .bind(content_sha256)
+        .bind(provider)
+        .bind(filename)
+        .bind(reason)
+        .bind(source)
+        .bind(verifier_version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_subtitle_rejections_for_video(
+        &self,
+        video_fingerprint: &str,
+        min_auto_version: i64,
+    ) -> AppResult<Vec<SubtitleRejection>> {
+        let rows = sqlx::query_as::<_, SubtitleRejection>(
+            "SELECT id, media_id, video_fingerprint, candidate_key, content_sha256, provider, filename, reason, source, verifier_version, created_at
+             FROM subtitle_rejections
+             WHERE video_fingerprint = ?
+               AND (source = 'user_rejected' OR verifier_version >= ?)
+             ORDER BY id DESC",
+        )
+        .bind(video_fingerprint)
+        .bind(min_auto_version)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn clear_subtitle_rejections_for_media(
+        &self,
+        media_id: i64,
+        video_fingerprint: Option<&str>,
+    ) -> AppResult<u64> {
+        let res = if let Some(fp) = video_fingerprint.filter(|s| !s.trim().is_empty()) {
+            sqlx::query("DELETE FROM subtitle_rejections WHERE media_id = ? AND video_fingerprint = ?")
+                .bind(media_id)
+                .bind(fp)
+                .execute(&self.pool)
+                .await?
+        } else {
+            sqlx::query("DELETE FROM subtitle_rejections WHERE media_id = ?")
+                .bind(media_id)
+                .execute(&self.pool)
+                .await?
+        };
+        Ok(res.rows_affected())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow, utoipa::ToSchema)]
+pub struct SubtitleRejection {
+    pub id: i64,
+    pub media_id: i64,
+    pub video_fingerprint: String,
+    pub candidate_key: String,
+    pub content_sha256: Option<String>,
+    pub provider: String,
+    pub filename: String,
+    pub reason: String,
+    pub source: String,
+    pub verifier_version: i64,
+    pub created_at: String,
 }
