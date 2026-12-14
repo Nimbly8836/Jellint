@@ -990,6 +990,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/subtitles/auto-grab", post(auto_grab_subtitles))
         .route("/subtitles/dedupe-all", post(dedupe_all_subtitles))
         .route("/subtitles/translate", post(translate_subtitle))
+        .route("/llm/usage", get(get_llm_usage).delete(clear_llm_usage))
         .route("/unmatched", get(list_unmatched));
 
     let mut router = Router::new()
@@ -2894,7 +2895,8 @@ async fn review_media_files(
         .map(|f| (f.relative_path.clone(), f.size_bytes, f.kind.clone(), f.is_primary))
         .collect();
 
-    let reviewer = LlmReviewer::new(state.http.clone(), settings.subtitles);
+    let reviewer = LlmReviewer::new(state.http.clone(), settings.subtitles)
+        .with_db(state.db.clone());
     match reviewer
         .review_media_files(&media, &files_info.inspect_dir, &compact)
         .await
@@ -4333,7 +4335,8 @@ async fn fulfill_request_in_background_with_job(
         Some(high_conf)
     } else if !gray_candidates.is_empty() {
         if let Some(sub_settings) = settings_for_review.as_ref().map(|s| s.subtitles.clone()) {
-            let reviewer = LlmReviewer::new(state.http.clone(), sub_settings);
+            let reviewer = LlmReviewer::new(state.http.clone(), sub_settings)
+                .with_db(state.db.clone());
             if reviewer.is_ready() {
                 if let Some(jid) = job_id {
                     let _ = state
@@ -4639,6 +4642,296 @@ async fn fetch_live_torrents(
         Ok(list) => (list, None),
         Err(err) => (vec![], Some(err.to_string())),
     }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct LlmModelUsageSummary {
+    model: String,
+    label: String,
+    base_url: String,
+    configured: bool,
+    status: String, // "ready" | "cooling_down"
+    cooldown_remaining_secs: Option<u64>,
+    cooldown_reason: Option<String>,
+    today_calls: usize,
+    all_calls: usize,
+    ok_calls: usize,
+    rate_limited_calls: usize,
+    error_calls: usize,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    avg_latency_ms: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct LlmHourlyBucket {
+    hour_label: String,
+    calls: usize,
+    ok_calls: usize,
+    rate_limited_calls: usize,
+    total_tokens: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct LlmUsageStatsResponse {
+    routing_strategy: String,
+    configured_models: usize,
+    today_calls: usize,
+    today_ok: usize,
+    today_rate_limited: usize,
+    today_errors: usize,
+    today_prompt_tokens: i64,
+    today_completion_tokens: i64,
+    today_total_tokens: i64,
+    all_calls: usize,
+    all_ok: usize,
+    all_rate_limited: usize,
+    all_errors: usize,
+    all_prompt_tokens: i64,
+    all_completion_tokens: i64,
+    all_total_tokens: i64,
+    avg_latency_ms: i64,
+    models: Vec<LlmModelUsageSummary>,
+    hourly: Vec<LlmHourlyBucket>,
+    recent: Vec<crate::db::LlmUsageEvent>,
+}
+
+async fn get_llm_usage(State(state): State<AppState>) -> AppResult<Json<LlmUsageStatsResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let endpoints = settings.subtitles.resolved_llm_endpoints();
+    let all_events = state.db.list_all_llm_usage_logs().await?;
+
+    let now_utc = chrono::Utc::now();
+    let now_local = chrono::Local::now();
+    let today_local_date = now_local.date_naive();
+
+    let mut today_calls = 0usize;
+    let mut today_ok = 0usize;
+    let mut today_rate_limited = 0usize;
+    let mut today_errors = 0usize;
+    let mut today_prompt_tokens = 0i64;
+    let mut today_completion_tokens = 0i64;
+    let mut today_total_tokens = 0i64;
+
+    let mut all_ok = 0usize;
+    let mut all_rate_limited = 0usize;
+    let mut all_errors = 0usize;
+    let mut all_prompt_tokens = 0i64;
+    let mut all_completion_tokens = 0i64;
+    let mut all_total_tokens = 0i64;
+    let mut ok_latency_sum = 0i64;
+
+    struct ModelAcc {
+        label: String,
+        base_url: String,
+        configured: bool,
+        endpoint_key: String,
+        today_calls: usize,
+        all_calls: usize,
+        ok_calls: usize,
+        rate_limited_calls: usize,
+        error_calls: usize,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        total_tokens: i64,
+        ok_latency_sum: i64,
+    }
+    let mut model_order: Vec<String> = Vec::new();
+    let mut model_map: HashMap<String, ModelAcc> = HashMap::new();
+    for ep in &endpoints {
+        model_order.push(ep.model.clone());
+        model_map.insert(
+            ep.model.clone(),
+            ModelAcc {
+                label: ep.label.clone(),
+                base_url: ep.base_url.clone(),
+                configured: true,
+                endpoint_key: ep.key.clone(),
+                today_calls: 0,
+                all_calls: 0,
+                ok_calls: 0,
+                rate_limited_calls: 0,
+                error_calls: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                ok_latency_sum: 0,
+            },
+        );
+    }
+
+    let mut hourly: Vec<LlmHourlyBucket> = (0..24)
+        .rev()
+        .map(|h_ago| {
+            let dt = now_local - chrono::Duration::hours(h_ago);
+            LlmHourlyBucket {
+                hour_label: dt.format("%H:00").to_string(),
+                calls: 0,
+                ok_calls: 0,
+                rate_limited_calls: 0,
+                total_tokens: 0,
+            }
+        })
+        .collect();
+
+    for ev in &all_events {
+        all_prompt_tokens += ev.prompt_tokens;
+        all_completion_tokens += ev.completion_tokens;
+        all_total_tokens += ev.total_tokens;
+        match ev.status.as_str() {
+            "ok" => {
+                all_ok += 1;
+                ok_latency_sum += ev.latency_ms;
+            }
+            "rate_limited" => all_rate_limited += 1,
+            _ => all_errors += 1,
+        }
+
+        let parsed_utc = chrono::NaiveDateTime::parse_from_str(&ev.created_at, "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc));
+
+        let is_today = parsed_utc
+            .map(|dt| dt.with_timezone(&chrono::Local).date_naive() == today_local_date)
+            .unwrap_or(false);
+
+        if is_today {
+            today_calls += 1;
+            today_prompt_tokens += ev.prompt_tokens;
+            today_completion_tokens += ev.completion_tokens;
+            today_total_tokens += ev.total_tokens;
+            match ev.status.as_str() {
+                "ok" => today_ok += 1,
+                "rate_limited" => today_rate_limited += 1,
+                _ => today_errors += 1,
+            }
+        }
+
+        if let Some(dt_utc) = parsed_utc {
+            let age_hours = (now_utc - dt_utc).num_hours();
+            if (0..24).contains(&age_hours) {
+                let idx = (23 - age_hours) as usize;
+                if let Some(b) = hourly.get_mut(idx) {
+                    b.calls += 1;
+                    b.total_tokens += ev.total_tokens;
+                    if ev.status == "ok" {
+                        b.ok_calls += 1;
+                    } else if ev.status == "rate_limited" {
+                        b.rate_limited_calls += 1;
+                    }
+                }
+            }
+        }
+
+        if !model_map.contains_key(&ev.model) {
+            model_order.push(ev.model.clone());
+            model_map.insert(
+                ev.model.clone(),
+                ModelAcc {
+                    label: ev.model.clone(),
+                    base_url: ev.base_url.clone(),
+                    configured: false,
+                    endpoint_key: format!("{}::{}", ev.base_url.trim_end_matches('/'), ev.model),
+                    today_calls: 0,
+                    all_calls: 0,
+                    ok_calls: 0,
+                    rate_limited_calls: 0,
+                    error_calls: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    ok_latency_sum: 0,
+                },
+            );
+        }
+        if let Some(acc) = model_map.get_mut(&ev.model) {
+            acc.all_calls += 1;
+            if is_today {
+                acc.today_calls += 1;
+            }
+            acc.prompt_tokens += ev.prompt_tokens;
+            acc.completion_tokens += ev.completion_tokens;
+            acc.total_tokens += ev.total_tokens;
+            match ev.status.as_str() {
+                "ok" => {
+                    acc.ok_calls += 1;
+                    acc.ok_latency_sum += ev.latency_ms;
+                }
+                "rate_limited" => acc.rate_limited_calls += 1,
+                _ => acc.error_calls += 1,
+            }
+        }
+    }
+
+    let models: Vec<LlmModelUsageSummary> = model_order
+        .into_iter()
+        .filter_map(|m| {
+            let acc = model_map.remove(&m)?;
+            let cooldown = llm_guard::endpoint_cooldown_info(&settings.subtitles, &acc.endpoint_key);
+            let (status, cooldown_remaining_secs, cooldown_reason) = match cooldown {
+                Some((rem, reason)) => ("cooling_down".to_string(), Some(rem), Some(reason)),
+                None => ("ready".to_string(), None, None),
+            };
+            Some(LlmModelUsageSummary {
+                model: m,
+                label: acc.label,
+                base_url: acc.base_url,
+                configured: acc.configured,
+                status,
+                cooldown_remaining_secs,
+                cooldown_reason,
+                today_calls: acc.today_calls,
+                all_calls: acc.all_calls,
+                ok_calls: acc.ok_calls,
+                rate_limited_calls: acc.rate_limited_calls,
+                error_calls: acc.error_calls,
+                prompt_tokens: acc.prompt_tokens,
+                completion_tokens: acc.completion_tokens,
+                total_tokens: acc.total_tokens,
+                avg_latency_ms: if acc.ok_calls > 0 {
+                    acc.ok_latency_sum / acc.ok_calls as i64
+                } else {
+                    0
+                },
+            })
+        })
+        .collect();
+
+    let recent = all_events.into_iter().take(25).collect();
+    let all_calls = all_ok + all_rate_limited + all_errors;
+
+    Ok(Json(LlmUsageStatsResponse {
+        routing_strategy: settings.subtitles.llm_routing_strategy,
+        configured_models: endpoints.len(),
+        today_calls,
+        today_ok,
+        today_rate_limited,
+        today_errors,
+        today_prompt_tokens,
+        today_completion_tokens,
+        today_total_tokens,
+        all_calls,
+        all_ok,
+        all_rate_limited,
+        all_errors,
+        all_prompt_tokens,
+        all_completion_tokens,
+        all_total_tokens,
+        avg_latency_ms: if all_ok > 0 {
+            ok_latency_sum / all_ok as i64
+        } else {
+            0
+        },
+        models,
+        hourly,
+        recent,
+    }))
+}
+
+async fn clear_llm_usage(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+    let deleted = state.db.clear_llm_usage_logs().await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
 #[utoipa::path(get, path = "/api/tasks", responses((status = 200, body = TasksOverview)))]
@@ -7749,7 +8042,8 @@ async fn execute_auto_grab_subtitles(
             }
             Some(s) if s >= min_review => {
                 // Ambiguous gray zone: escalate Top 5 to LLM reviewer when enabled
-                let reviewer = LlmReviewer::new(state.http.clone(), settings.subtitles.clone());
+                let reviewer = LlmReviewer::new(state.http.clone(), settings.subtitles.clone())
+                    .with_db(state.db.clone());
                 if reviewer.is_ready() {
                     if let Some(jid) = job_id {
                         let _ = state
@@ -9730,7 +10024,8 @@ async fn translate_single_video_to_ass(
             .await;
     }
 
-    let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone());
+    let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone())
+        .with_db(state.db.clone());
     let total_cues = cues.len();
     for batch_idx in 0..total_batches {
         if let Some(reason) = should_skip_media_live(&state.db, media.id).await {

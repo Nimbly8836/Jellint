@@ -58,18 +58,33 @@ pub fn classify_score_zone(score: i32, min_review: i32, auto_accept: i32) -> Sco
 pub struct LlmReviewer {
     http: Client,
     settings: SubtitleSettings,
+    db: Option<crate::db::Database>,
 }
 
 impl LlmReviewer {
     pub fn new(http: Client, settings: SubtitleSettings) -> Self {
-        Self { http, settings }
+        Self {
+            http,
+            settings,
+            db: None,
+        }
+    }
+
+    pub fn with_db(mut self, db: crate::db::Database) -> Self {
+        self.db = Some(db);
+        self
     }
 
     pub fn is_ready(&self) -> bool {
         self.settings.llm_review_enabled && self.settings.has_llm_configured()
     }
 
-    async fn call_json_review(&self, system_prompt: &str, user_payload: &str) -> AppResult<LlmReviewVerdict> {
+    async fn call_json_review(
+        &self,
+        media_title: Option<&str>,
+        system_prompt: &str,
+        user_payload: &str,
+    ) -> AppResult<LlmReviewVerdict> {
         let endpoints = self.settings.resolved_llm_endpoints();
         if endpoints.is_empty() {
             return Err(AppError::BadRequest(
@@ -118,6 +133,7 @@ impl LlmReviewer {
                     })
                 };
 
+                let started = std::time::Instant::now();
                 let mut req = self
                     .http
                     .post(format!("{}/chat/completions", ep.base_url))
@@ -130,10 +146,30 @@ impl LlmReviewer {
                 let resp = match req.send().await {
                     Ok(r) => r,
                     Err(e) => {
+                        let latency_ms = started.elapsed().as_millis() as i64;
                         last_err = format!("[{}] 网络请求异常：{e}", ep.label);
+                        if let Some(ref db) = self.db {
+                            let short: String = last_err.chars().take(160).collect();
+                            let _ = db
+                                .record_llm_usage(
+                                    "review",
+                                    &ep.model,
+                                    &ep.base_url,
+                                    media_title,
+                                    0,
+                                    0,
+                                    0,
+                                    false,
+                                    latency_ms,
+                                    "error",
+                                    Some(&short),
+                                )
+                                .await;
+                        }
                         break;
                     }
                 };
+                let latency_ms = started.elapsed().as_millis() as i64;
                 let status = resp.status();
                 if !status.is_success() {
                     let retry_after = resp
@@ -151,6 +187,24 @@ impl LlmReviewer {
                             &raw_body,
                         );
                         last_err = format!("[{}] {msg}", ep.label);
+                        if let Some(ref db) = self.db {
+                            let short: String = last_err.chars().take(160).collect();
+                            let _ = db
+                                .record_llm_usage(
+                                    "review",
+                                    &ep.model,
+                                    &ep.base_url,
+                                    media_title,
+                                    0,
+                                    0,
+                                    0,
+                                    false,
+                                    latency_ms,
+                                    "rate_limited",
+                                    Some(&short),
+                                )
+                                .await;
+                        }
                         break; // Fail over to next model immediately!
                     }
 
@@ -169,6 +223,24 @@ impl LlmReviewer {
                     } else {
                         format!("[{}] LLM 审核请求返回 HTTP {status}（{preview}）", ep.label)
                     };
+                    if let Some(ref db) = self.db {
+                        let short: String = last_err.chars().take(160).collect();
+                        let _ = db
+                            .record_llm_usage(
+                                "review",
+                                &ep.model,
+                                &ep.base_url,
+                                media_title,
+                                0,
+                                0,
+                                0,
+                                false,
+                                latency_ms,
+                                "error",
+                                Some(&short),
+                            )
+                            .await;
+                    }
 
                     if status == reqwest::StatusCode::BAD_REQUEST && !use_minimal {
                         use_minimal = true;
@@ -192,6 +264,37 @@ impl LlmReviewer {
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::Upstream(format!("[{}] LLM 审核返回空内容", ep.label)))?
                     .trim();
+
+                if let Some(ref db) = self.db {
+                    let usage = val.get("usage");
+                    let p_opt = usage.and_then(|u| u.get("prompt_tokens")).and_then(Value::as_i64);
+                    let c_opt = usage.and_then(|u| u.get("completion_tokens")).and_then(Value::as_i64);
+                    let t_opt = usage.and_then(|u| u.get("total_tokens")).and_then(Value::as_i64);
+                    let (pt, ct, tt, est) = if t_opt.unwrap_or(0) > 0 || p_opt.unwrap_or(0) > 0 {
+                        let p = p_opt.unwrap_or(0);
+                        let c = c_opt.unwrap_or(0);
+                        (p, c, t_opt.unwrap_or(p + c).max(p + c), false)
+                    } else {
+                        let p = ((system_prompt.chars().count() + user_payload.chars().count()) as f64 / 3.5).ceil() as i64;
+                        let c = (raw.chars().count() as f64 / 2.2).ceil() as i64;
+                        (p, c, p + c, true)
+                    };
+                    let _ = db
+                        .record_llm_usage(
+                            "review",
+                            &ep.model,
+                            &ep.base_url,
+                            media_title,
+                            pt,
+                            ct,
+                            tt,
+                            est,
+                            latency_ms,
+                            "ok",
+                            None,
+                        )
+                        .await;
+                }
 
                 let json_slice = raw
                     .find('{')
@@ -251,7 +354,7 @@ impl LlmReviewer {
             "candidates": items,
         }))?;
 
-        self.call_json_review(system, &payload).await
+        self.call_json_review(Some(&media.title), system, &payload).await
     }
 
     /// Reviews ambiguous (gray-zone) subtitle candidates before auto-downloading.
@@ -288,7 +391,7 @@ impl LlmReviewer {
             "candidates": items,
         }))?;
 
-        self.call_json_review(system, &payload).await
+        self.call_json_review(Some(&media.title), system, &payload).await
     }
 
     /// Audits actual disk files inside a media folder to flag duplicate subtitles, misclassified extras/SPs,
@@ -364,7 +467,9 @@ impl LlmReviewer {
             "files": regular_files,
         }))?;
 
-        let mut verdict = self.call_json_review(system, &payload).await?;
+        let mut verdict = self
+            .call_json_review(Some(&media.title), system, &payload)
+            .await?;
 
         // Expand any approved `cleanup_groups` back into exact disk relative_paths in Rust
         for gid in &verdict.cleanup_groups {

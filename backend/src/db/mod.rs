@@ -793,6 +793,85 @@ impl Database {
         };
         Ok(res.rows_affected())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_llm_usage(
+        &self,
+        purpose: &str,
+        model: &str,
+        base_url: &str,
+        media_title: Option<&str>,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        total_tokens: i64,
+        estimated: bool,
+        latency_ms: i64,
+        status: &str,
+        error_message: Option<&str>,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO llm_usage_logs
+             (purpose, model, base_url, media_title, prompt_tokens, completion_tokens, total_tokens, estimated, latency_ms, status, error_message)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(purpose)
+        .bind(model)
+        .bind(base_url)
+        .bind(media_title)
+        .bind(prompt_tokens.max(0))
+        .bind(completion_tokens.max(0))
+        .bind(total_tokens.max(0))
+        .bind(if estimated { 1 } else { 0 })
+        .bind(latency_ms.max(0))
+        .bind(status)
+        .bind(error_message)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_llm_usage_logs(&self, limit: i64) -> AppResult<Vec<LlmUsageEvent>> {
+        let rows = sqlx::query_as::<_, LlmUsageEvent>(
+            "SELECT * FROM llm_usage_logs ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_all_llm_usage_logs(&self) -> AppResult<Vec<LlmUsageEvent>> {
+        let rows = sqlx::query_as::<_, LlmUsageEvent>(
+            "SELECT * FROM llm_usage_logs ORDER BY id DESC LIMIT 10000",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn clear_llm_usage_logs(&self) -> AppResult<u64> {
+        let res = sqlx::query("DELETE FROM llm_usage_logs")
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow, utoipa::ToSchema)]
+pub struct LlmUsageEvent {
+    pub id: i64,
+    pub purpose: String,
+    pub model: String,
+    pub base_url: String,
+    pub media_title: Option<String>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub estimated: bool,
+    pub latency_ms: i64,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow, utoipa::ToSchema)]
@@ -833,5 +912,27 @@ mod tests {
         assert!(db.reset_job_for_retry(job_id, "重试测试").await.unwrap());
         let resumed = db.get_job(job_id).await.unwrap().unwrap();
         assert_eq!(resumed.status, "running");
+
+        // Verify llm_usage_logs migration + record/list/clear roundtrip
+        db.record_llm_usage(
+            "translate",
+            "gpt-6.2-sol",
+            "https://example.com/v1",
+            Some("测试影片"),
+            450,
+            320,
+            770,
+            false,
+            1840,
+            "ok",
+            None,
+        )
+        .await
+        .unwrap();
+        let events = db.list_llm_usage_logs(10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].model, "gpt-6.2-sol");
+        assert_eq!(events[0].total_tokens, 770);
+        assert_eq!(db.clear_llm_usage_logs().await.unwrap(), 1);
     }
 }

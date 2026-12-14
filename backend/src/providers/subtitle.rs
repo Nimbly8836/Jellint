@@ -3129,11 +3129,24 @@ pub struct OpenAiSubtitleTranslator {
     http: Client,
     settings: SubtitleSettings,
     rr_cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    db: Option<crate::db::Database>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: Option<i64>,
+    #[serde(default)]
+    completion_tokens: Option<i64>,
+    #[serde(default)]
+    total_tokens: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3160,7 +3173,13 @@ impl OpenAiSubtitleTranslator {
             http,
             settings,
             rr_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            db: None,
         }
+    }
+
+    pub fn with_db(mut self, db: crate::db::Database) -> Self {
+        self.db = Some(db);
+        self
     }
 
     fn ordered_endpoints_for_batch(&self) -> Vec<crate::domain::ResolvedLlmEndpoint> {
@@ -3362,12 +3381,13 @@ impl OpenAiSubtitleTranslator {
             .map(|c| json!({ "index": c.index, "text": c.original_text }))
             .collect();
 
+        let user_content = serde_json::to_string(&user_items)?;
         let body = json!({
             "model": ep.model,
             "temperature": 0.2,
             "messages": [
                 { "role": "system", "content": system_prompt },
-                { "role": "user", "content": serde_json::to_string(&user_items)? }
+                { "role": "user", "content": user_content }
             ]
         });
 
@@ -3376,6 +3396,7 @@ impl OpenAiSubtitleTranslator {
         }
         llm_guard::pace_endpoint(&self.settings, &ep.key).await;
 
+        let started = std::time::Instant::now();
         let mut req = self
             .http
             .post(format!("{}/chat/completions", ep.base_url))
@@ -3385,7 +3406,32 @@ impl OpenAiSubtitleTranslator {
             req = req.bearer_auth(&ep.api_key);
         }
 
-        let resp = req.send().await?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let latency_ms = started.elapsed().as_millis() as i64;
+                if let Some(ref db) = self.db {
+                    let msg: String = e.to_string().chars().take(160).collect();
+                    let _ = db
+                        .record_llm_usage(
+                            "translate",
+                            &ep.model,
+                            &ep.base_url,
+                            Some(media_title),
+                            0,
+                            0,
+                            0,
+                            false,
+                            latency_ms,
+                            "error",
+                            Some(&msg),
+                        )
+                        .await;
+                }
+                return Err(e.into());
+            }
+        };
+        let latency_ms = started.elapsed().as_millis() as i64;
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after = resp
@@ -3401,17 +3447,54 @@ impl OpenAiSubtitleTranslator {
                     retry_after.as_deref(),
                     &raw_body,
                 );
+                if let Some(ref db) = self.db {
+                    let short: String = msg.chars().take(160).collect();
+                    let _ = db
+                        .record_llm_usage(
+                            "translate",
+                            &ep.model,
+                            &ep.base_url,
+                            Some(media_title),
+                            0,
+                            0,
+                            0,
+                            false,
+                            latency_ms,
+                            "rate_limited",
+                            Some(&short),
+                        )
+                        .await;
+                }
                 return Err(AppError::Upstream(format!("[{}] {msg}", ep.label)));
             }
             let preview: String = raw_body.trim().chars().take(200).collect();
-            return Err(AppError::Upstream(if preview.is_empty() {
+            let err_text = if preview.is_empty() {
                 format!("[{}] LLM translation request failed with HTTP {status}", ep.label)
             } else {
                 format!(
                     "[{}] LLM translation request failed with HTTP {status} ({preview})",
                     ep.label
                 )
-            }));
+            };
+            if let Some(ref db) = self.db {
+                let short: String = err_text.chars().take(160).collect();
+                let _ = db
+                    .record_llm_usage(
+                        "translate",
+                        &ep.model,
+                        &ep.base_url,
+                        Some(media_title),
+                        0,
+                        0,
+                        0,
+                        false,
+                        latency_ms,
+                        "error",
+                        Some(&short),
+                    )
+                    .await;
+            }
+            return Err(AppError::Upstream(err_text));
         }
 
         llm_guard::record_endpoint_success(&ep.key);
@@ -3422,6 +3505,38 @@ impl OpenAiSubtitleTranslator {
             .first()
             .map(|c| c.message.content.trim())
             .ok_or_else(|| AppError::Upstream(format!("[{}] LLM returned empty choices", ep.label)))?;
+
+        // Record actual OpenAI `usage` tokens when returned, or estimate from character lengths
+        if let Some(ref db) = self.db {
+            let (pt, ct, tt, est) = match parsed.usage {
+                Some(u) if u.total_tokens.unwrap_or(0) > 0 || u.prompt_tokens.unwrap_or(0) > 0 => {
+                    let p = u.prompt_tokens.unwrap_or(0);
+                    let c = u.completion_tokens.unwrap_or(0);
+                    let t = u.total_tokens.unwrap_or(p + c).max(p + c);
+                    (p, c, t, false)
+                }
+                _ => {
+                    let p = ((system_prompt.chars().count() + user_content.chars().count()) as f64 / 3.5).ceil() as i64;
+                    let c = (raw_content.chars().count() as f64 / 2.2).ceil() as i64;
+                    (p, c, p + c, true)
+                }
+            };
+            let _ = db
+                .record_llm_usage(
+                    "translate",
+                    &ep.model,
+                    &ep.base_url,
+                    Some(media_title),
+                    pt,
+                    ct,
+                    tt,
+                    est,
+                    latency_ms,
+                    "ok",
+                    None,
+                )
+                .await;
+        }
 
         let json_slice = raw_content
             .find('[')

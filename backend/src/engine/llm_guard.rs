@@ -168,6 +168,28 @@ pub fn remaining_cooldown_secs(settings: &SubtitleSettings) -> Option<u64> {
     soonest
 }
 
+/// Returns `(remaining_secs, reason)` for a specific endpoint if it is currently cooling down.
+pub fn endpoint_cooldown_info(
+    settings: &SubtitleSettings,
+    endpoint_key: &str,
+) -> Option<(u64, String)> {
+    if !settings.llm_circuit_breaker_enabled {
+        return None;
+    }
+    let now = Instant::now();
+    let guard = state().lock().ok()?;
+    let ep = guard.endpoints.get(endpoint_key)?;
+    let until = ep.cooldown_until?;
+    if until > now {
+        Some((
+            until.saturating_duration_since(now).as_secs().max(1),
+            ep.last_reason.clone(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// Gently spaces out consecutive requests for a specific LLM endpoint according to `llm_min_interval_ms`.
 pub async fn pace_endpoint(settings: &SubtitleSettings, endpoint_key: &str) {
     let min_ms = settings.llm_min_interval_ms;

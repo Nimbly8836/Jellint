@@ -3,11 +3,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
 import {
   Activity,
+  BarChart3,
   Bot,
   ChevronDown,
   ChevronRight,
   Clock,
+  Cpu,
   Download,
+  Gauge,
   HelpCircle,
   RefreshCw,
   RotateCcw,
@@ -16,6 +19,7 @@ import {
   Square,
   Subtitles,
   Trash2,
+  Zap,
 } from "lucide-react"
 
 import { BentoCardHeader, KpiStrip, PageHeader } from "@/components/page-chrome"
@@ -41,7 +45,446 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { api, formatBytes, type ActivityJob } from "@/lib/api"
+import {
+  api,
+  formatBytes,
+  type ActivityJob,
+  type LlmUsageStatsResponse,
+} from "@/lib/api"
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  return String(n)
+}
+
+function formatLatency(ms: number): string {
+  if (ms <= 0) return "-"
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`
+  return `${ms}ms`
+}
+
+const CHART_VARS = [
+  "var(--chart-1)",
+  "var(--chart-3)",
+  "var(--chart-5)",
+  "var(--chart-4)",
+  "var(--chart-2)",
+  "var(--chart-6)",
+] as const
+
+function LlmUsageMonitorCard({
+  usage,
+  clearing,
+  onClear,
+}: {
+  usage: LlmUsageStatsResponse | undefined
+  clearing: boolean
+  onClear: () => void
+}) {
+  const [showRecent, setShowRecent] = useState(false)
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+
+  if (!usage) return null
+
+  const todayRate =
+    usage.today_calls > 0
+      ? Math.round((usage.today_ok / usage.today_calls) * 100)
+      : 100
+  const readyModels = usage.models.filter(
+    (m) => m.configured && m.status === "ready"
+  ).length
+  const maxModelTokens = Math.max(
+    1,
+    ...usage.models.map((m) => Math.max(m.total_tokens, m.all_calls))
+  )
+  const maxHourlyCalls = Math.max(1, ...usage.hourly.map((b) => b.calls))
+  const hoveredBucket =
+    hoverIdx !== null ? usage.hourly[hoverIdx] ?? null : null
+
+  return (
+    <Card>
+      <BentoCardHeader
+        icon={BarChart3}
+        iconTone="bg-chart-3/15 text-chart-3"
+        title="LLM 实时用量与模型健康监控"
+        description="实时统计所有字幕翻译与灰区审核调用的 Token 消耗、响应耗时、429 限流与各模型健康状态（运行中每 3 秒自动刷新）。"
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="tabular-nums">
+              {usage.routing_strategy === "round_robin"
+                ? "轮询分摊"
+                : "主备切换"}{" "}
+              · {readyModels}/{usage.configured_models} 可用
+            </Badge>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="rounded-lg"
+              render={<Link to="/settings?tab=subtitles" />}
+            >
+              配置模型池
+            </Button>
+            {usage.all_calls > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="rounded-lg"
+                disabled={clearing}
+                onClick={onClear}
+              >
+                <Trash2 data-icon="inline-start" />
+                清空统计
+              </Button>
+            )}
+          </div>
+        }
+      />
+      <CardContent className="flex flex-col gap-4">
+        {/* Summary Metrics Row */}
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 p-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-chart-3/15 text-chart-3">
+              <Zap className="size-4" />
+            </div>
+            <div className="flex min-w-0 flex-col">
+              <span className="text-[11px] text-muted-foreground">今日消耗 Tokens</span>
+              <span className="text-lg font-semibold tabular-nums">
+                {formatCompactTokens(usage.today_total_tokens)}
+              </span>
+              <span className="truncate text-[11px] text-muted-foreground tabular-nums">
+                入 {formatCompactTokens(usage.today_prompt_tokens)} · 出{" "}
+                {formatCompactTokens(usage.today_completion_tokens)}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 p-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-chart-1/15 text-chart-1">
+              <Activity className="size-4" />
+            </div>
+            <div className="flex min-w-0 flex-col">
+              <span className="text-[11px] text-muted-foreground">今日调用 / 成功率</span>
+              <span className="text-lg font-semibold tabular-nums">
+                {usage.today_calls} 次
+              </span>
+              <span className="truncate text-[11px] text-muted-foreground tabular-nums">
+                成功 {todayRate}% · 429 限流 {usage.today_rate_limited} 次
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 p-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-chart-5/15 text-chart-5">
+              <Gauge className="size-4" />
+            </div>
+            <div className="flex min-w-0 flex-col">
+              <span className="text-[11px] text-muted-foreground">累计 Tokens / 均耗</span>
+              <span className="text-lg font-semibold tabular-nums">
+                {formatCompactTokens(usage.all_total_tokens)}
+              </span>
+              <span className="truncate text-[11px] text-muted-foreground tabular-nums">
+                共 {usage.all_calls} 次 · 均耗 {formatLatency(usage.avg_latency_ms)}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 p-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-success/15 text-success">
+              <Cpu className="size-4" />
+            </div>
+            <div className="flex min-w-0 flex-col">
+              <span className="text-[11px] text-muted-foreground">模型池状态</span>
+              <span className="text-lg font-semibold tabular-nums">
+                {readyModels} / {usage.configured_models}
+              </span>
+              <span className="truncate text-[11px] text-muted-foreground tabular-nums">
+                {usage.all_rate_limited > 0
+                  ? `累计 429 限流 ${usage.all_rate_limited} 次`
+                  : "所有模型运行平稳"}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Per-Model Live Health & Token Share + 24h Trend SVG */}
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          {/* Per-Model Breakdown */}
+          <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold">各模型实时状态与用量分布</span>
+              <span className="text-[11px] text-muted-foreground">
+                按优先级排序
+              </span>
+            </div>
+            {usage.models.length > 0 ? (
+              <div className="flex flex-col gap-2.5">
+                {usage.models.map((m, idx) => {
+                  const metricVal =
+                    m.total_tokens > 0 ? m.total_tokens : m.all_calls
+                  const barPct = Math.max(
+                    m.all_calls > 0 ? 4 : 0,
+                    Math.round((metricVal / maxModelTokens) * 100)
+                  )
+                  const okRate =
+                    m.all_calls > 0
+                      ? Math.round((m.ok_calls / m.all_calls) * 100)
+                      : null
+                  const barColor = CHART_VARS[idx % CHART_VARS.length]
+                  return (
+                    <div
+                      key={`${m.model}-${idx}`}
+                      className="flex flex-col gap-1.5 rounded-xl border border-border/60 bg-card/80 p-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold">
+                            {m.label}
+                          </span>
+                          {!m.configured && (
+                            <Badge variant="outline" className="text-[10px]">
+                              历史
+                            </Badge>
+                          )}
+                          {m.status === "cooling_down" ? (
+                            <Badge className="bg-warning/15 text-warning tabular-nums text-[10px]">
+                              冷却 {m.cooldown_remaining_secs ?? 0}s
+                            </Badge>
+                          ) : (
+                            <Badge className="bg-success/15 text-success text-[10px]">
+                              可用
+                            </Badge>
+                          )}
+                        </div>
+                        <span className="text-xs font-medium tabular-nums">
+                          {formatCompactTokens(m.total_tokens)} tok
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted/60">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{
+                            width: `${barPct}%`,
+                            backgroundColor: barColor,
+                          }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+                        <span>
+                          今日 {m.today_calls} 次 · 累计 {m.all_calls} 次
+                          {okRate !== null ? ` · 成功 ${okRate}%` : ""}
+                        </span>
+                        <span>
+                          {m.rate_limited_calls > 0
+                            ? `429: ${m.rate_limited_calls} · `
+                            : ""}
+                          均耗 {formatLatency(m.avg_latency_ms)}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            ) : (
+              <p className="py-4 text-center text-xs text-muted-foreground">
+                尚未配置 LLM 模型，请前往「设置 → 字幕与 LLM」配置。
+              </p>
+            )}
+          </div>
+
+          {/* 24-Hour Activity Bar Chart (Lightweight OKLch SVG) */}
+          <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold">近 24 小时调用趋势</span>
+              <span className="text-[11px] text-muted-foreground tabular-nums">
+                {hoveredBucket
+                  ? `${hoveredBucket.hour_label}：${hoveredBucket.calls} 次（${formatCompactTokens(hoveredBucket.total_tokens)} tok${hoveredBucket.rate_limited_calls > 0 ? ` · 429:${hoveredBucket.rate_limited_calls}` : ""}）`
+                  : "悬停柱状查看每小时明细"}
+              </span>
+            </div>
+            <svg
+              viewBox="0 0 480 128"
+              className="h-32 w-full"
+              role="img"
+              aria-label="近 24 小时 LLM 调用趋势"
+              onMouseLeave={() => setHoverIdx(null)}
+            >
+              {usage.hourly.map((bucket, idx) => {
+                const x = idx * 20 + 2
+                const barW = 14
+                const maxH = 92
+                const totalH =
+                  bucket.calls > 0
+                    ? Math.max(4, Math.round((bucket.calls / maxHourlyCalls) * maxH))
+                    : 2
+                const okH =
+                  bucket.calls > 0
+                    ? Math.round((bucket.ok_calls / bucket.calls) * totalH)
+                    : 0
+                const rlH = Math.max(0, totalH - okH)
+                const isHover = hoverIdx === idx
+                return (
+                  <g
+                    key={bucket.hour_label}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setHoverIdx(idx)}
+                  >
+                    <rect
+                      x={x - 2}
+                      y={4}
+                      width={20}
+                      height={102}
+                      fill="transparent"
+                    />
+                    {/* OK calls portion */}
+                    <rect
+                      x={x}
+                      y={104 - okH}
+                      width={barW}
+                      height={okH || (bucket.calls === 0 ? 2 : 0)}
+                      rx={3}
+                      fill={
+                        bucket.calls === 0
+                          ? "var(--muted)"
+                          : "var(--chart-3)"
+                      }
+                      opacity={isHover ? 1 : 0.85}
+                    />
+                    {/* Rate-limited / error cap */}
+                    {rlH > 0 && (
+                      <rect
+                        x={x}
+                        y={104 - okH - rlH}
+                        width={barW}
+                        height={rlH}
+                        rx={3}
+                        fill="var(--warning)"
+                        opacity={isHover ? 1 : 0.9}
+                      />
+                    )}
+                    {idx % 4 === 0 && (
+                      <text
+                        x={x + barW / 2}
+                        y={121}
+                        textAnchor="middle"
+                        fontSize="9"
+                        fill="var(--muted-foreground)"
+                      >
+                        {bucket.hour_label.slice(0, 2)}时
+                      </text>
+                    )}
+                  </g>
+                )
+              })}
+            </svg>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <div className="flex items-center gap-3">
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="inline-block size-2 rounded-full"
+                    style={{ backgroundColor: "var(--chart-3)" }}
+                  />
+                  正常响应
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="inline-block size-2 rounded-full"
+                    style={{ backgroundColor: "var(--warning)" }}
+                  />
+                  429 限流 / 异常
+                </span>
+              </div>
+              <span className="tabular-nums">
+                累计输入 {formatCompactTokens(usage.all_prompt_tokens)} · 输出{" "}
+                {formatCompactTokens(usage.all_completion_tokens)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Progressive Disclosure: Recent Real-time Call Feed */}
+        {usage.recent.length > 0 && (
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => setShowRecent((v) => !v)}
+              className="flex items-center gap-1.5 self-start text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              {showRecent ? (
+                <ChevronDown className="size-3.5" />
+              ) : (
+                <ChevronRight className="size-3.5" />
+              )}
+              <span>
+                最近 {usage.recent.length} 次实时调用流水（含单批 Token 与耗时）
+              </span>
+            </button>
+            {showRecent && (
+              <div className="overflow-x-auto rounded-xl border border-border/70 bg-background/45">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>时间</TableHead>
+                      <TableHead>用途</TableHead>
+                      <TableHead>模型</TableHead>
+                      <TableHead>目标影片</TableHead>
+                      <TableHead>Tokens</TableHead>
+                      <TableHead>耗时</TableHead>
+                      <TableHead className="text-right">状态</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {usage.recent.map((ev) => (
+                      <TableRow key={ev.id}>
+                        <TableCell className="text-xs text-muted-foreground tabular-nums">
+                          {ev.created_at.slice(11)}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className="text-[10px]">
+                            {ev.purpose === "review" ? "灰区审核" : "字幕翻译"}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="max-w-36 truncate text-xs font-medium">
+                          {ev.model}
+                        </TableCell>
+                        <TableCell className="max-w-44 truncate text-xs text-muted-foreground">
+                          {ev.media_title || "-"}
+                        </TableCell>
+                        <TableCell className="text-xs tabular-nums">
+                          {ev.total_tokens > 0
+                            ? `${ev.estimated ? "~" : ""}${formatCompactTokens(ev.total_tokens)}`
+                            : "-"}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground tabular-nums">
+                          {formatLatency(ev.latency_ms)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {ev.status === "ok" ? (
+                            <Badge className="bg-success/15 text-success text-[10px]">
+                              成功
+                            </Badge>
+                          ) : ev.status === "rate_limited" ? (
+                            <Badge className="bg-warning/15 text-warning text-[10px]">
+                              429 限流
+                            </Badge>
+                          ) : (
+                            <Badge variant="destructive" className="text-[10px]">
+                              失败
+                            </Badge>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
 
 type TasksTab = "all" | "llm" | "subtitles" | "downloads"
 type JobKindFilter = "all" | "llm" | "subtitle" | "download" | "organize" | "sync"
@@ -227,6 +670,24 @@ export function TasksPage() {
     refetchInterval: (query) => {
       const hasRunning = query.state.data?.jobs.some((j) => j.status === "running")
       return hasRunning ? 2_000 : 5_000
+    },
+  })
+
+  const hasRunningJobs = Boolean(
+    tasksQuery.data?.jobs.some((j) => j.status === "running")
+  )
+
+  const llmUsageQuery = useQuery({
+    queryKey: ["llm-usage"],
+    queryFn: api.getLlmUsage,
+    refetchInterval: hasRunningJobs ? 3_000 : 10_000,
+  })
+
+  const clearLlmUsageMutation = useMutation({
+    mutationFn: api.clearLlmUsage,
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["llm-usage"] })
+      setNotice({ ok: true, text: `已清空 ${res.deleted} 条 LLM 用量统计记录。` })
     },
   })
 
@@ -538,6 +999,12 @@ export function TasksPage() {
       </TabsContent>
 
       <TabsContent value="llm" className="mt-0 flex flex-col gap-4">
+        <LlmUsageMonitorCard
+          usage={llmUsageQuery.data}
+          clearing={clearLlmUsageMutation.isPending}
+          onClear={() => clearLlmUsageMutation.mutate()}
+        />
+
         <Card>
           <BentoCardHeader
             icon={Sparkles}

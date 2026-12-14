@@ -1043,6 +1043,75 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ media_id: mediaId, items }),
     }),
+  getLlmUsage: () => request<LlmUsageStatsResponse>("/api/llm/usage"),
+  clearLlmUsage: () =>
+    request<{ deleted: number }>("/api/llm/usage", { method: "DELETE" }),
+}
+
+export interface LlmModelUsageSummary {
+  model: string
+  label: string
+  base_url: string
+  configured: boolean
+  status: "ready" | "cooling_down" | string
+  cooldown_remaining_secs: number | null
+  cooldown_reason: string | null
+  today_calls: number
+  all_calls: number
+  ok_calls: number
+  rate_limited_calls: number
+  error_calls: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  avg_latency_ms: number
+}
+
+export interface LlmHourlyBucket {
+  hour_label: string
+  calls: number
+  ok_calls: number
+  rate_limited_calls: number
+  total_tokens: number
+}
+
+export interface LlmUsageEvent {
+  id: number
+  purpose: "translate" | "review" | string
+  model: string
+  base_url: string
+  media_title: string | null
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  estimated: boolean
+  latency_ms: number
+  status: "ok" | "rate_limited" | "error" | string
+  error_message: string | null
+  created_at: string
+}
+
+export interface LlmUsageStatsResponse {
+  routing_strategy: "failover" | "round_robin" | string
+  configured_models: number
+  today_calls: number
+  today_ok: number
+  today_rate_limited: number
+  today_errors: number
+  today_prompt_tokens: number
+  today_completion_tokens: number
+  today_total_tokens: number
+  all_calls: number
+  all_ok: number
+  all_rate_limited: number
+  all_errors: number
+  all_prompt_tokens: number
+  all_completion_tokens: number
+  all_total_tokens: number
+  avg_latency_ms: number
+  models: LlmModelUsageSummary[]
+  hourly: LlmHourlyBucket[]
+  recent: LlmUsageEvent[]
 }
 
 export interface IdentityAuditIssue {
