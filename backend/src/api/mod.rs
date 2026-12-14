@@ -1105,7 +1105,11 @@ async fn dashboard_stats(
         if m.subtitle_status == "missing" {
             sb_missing_sub += 1;
         }
-        if !m.naming_compliant {
+        if m.library_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+            && !m.naming_compliant
+        {
             sb_needs_rename += 1;
         }
     }
