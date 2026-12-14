@@ -87,7 +87,42 @@ import {
 } from "@/lib/api"
 
 type DiscoverTab = "recommended" | "all" | "movie" | "tv" | "library"
-type PersonRoleFilter = "all" | "crew" | "cast"
+type PersonRoleFilter = "all" | "director" | "writer" | "crew" | "cast"
+
+function parsePersonRoleParam(raw: string | null): PersonRoleFilter {
+  if (
+    raw === "director" ||
+    raw === "writer" ||
+    raw === "crew" ||
+    raw === "cast"
+  ) {
+    return raw
+  }
+  return "all"
+}
+
+function isDirectorWork(w: { role_kind: string; credit_role: string }): boolean {
+  return w.role_kind === "crew" && w.credit_role.includes("导演")
+}
+
+function isWriterWork(w: { role_kind: string; credit_role: string }): boolean {
+  return (
+    w.role_kind === "crew" &&
+    (w.credit_role.includes("编剧") ||
+      w.credit_role.includes("原作") ||
+      w.credit_role.toLowerCase().includes("series composition"))
+  )
+}
+
+function matchesPersonRole(
+  w: { role_kind: string; credit_role: string },
+  filter: PersonRoleFilter
+): boolean {
+  if (filter === "all") return true
+  if (filter === "director") return isDirectorWork(w)
+  if (filter === "writer") return isWriterWork(w)
+  return w.role_kind === filter
+}
 
 const SORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "trending", label: "本周热门" },
@@ -390,11 +425,15 @@ export function DiscoverPage() {
   useEffect(() => {
     const q = searchParams.get("q") ?? ""
     const personId = searchParams.get("person")
+    const roleParam = searchParams.get("role")
     const companyId = searchParams.get("company")
     const companyName = searchParams.get("company_name")
     const tabParam = searchParams.get("tab") as DiscoverTab | null
     if (personId && Number(personId) > 0) {
       setSelectedPerson({ id: Number(personId), name: `影人 #${personId}` })
+      setPersonRoleFilter(parsePersonRoleParam(roleParam))
+      setPersonSort("popularity")
+      setBioExpanded(false)
       return
     }
     if (companyId && Number(companyId) > 0) {
@@ -643,10 +682,13 @@ export function DiscoverPage() {
     setPage(1)
   }
 
-  function openPersonFilmography(person: { id: number; name: string }) {
+  function openPersonFilmography(
+    person: { id: number; name: string },
+    initialRole: PersonRoleFilter = "all"
+  ) {
     setSelected(null)
     setSelectedPerson(person)
-    setPersonRoleFilter("all")
+    setPersonRoleFilter(initialRole)
     setPersonSort("popularity")
     setBioExpanded(false)
   }
@@ -700,6 +742,8 @@ export function DiscoverPage() {
   // Filtered & sorted filmography works
   const personStats = useMemo(() => {
     const all = personQuery.data?.works ?? []
+    const directorCount = all.filter(isDirectorWork).length
+    const writerCount = all.filter(isWriterWork).length
     const crewCount = all.filter((w) => w.role_kind === "crew").length
     const castCount = all.filter((w) => w.role_kind === "cast").length
     const uniqueInLib = new Set(
@@ -708,13 +752,38 @@ export function DiscoverPage() {
     const uniqueTotal = new Set(
       all.map((w) => `${w.media_type}:${w.tmdb_id}`)
     ).size
-    return { crewCount, castCount, uniqueInLib, uniqueTotal }
+    return {
+      directorCount,
+      writerCount,
+      crewCount,
+      castCount,
+      uniqueInLib,
+      uniqueTotal,
+    }
   }, [personQuery.data?.works])
+
+  // Graceful fallback if preselected role (e.g. director/writer) has 0 tagged credits on TMDB
+  useEffect(() => {
+    if (!personQuery.data || personRoleFilter === "all") return
+    const all = personQuery.data.works
+    if (all.length === 0) return
+    const matched = all.some((w) => matchesPersonRole(w, personRoleFilter))
+    if (!matched) {
+      if (
+        (personRoleFilter === "director" || personRoleFilter === "writer") &&
+        all.some((w) => w.role_kind === "crew")
+      ) {
+        setPersonRoleFilter("crew")
+      } else {
+        setPersonRoleFilter("all")
+      }
+    }
+  }, [personQuery.data, personRoleFilter])
 
   const displayedPersonWorks = useMemo(() => {
     const raw = personQuery.data?.works ?? []
     let filtered = raw.filter((w) => {
-      if (personRoleFilter !== "all" && w.role_kind !== personRoleFilter) {
+      if (!matchesPersonRole(w, personRoleFilter)) {
         return false
       }
       if (hideInLibrary && w.in_library) return false
@@ -756,15 +825,25 @@ export function DiscoverPage() {
 
   const detail = detailQuery.data
 
-  function renderPersonChip(p: TmdbPersonCredit, keyPrefix: string) {
+  function renderPersonChip(
+    p: TmdbPersonCredit,
+    keyPrefix: string,
+    rolePreset: PersonRoleFilter = "all"
+  ) {
     const avatar = tmdbProfileUrl(p.profile_path)
+    const tipLabel =
+      rolePreset === "director"
+        ? `点击查看 ${p.name} 执导的作品`
+        : rolePreset === "writer"
+          ? `点击查看 ${p.name} 编剧/原作作品`
+          : `点击查看 ${p.name} 的全部作品`
     return (
       <button
         key={`${keyPrefix}-${p.id}`}
         type="button"
-        onClick={() => openPersonFilmography({ id: p.id, name: p.name })}
+        onClick={() => openPersonFilmography({ id: p.id, name: p.name }, rolePreset)}
         className="group flex items-center gap-2 rounded-full border border-border/75 bg-background/60 py-1 pr-3 pl-1 text-xs transition-colors hover:border-primary/50 hover:bg-primary/10"
-        title={`点击查看 ${p.name} 的全部作品`}
+        title={tipLabel}
       >
         <div className="flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted">
           {avatar ? (
@@ -998,15 +1077,39 @@ export function DiscoverPage() {
                   >
                     全部作品 ({personStats.uniqueTotal})
                   </Button>
-                  {personStats.crewCount > 0 && (
+                  {personStats.directorCount > 0 && (
+                    <Button
+                      size="sm"
+                      className="h-8 rounded-xl text-xs"
+                      variant={
+                        personRoleFilter === "director" ? "default" : "outline"
+                      }
+                      onClick={() => setPersonRoleFilter("director")}
+                    >
+                      <Clapperboard data-icon="inline-start" />
+                      执导作品 ({personStats.directorCount})
+                    </Button>
+                  )}
+                  {personStats.writerCount > 0 && (
+                    <Button
+                      size="sm"
+                      className="h-8 rounded-xl text-xs"
+                      variant={
+                        personRoleFilter === "writer" ? "default" : "outline"
+                      }
+                      onClick={() => setPersonRoleFilter("writer")}
+                    >
+                      编剧 / 原作 ({personStats.writerCount})
+                    </Button>
+                  )}
+                  {personStats.crewCount > personStats.directorCount && (
                     <Button
                       size="sm"
                       className="h-8 rounded-xl text-xs"
                       variant={personRoleFilter === "crew" ? "default" : "outline"}
                       onClick={() => setPersonRoleFilter("crew")}
                     >
-                      <Clapperboard data-icon="inline-start" />
-                      导演 / 主创 ({personStats.crewCount})
+                      全部主创 ({personStats.crewCount})
                     </Button>
                   )}
                   {personStats.castCount > 0 && (
@@ -1472,10 +1575,19 @@ export function DiscoverPage() {
                       key={person.id}
                       type="button"
                       onClick={() =>
-                        openPersonFilmography({
-                          id: person.id,
-                          name: person.name,
-                        })
+                        openPersonFilmography(
+                          {
+                            id: person.id,
+                            name: person.name,
+                          },
+                          person.known_for_department === "Directing"
+                            ? "director"
+                            : person.known_for_department === "Writing"
+                              ? "writer"
+                              : person.known_for_department === "Acting"
+                                ? "cast"
+                                : "all"
+                        )
                       }
                       className="group flex items-center gap-2 rounded-full border border-border/75 bg-background/60 py-1 pr-3 pl-1 text-xs transition-colors hover:border-primary/50 hover:bg-primary/10"
                     >
@@ -1893,13 +2005,13 @@ export function DiscoverPage() {
                       </span>
                       <div className="flex flex-wrap gap-1.5">
                         {detail.directors.map((p) =>
-                          renderPersonChip(p, "dir")
+                          renderPersonChip(p, "dir", "director")
                         )}
                         {detail.writers
                           .filter(
                             (w) => !detail.directors.some((d) => d.id === w.id)
                           )
-                          .map((p) => renderPersonChip(p, "wri"))}
+                          .map((p) => renderPersonChip(p, "wri", "writer"))}
                       </div>
                     </div>
                   )}
@@ -1919,13 +2031,16 @@ export function DiscoverPage() {
                             key={actor.id}
                             type="button"
                             onClick={() =>
-                              openPersonFilmography({
-                                id: actor.id,
-                                name: actor.name,
-                              })
+                              openPersonFilmography(
+                                {
+                                  id: actor.id,
+                                  name: actor.name,
+                                },
+                                "cast"
+                              )
                             }
                             className="group flex flex-col items-center gap-1.5 rounded-xl border border-transparent p-1.5 text-center transition-colors hover:border-primary/40 hover:bg-primary/8"
-                            title={`查看 ${actor.name} 的全部作品`}
+                            title={`查看 ${actor.name} 出演/配音的作品`}
                           >
                             <div className="flex size-12 items-center justify-center overflow-hidden rounded-full bg-muted ring-1 ring-border/70 transition-all group-hover:ring-primary/60">
                               {avatar ? (

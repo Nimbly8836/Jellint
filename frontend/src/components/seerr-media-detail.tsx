@@ -431,9 +431,10 @@ export function SeerrMediaDetailDialog({
                           key={`dir-${d.id}-${d.role ?? ""}`}
                           type="button"
                           className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1 hover:bg-muted/60"
+                          title={`点击查看 ${d.name} 执导的作品`}
                           onClick={() => {
                             onClose()
-                            navigate(`/discover?person=${d.id}`)
+                            navigate(`/discover?person=${d.id}&role=director`)
                           }}
                         >
                           <Clapperboard className="size-3.5 text-muted-foreground" />
@@ -446,9 +447,10 @@ export function SeerrMediaDetailDialog({
                           key={`wri-${w.id}-${w.role ?? ""}`}
                           type="button"
                           className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1 hover:bg-muted/60"
+                          title={`点击查看 ${w.name} 编剧/原作作品`}
                           onClick={() => {
                             onClose()
-                            navigate(`/discover?person=${w.id}`)
+                            navigate(`/discover?person=${w.id}&role=writer`)
                           }}
                         >
                           <span className="text-muted-foreground">编剧</span>
@@ -488,9 +490,10 @@ export function SeerrMediaDetailDialog({
                               key={p.id}
                               type="button"
                               className="flex items-center gap-2 rounded-xl border border-border/70 bg-background/50 p-2 text-left transition-colors hover:bg-muted/50"
+                              title={`点击查看 ${p.name} 出演/配音的作品`}
                               onClick={() => {
                                 onClose()
-                                navigate(`/discover?person=${p.id}`)
+                                navigate(`/discover?person=${p.id}&role=cast`)
                               }}
                             >
                               <div className="size-9 shrink-0 overflow-hidden rounded-full bg-muted">
