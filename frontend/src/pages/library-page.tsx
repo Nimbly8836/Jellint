@@ -89,6 +89,8 @@ import {
   type DedupeSubtitlesResponse,
   type DiskFileEntry,
   type DuplicateVideoGroup,
+  type IdentityAuditIssue,
+  type IdentityAuditReport,
   type LlmReviewVerdict,
   type MediaItem,
   type RenameMediaResponse,
@@ -571,6 +573,8 @@ export function LibraryPage() {
     setPage(1)
   }, [searchParams])
   const [pageSize, setPageSize] = useState(20)
+  const [identityReport, setIdentityReport] = useState<IdentityAuditReport | null>(null)
+  const [fixingIdentityId, setFixingIdentityId] = useState<number | null>(null)
   const [viewMode, setViewMode] = useState<"poster" | "table">(() => {
     try {
       return localStorage.getItem("jellint-library-view") === "table"
@@ -755,6 +759,38 @@ export function LibraryPage() {
       }
     },
     onError: (err) => setBanner({ ok: false, text: `全库字幕去重失败：${err.message}` }),
+  })
+
+  const auditIdentityMutation = useMutation({
+    mutationFn: () => api.auditLibraryIdentity(),
+    onSuccess: (res) => setIdentityReport(res),
+    onError: (err) => setBanner({ ok: false, text: `错片/错季体检失败：${err.message}` }),
+  })
+
+  const fixIdentityMutation = useMutation({
+    mutationFn: (issue: IdentityAuditIssue) => {
+      setFixingIdentityId(issue.media_id)
+      return api.fixLibraryIdentity({
+        media_id: issue.media_id,
+        action: issue.suggested_action,
+        target_tmdb_id: issue.suggested_tmdb_id,
+        target_season: issue.suggested_season,
+        write_nfo: true,
+      })
+    },
+    onSuccess: (res) => {
+      setIdentityReport((prev) =>
+        prev
+          ? { ...prev, issues: prev.issues.filter((i) => i.media_id !== res.media_id) }
+          : prev
+      )
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["media-files"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `修正媒体身份失败：${err.message}` }),
+    onSettled: () => setFixingIdentityId(null),
   })
 
   const verifyTimingMutation = useMutation({
@@ -1152,6 +1188,16 @@ export function LibraryPage() {
               size="sm"
               variant="outline"
               className="rounded-xl bg-card/80 backdrop-blur-sm"
+              disabled={auditIdentityMutation.isPending}
+              onClick={() => auditIdentityMutation.mutate()}
+            >
+              <ShieldCheck data-icon="inline-start" />
+              {auditIdentityMutation.isPending ? "扫描错片/错季..." : "错片/错季体检"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-xl bg-card/80 backdrop-blur-sm"
               disabled={dedupeAllSubsMutation.isPending}
               onClick={() => dedupeAllSubsMutation.mutate(true)}
             >
@@ -1189,23 +1235,6 @@ export function LibraryPage() {
             </Button>
           </>
         }
-      />
-
-      <SeerrMediaDetailDialog
-        media={detailMedia}
-        onClose={() => setDetailMediaId(null)}
-        onInspectFiles={(item) => setInspectMediaId(item.id)}
-        onSearchSubtitles={(item) => jumpToSubtitleSearch(item)}
-        onTranslate={(item) => translateSubMutation.mutate({ mediaId: item.id })}
-        onPreviewRename={(item) => previewRenameMutation.mutate(item)}
-        onToggleIgnore={(item) =>
-          setIgnoreSubMutation.mutate({
-            id: item.id,
-            ignored: item.subtitle_status !== "ignored",
-          })
-        }
-        translating={translateSubMutation.isPending}
-        ignoring={setIgnoreSubMutation.isPending}
       />
 
       {banner && (
@@ -3247,6 +3276,159 @@ export function LibraryPage() {
                   : `确认一键清理 (${dedupePreview.duplicate_files} 个)`}
               </Button>
             )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Media Identity & Season Self-Healing Audit Dialog */}
+      <Dialog
+        open={identityReport !== null}
+        onOpenChange={(open) => {
+          if (!open) setIdentityReport(null)
+        }}
+      >
+        <DialogContent className="flex max-h-[85vh] flex-col gap-4 overflow-hidden sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ShieldCheck className="size-4 text-primary" />
+              错片 / 错季自动体检报告
+            </DialogTitle>
+            <DialogDescription>
+              自动检测文件名与刮削片名冲突、同名翻拍集数不匹配、以及根目录散落第 2 季+ 分集；修正后自动写入 tvshow.nfo 锁定 TMDB ID，防止 Jellyfin 扫库反弹。
+            </DialogDescription>
+          </DialogHeader>
+
+          {identityReport && (
+            <div className="flex min-h-0 flex-1 flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-background/50 px-3.5 py-2.5 text-xs">
+                <span className="tabular-nums text-muted-foreground">
+                  已扫描剧集 <strong className="text-foreground">{identityReport.scanned}</strong> 部，发现异常{" "}
+                  <strong className="text-warning">{identityReport.issues.length}</strong> 处
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={auditIdentityMutation.isPending}
+                  onClick={() => auditIdentityMutation.mutate()}
+                >
+                  <RefreshCw data-icon="inline-start" />
+                  重新扫描
+                </Button>
+              </div>
+
+              {identityReport.issues.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border/70 bg-background/40 py-10 text-center">
+                  <CheckCircle2 className="size-8 text-success" />
+                  <p className="text-sm font-medium">所有剧集身份与季号结构均正常</p>
+                  <p className="text-xs text-muted-foreground">
+                    未发现文件名错刮、同名旧版集数溢出或根目录错季问题。
+                  </p>
+                </div>
+              ) : (
+                <ScrollArea className="min-h-0 flex-1 pr-2">
+                  <div className="flex flex-col gap-3">
+                    {identityReport.issues.map((issue) => {
+                      const isFixing =
+                        fixIdentityMutation.isPending && fixingIdentityId === issue.media_id
+                      const kindLabel =
+                        issue.issue_kind === "wrong_title"
+                          ? "疑似刮错片"
+                          : issue.issue_kind === "episode_count_mismatch"
+                            ? "同名旧版集数溢出"
+                            : "根目录错季"
+                      const canApply =
+                        (issue.suggested_action === "rebind_tmdb" &&
+                          issue.suggested_tmdb_id !== null) ||
+                        (issue.suggested_action === "move_to_season" &&
+                          issue.suggested_season !== null)
+
+                      return (
+                        <div
+                          key={`${issue.media_id}-${issue.issue_kind}`}
+                          className="flex flex-col gap-2.5 rounded-2xl border border-border/80 bg-card/80 p-3.5"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 flex-col gap-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge className="bg-warning/15 text-warning">
+                                  {kindLabel}
+                                </Badge>
+                                <span className="font-semibold">
+                                  {issue.current_title}
+                                  {issue.current_year ? ` (${issue.current_year})` : ""}
+                                </span>
+                                <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                                  TMDB #{issue.current_tmdb_id}
+                                </span>
+                              </div>
+                              <p className="text-xs text-muted-foreground">{issue.reason}</p>
+                            </div>
+                            {canApply && (
+                              <Button
+                                size="sm"
+                                disabled={fixIdentityMutation.isPending}
+                                onClick={() => fixIdentityMutation.mutate(issue)}
+                              >
+                                <Wand2 data-icon="inline-start" />
+                                {isFixing
+                                  ? "修正中..."
+                                  : issue.suggested_action === "move_to_season"
+                                    ? `移入 Season ${String(issue.suggested_season).padStart(2, "0")}`
+                                    : "一键修正并写 NFO"}
+                              </Button>
+                            )}
+                          </div>
+
+                          {issue.suggested_action === "rebind_tmdb" && issue.suggested_title && (
+                            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-success/30 bg-success/10 px-3 py-2 text-xs">
+                              <span className="font-medium text-success">建议改绑为：</span>
+                              <span className="font-semibold">
+                                {issue.suggested_title}
+                                {issue.suggested_year ? ` (${issue.suggested_year})` : ""}
+                              </span>
+                              {issue.suggested_original_title &&
+                                issue.suggested_original_title !== issue.suggested_title && (
+                                  <span className="text-muted-foreground">
+                                    {issue.suggested_original_title}
+                                  </span>
+                                )}
+                              <Badge variant="secondary" className="tabular-nums">
+                                TMDB #{issue.suggested_tmdb_id}
+                                {issue.suggested_tmdb_episodes
+                                  ? ` · ${issue.suggested_tmdb_episodes} 集`
+                                  : ""}
+                              </Badge>
+                            </div>
+                          )}
+
+                          <div className="flex flex-col gap-1 rounded-xl border border-border/60 bg-background/45 px-3 py-2">
+                            <span className="truncate font-mono text-[11px] text-muted-foreground">
+                              {issue.library_path}
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {issue.evidence_files.slice(0, 3).map((f) => (
+                                <span
+                                  key={f}
+                                  className="max-w-full truncate rounded-md bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-foreground/85"
+                                >
+                                  {f}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </ScrollArea>
+              )}
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setIdentityReport(null)}>
+              关闭
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

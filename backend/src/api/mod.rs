@@ -26,6 +26,11 @@ use crate::engine::ass_cleaner::{
     decode_subtitle_bytes, llm_subtitle_filename, parse_subtitle_bytes_to_cues,
     parse_subtitle_preview, render_bilingual_ass, DialogueCue, SubtitlePreviewCue,
 };
+use crate::engine::identity::{
+    detect_episode_title_language, extract_dominant_filename_title, is_title_strongly_mismatched,
+    move_root_episodes_to_season_dir, root_episodes_without_explicit_season,
+    score_root_episodes_against_season, write_tvshow_nfo, IdentityAuditIssue, IdentityAuditReport,
+};
 use crate::engine::llm_guard;
 use crate::engine::organizer::{
     apply_episode_offset, audit_existing_naming, build_destination_path, cleanup_empty_dirs,
@@ -753,6 +758,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/{id}/seasons", get(list_seasons).put(upsert_season))
         .route("/media/{id}/rename", post(rename_media))
         .route("/media/batch-rename", post(batch_rename_media))
+        .route("/library/audit-identity", post(audit_library_identity))
+        .route("/library/fix-identity", post(fix_library_identity))
         .route("/jellyfin/libraries", get(list_jellyfin_libraries))
         .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
@@ -8065,13 +8072,22 @@ async fn auto_grab_tv_series_subtitles(
         }
     }
 
-    // ---------------- Phase B: Per-Episode Fallback ----------------
+    // ---------------- Phase B: Per-Episode Fallback (+ Auto-Season Probing) ----------------
     if !missing_eps.is_empty() {
         let ep_cap = if explicit_ids { missing_eps.len() } else { 10 };
         let to_search: Vec<EpisodeVideoEntry> = missing_eps.into_iter().take(ep_cap).collect();
         let to_search_len = to_search.len();
+        let mut inferred_root_season: Option<i32> = None;
+        let mut season_probe_attempted = false;
 
         for (ep_idx, ep) in to_search.into_iter().enumerate() {
+            let is_root_default = ep.season == 1 && !ep.relative_path.contains('/');
+            let eff_season = if is_root_default {
+                inferred_root_season.unwrap_or(1)
+            } else {
+                ep.season
+            };
+
             if let Some(jid) = job_id {
                 let ep_pct = pct_base
                     + pct_span * (0.45 + 0.50 * ((ep_idx + 1) as f64 / to_search_len.max(1) as f64));
@@ -8083,13 +8099,13 @@ async fn auto_grab_tv_series_subtitles(
                         &format!(
                             "({step_num}/{total_targets}) 《{}》逐集搜字幕 S{:02}E{:02} ({}/{to_search_len})...",
                             media.title,
-                            ep.season,
+                            eff_season,
                             ep.episode,
                             ep_idx + 1
                         ),
                         &format!(
                             "({step_num}/{total_targets}) 逐集搜索《{}》S{:02}E{:02}",
-                            media.title, ep.season, ep.episode
+                            media.title, eff_season, ep.episode
                         ),
                     )
                     .await;
@@ -8101,7 +8117,7 @@ async fn auto_grab_tv_series_subtitles(
                 media_type: Some(media.media_type.clone()),
                 title: search_title.clone(),
                 alt_titles: alt_titles.clone(),
-                season: Some(ep.season),
+                season: Some(eff_season),
                 episode: Some(ep.episode),
                 languages: settings.subtitles.languages.clone(),
             };
@@ -8164,12 +8180,14 @@ async fn auto_grab_tv_series_subtitles(
                 None
             };
 
+            let mut ep_saved = false;
+            let mut low_corr_rejections = 0usize;
             for cand in ep_pool {
                 let Ok(raw_bytes) = download_candidate_bytes(state, settings, &cand).await else {
                     continue;
                 };
                 let fname = cand.filename.clone();
-                let target_s = ep.season;
+                let target_s = eff_season;
                 let target_e = ep.episode;
                 let picked = tokio::task::spawn_blocking(move || {
                     let all = extract_all_subtitles(&raw_bytes, &fname, false)?;
@@ -8203,6 +8221,9 @@ async fn auto_grab_tv_series_subtitles(
                     )
                     .await;
                     if !verdict.accepted {
+                        if verdict.score < 0.22 {
+                            low_corr_rejections += 1;
+                        }
                         continue;
                     }
                     if let Some(fixed) = aligned {
@@ -8233,11 +8254,139 @@ async fn auto_grab_tv_series_subtitles(
                     .join(format!("{stem}.{lang_tag}.{ext}"));
                 if std::fs::write(&dest, &sub_bytes).is_ok() {
                     saved_total += 1;
+                    ep_saved = true;
                     last_provider = Some(cand.provider.clone());
                     if first_saved_path.is_none() {
                         first_saved_path = Some(dest.to_string_lossy().into_owned());
                     }
                     break;
+                }
+            }
+
+            // Adaptive Timing-Rejection Auto-Season Probing:
+            // If root-level files defaulted to Season 1 and >=2 high-score S01 candidates failed
+            // acoustic/embedded timing with low correlation, probe Season 2..3 using timing proof!
+            if !ep_saved
+                && is_root_default
+                && inferred_root_season.is_none()
+                && !season_probe_attempted
+                && low_corr_rejections >= 2
+                && media.tmdb_id > 0
+            {
+                if let Some(ref reference) = timing_ref {
+                    season_probe_attempted = true;
+                    let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+                    if let Ok(detail) = tmdb.detail("tv", media.tmdb_id).await {
+                        let max_s = detail.number_of_seasons.unwrap_or(1).clamp(1, 3) as i32;
+                        'probe: for probe_s in 2..=max_s {
+                            let pq = SubtitleSearchQuery {
+                                season: Some(probe_s),
+                                ..ep_query.clone()
+                            };
+                            let (p1, p2, p3, p4) = tokio::join!(
+                                opensub_pub.search(&pq),
+                                tsukihime.search(&pq),
+                                xunlei.search(&pq),
+                                subdl.search(&pq)
+                            );
+                            let mut pcands: Vec<SubtitleCandidate> = [p1, p2, p3, p4]
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .filter(|c| c.score >= min_score)
+                                .collect();
+                            pcands.sort_by(|a, b| b.score.cmp(&a.score));
+
+                            for cand in pcands.into_iter().take(2) {
+                                let Ok(raw_bytes) =
+                                    download_candidate_bytes(state, settings, &cand).await
+                                else {
+                                    continue;
+                                };
+                                let fname = cand.filename.clone();
+                                let te = ep.episode;
+                                let Ok(Ok((ext, mut sub_bytes))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        let all = extract_all_subtitles(&raw_bytes, &fname, false)?;
+                                        let exact = all.iter().find(|f| {
+                                            let (fs, fe) =
+                                                parse_episode_key_from_filename(&f.filename);
+                                            fe == Some(te)
+                                                && (fs.is_none() || fs == Some(probe_s))
+                                        });
+                                        if let Some(m) = exact {
+                                            Ok((m.ext.clone(), m.bytes.clone()))
+                                        } else {
+                                            all.into_iter()
+                                                .next()
+                                                .map(|f| (f.ext, f.bytes))
+                                                .ok_or_else(|| {
+                                                    AppError::NotFound("no sub".into())
+                                                })
+                                        }
+                                    })
+                                    .await
+                                else {
+                                    continue;
+                                };
+
+                                let sub_text = decode_subtitle_bytes(&sub_bytes);
+                                let (verdict, aligned) = validate_and_align_subtitle(
+                                    reference,
+                                    &sub_text,
+                                    settings.subtitles.timing_auto_shift,
+                                    Some(ep.path.as_path()),
+                                )
+                                .await;
+                                if verdict.accepted
+                                    && verdict.score >= 0.28
+                                    && verdict.peak_z >= 4.0
+                                {
+                                    if let Some(fixed) = aligned {
+                                        sub_bytes = fixed.into_bytes();
+                                    }
+                                    let lang_tag = normalize_lang_tag(&cand.language);
+                                    let stem = ep
+                                        .path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("subtitle");
+                                    let dest = ep
+                                        .path
+                                        .parent()
+                                        .unwrap_or(local_path)
+                                        .join(format!("{stem}.{lang_tag}.{ext}"));
+                                    if std::fs::write(&dest, &sub_bytes).is_ok() {
+                                        saved_total += 1;
+                                        inferred_root_season = Some(probe_s);
+                                        last_provider = Some(cand.provider.clone());
+                                        if first_saved_path.is_none() {
+                                            first_saved_path =
+                                                Some(dest.to_string_lossy().into_owned());
+                                        }
+                                        if let Some(jid) = job_id {
+                                            let _ = state
+                                                .db
+                                                .update_job_step(
+                                                    jid,
+                                                    pct_base + pct_span * 0.55,
+                                                    &format!(
+                                                        "({step_num}/{total_targets}) 验轴反推《{}》实际为第 {probe_s} 季，后续自动按 S{probe_s:02} 检索",
+                                                        media.title
+                                                    ),
+                                                    &format!(
+                                                        "({step_num}/{total_targets}) ✓ 验轴反推探季成功：S01 全拒但 S{probe_s:02}E{:02} 命中（相关 {:.2}，Z={:.1}），自动切换为第 {probe_s} 季",
+                                                        ep.episode, verdict.score, verdict.peak_z
+                                                    ),
+                                                )
+                                                .await;
+                                        }
+                                        break 'probe;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -9493,6 +9642,534 @@ fn find_video_in_dir(dir: &std::path::Path, episode: Option<i32>) -> Option<Path
         }
     }
     fallback
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AuditIdentityInput {
+    pub ids: Option<Vec<i64>>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FixIdentityInput {
+    pub media_id: i64,
+    /// `"rebind_tmdb"` | `"move_to_season"`
+    pub action: String,
+    pub target_tmdb_id: Option<i64>,
+    pub target_season: Option<i32>,
+    #[serde(default = "default_true_bool")]
+    pub write_nfo: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FixIdentityResponse {
+    pub ok: bool,
+    pub media_id: i64,
+    pub action: String,
+    pub nfo_path: Option<String>,
+    pub moved_files: usize,
+    pub message: String,
+}
+
+fn strip_year_from_title_for_search(s: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\s*[\(（](?:19|20)\d{2}[\)）]\s*").unwrap())
+        .replace_all(s, " ")
+        .trim()
+        .to_string()
+}
+
+async fn audit_single_tv_identity(
+    state: &AppState,
+    settings: &AppSettings,
+    media: &MediaItem,
+) -> Option<IdentityAuditIssue> {
+    let raw_path = media.library_path.as_deref()?.trim();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    if !local_path.is_dir() {
+        return None;
+    }
+
+    let dir_scan = local_path.clone();
+    let rel_paths: Vec<String> = tokio::task::spawn_blocking(move || {
+        collect_all_videos(&dir_scan)
+            .into_iter()
+            .filter_map(|p| {
+                let rel = p
+                    .strip_prefix(&dir_scan)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                Some(rel)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+
+    if rel_paths.is_empty() {
+        return None;
+    }
+
+    let local_ep_keys: Vec<(i32, i32)> = rel_paths
+        .iter()
+        .filter_map(|r| {
+            let (s, e) = parse_episode_key_from_filename(r);
+            Some((s.unwrap_or(1), e?))
+        })
+        .collect();
+    let unique_ep_set: HashSet<(i32, i32)> = local_ep_keys.iter().copied().collect();
+    let local_ep_count = if !unique_ep_set.is_empty() {
+        unique_ep_set.len()
+    } else {
+        rel_paths.len()
+    };
+    let local_max_season = local_ep_keys.iter().map(|(s, _)| *s).max().unwrap_or(1);
+    let evidence_files: Vec<String> = rel_paths.iter().take(5).cloned().collect();
+
+    let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+
+    // 1. Check dominant filename title vs scraped title (`wrong_title`)
+    if let Some((dom_title, matched_cnt, total_cnt)) = extract_dominant_filename_title(&rel_paths) {
+        if is_title_strongly_mismatched(&dom_title, &media.title, media.original_title.as_deref()) {
+            let mut sug_id = None;
+            let mut sug_title = None;
+            let mut sug_orig = None;
+            let mut sug_year = None;
+            let mut sug_eps = None;
+
+            if let Ok(hits) = tmdb.search_tv(&dom_title).await {
+                // If TMDB's top 3 results for the filename title include the CURRENT tmdb_id,
+                // then the filename is simply an English/Romaji alias of the SAME show (e.g. ODDTAXI / Chainsmoker Cat).
+                if hits.iter().take(3).any(|h| h.tmdb_id == media.tmdb_id) {
+                    return None;
+                }
+                // Inspect top 4 TMDB TV hits and prefer one that fits local episode count
+                let mut best_cand: Option<(i32, TmdbDetail)> = None;
+                for h in hits.into_iter().take(4) {
+                    if h.tmdb_id == media.tmdb_id {
+                        continue;
+                    }
+                    if let Ok(det) = tmdb.detail("tv", h.tmdb_id).await {
+                        let eps = det.number_of_episodes.unwrap_or(0);
+                        // Skip 1-episode mini-spinoffs when local directory has a full season
+                        if local_ep_count >= 4 && eps > 0 && eps < (local_ep_count as i64 / 2) {
+                            continue;
+                        }
+                        let rel_score = score_title_relevance(&det.summary.title, &dom_title)
+                            .max(
+                                det.summary
+                                    .original_title
+                                    .as_deref()
+                                    .map(|o| score_title_relevance(o, &dom_title))
+                                    .unwrap_or(0),
+                            );
+                        let fit_bonus = if eps >= local_ep_count as i64 { 20 } else { 0 };
+                        let total_s = rel_score + fit_bonus;
+                        if best_cand.as_ref().is_none_or(|(bs, _)| total_s > *bs) {
+                            best_cand = Some((total_s, det));
+                        }
+                    }
+                }
+                if let Some((_, det)) = best_cand {
+                    sug_id = Some(det.summary.tmdb_id);
+                    sug_title = Some(det.summary.title.clone());
+                    sug_orig = det.summary.original_title.clone();
+                    sug_year = det
+                        .summary
+                        .release_date
+                        .as_deref()
+                        .and_then(|d| d.get(0..4))
+                        .and_then(|y| y.parse::<i32>().ok());
+                    sug_eps = det.number_of_episodes;
+                }
+            }
+
+            // Skip unresolvable fansub Romaji nicknames (e.g. `You-Zitsu`, `Spy Kyoushitsu`) when
+            // TMDB found no credible alternative TV show.
+            if sug_id.is_none() {
+                return None;
+            }
+
+            return Some(IdentityAuditIssue {
+                media_id: media.id,
+                current_title: media.title.clone(),
+                current_original_title: media.original_title.clone(),
+                current_year: media.year,
+                current_tmdb_id: media.tmdb_id,
+                library_path: raw_path.to_string(),
+                issue_kind: "wrong_title".to_string(),
+                confidence: if sug_id.is_some() {
+                    "high".to_string()
+                } else {
+                    "medium".to_string()
+                },
+                reason: format!(
+                    "目录内 {matched_cnt}/{total_cnt} 个文件指向《{dom_title}》，与当前刮削片名《{}》严重不符",
+                    media.title
+                ),
+                evidence_files,
+                local_episode_count: local_ep_count,
+                tmdb_episode_count: None,
+                suggested_action: "rebind_tmdb".to_string(),
+                suggested_tmdb_id: sug_id,
+                suggested_title: sug_title,
+                suggested_original_title: sug_orig,
+                suggested_year: sug_year,
+                suggested_tmdb_episodes: sug_eps,
+                suggested_season: None,
+            });
+        }
+    }
+
+    if media.tmdb_id <= 0 {
+        return None;
+    }
+
+    let detail = tmdb.detail("tv", media.tmdb_id).await.ok()?;
+    let tmdb_eps = detail.number_of_episodes.unwrap_or(0);
+    let tmdb_seasons = detail.number_of_seasons.unwrap_or(1);
+
+    // 2. Check local episode / season count vs TMDB (`episode_count_mismatch`, e.g. Merlin 1998 vs 2008)
+    let ep_overflow = tmdb_eps > 0 && (local_ep_count as i64) > (tmdb_eps * 3 / 2 + 3);
+    let season_overflow = tmdb_seasons > 0
+        && (local_max_season as i64) > (tmdb_seasons + 1)
+        && local_ep_count >= 5
+        && (local_ep_count as i64) > tmdb_eps;
+    if ep_overflow || season_overflow {
+        let query_name = strip_year_from_title_for_search(
+            media
+                .original_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&media.title),
+        );
+        let mut best_remake: Option<(i32, TmdbDetail)> = None;
+        if let Ok(hits) = tmdb.search_tv(&query_name).await {
+            for h in hits.into_iter().take(6) {
+                if h.tmdb_id == media.tmdb_id {
+                    continue;
+                }
+                if let Ok(cand) = tmdb.detail("tv", h.tmdb_id).await {
+                    let c_eps = cand.number_of_episodes.unwrap_or(0);
+                    let c_seasons = cand.number_of_seasons.unwrap_or(1);
+                    if c_eps <= tmdb_eps || c_eps < (local_ep_count as i64 * 2 / 3) {
+                        continue;
+                    }
+                    let rel = score_title_relevance(&cand.summary.title, &query_name).max(
+                        cand.summary
+                            .original_title
+                            .as_deref()
+                            .map(|o| score_title_relevance(o, &query_name))
+                            .unwrap_or(0),
+                    );
+                    if rel < 60 {
+                        continue;
+                    }
+                    let fit = if c_eps >= local_ep_count as i64 && c_seasons >= local_max_season as i64 {
+                        30
+                    } else {
+                        10
+                    };
+                    let total_s = rel + fit;
+                    if best_remake.as_ref().is_none_or(|(bs, _)| total_s > *bs) {
+                        best_remake = Some((total_s, cand));
+                    }
+                }
+            }
+        }
+
+        if let Some((_, cand)) = best_remake {
+            let sug_year = cand
+                .summary
+                .release_date
+                .as_deref()
+                .and_then(|d| d.get(0..4))
+                .and_then(|y| y.parse::<i32>().ok());
+            return Some(IdentityAuditIssue {
+                media_id: media.id,
+                current_title: media.title.clone(),
+                current_original_title: media.original_title.clone(),
+                current_year: media.year,
+                current_tmdb_id: media.tmdb_id,
+                library_path: raw_path.to_string(),
+                issue_kind: "episode_count_mismatch".to_string(),
+                confidence: "high".to_string(),
+                reason: format!(
+                    "本地共有 {local_ep_count} 集（最高第 {local_max_season} 季），但当前 TMDB #{} 仅 {tmdb_eps} 集 / {tmdb_seasons} 季，疑似刮错同名旧版",
+                    media.tmdb_id
+                ),
+                evidence_files,
+                local_episode_count: local_ep_count,
+                tmdb_episode_count: Some(tmdb_eps),
+                suggested_action: "rebind_tmdb".to_string(),
+                suggested_tmdb_id: Some(cand.summary.tmdb_id),
+                suggested_title: Some(cand.summary.title.clone()),
+                suggested_original_title: cand.summary.original_title.clone(),
+                suggested_year: sug_year,
+                suggested_tmdb_episodes: cand.number_of_episodes,
+                suggested_season: None,
+            });
+        }
+    }
+
+    // 3. Check root-level episodes whose embedded episode titles match Season 2+ (`wrong_season_at_root`)
+    if tmdb_seasons >= 2 {
+        let root_eps = root_episodes_without_explicit_season(&rel_paths);
+        if root_eps.len() >= 2 {
+            if let Some(ep_lang) = detect_episode_title_language(&root_eps) {
+                let s1_eps = tmdb
+                    .fetch_season_episodes(media.tmdb_id, 1, Some(ep_lang))
+                    .await
+                    .unwrap_or_default();
+                let (m1, score1) = score_root_episodes_against_season(&root_eps, &s1_eps);
+
+                let mut best_season: Option<(i32, usize, i32)> = None;
+                let max_check = (tmdb_seasons as i32).min(4);
+                for s_num in 2..=max_check {
+                    let sk_eps = tmdb
+                        .fetch_season_episodes(media.tmdb_id, s_num, Some(ep_lang))
+                        .await
+                        .unwrap_or_default();
+                    let (mk, scorek) = score_root_episodes_against_season(&root_eps, &sk_eps);
+                    if mk >= 2 && scorek >= score1 + 100 && mk > m1 {
+                        if best_season.as_ref().is_none_or(|(_, _, bs)| scorek > *bs) {
+                            best_season = Some((s_num, mk, scorek));
+                        }
+                    }
+                }
+
+                if let Some((target_s, matched_k, _)) = best_season {
+                    return Some(IdentityAuditIssue {
+                        media_id: media.id,
+                        current_title: media.title.clone(),
+                        current_original_title: media.original_title.clone(),
+                        current_year: media.year,
+                        current_tmdb_id: media.tmdb_id,
+                        library_path: raw_path.to_string(),
+                        issue_kind: "wrong_season_at_root".to_string(),
+                        confidence: "high".to_string(),
+                        reason: format!(
+                            "根目录散落 {} 集未分季文件，其中 {matched_k} 集分集标题精确匹配第 {target_s} 季（第 1 季仅匹配 {m1} 集）",
+                            root_eps.len()
+                        ),
+                        evidence_files,
+                        local_episode_count: local_ep_count,
+                        tmdb_episode_count: Some(tmdb_eps),
+                        suggested_action: "move_to_season".to_string(),
+                        suggested_tmdb_id: None,
+                        suggested_title: None,
+                        suggested_original_title: None,
+                        suggested_year: None,
+                        suggested_tmdb_episodes: None,
+                        suggested_season: Some(target_s),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+async fn audit_library_identity(
+    State(state): State<AppState>,
+    Json(input): Json<AuditIdentityInput>,
+) -> AppResult<Json<IdentityAuditReport>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    if settings.tmdb.api_key.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "请先在「设置 → TMDB & Jellyfin」中配置 TMDB API Key".into(),
+        ));
+    }
+
+    let all_media = state.db.list_media().await?;
+    let limit = input.limit.unwrap_or(100).clamp(1, 300);
+    let targets: Vec<MediaItem> = if let Some(ids) = input.ids.filter(|v| !v.is_empty()) {
+        let id_set: HashSet<i64> = ids.into_iter().collect();
+        all_media
+            .into_iter()
+            .filter(|m| m.media_type == "tv" && id_set.contains(&m.id))
+            .take(limit)
+            .collect()
+    } else {
+        all_media
+            .into_iter()
+            .filter(|m| m.media_type == "tv" && m.library_path.is_some())
+            .take(limit)
+            .collect()
+    };
+
+    let scanned = targets.len();
+    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let mut handles = Vec::with_capacity(scanned);
+    for media in targets {
+        let st = state.clone();
+        let cfg = settings.clone();
+        let sem_c = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await.ok()?;
+            audit_single_tv_identity(&st, &cfg, &media).await
+        }));
+    }
+
+    let mut issues = Vec::new();
+    for h in handles {
+        if let Ok(Some(issue)) = h.await {
+            issues.push(issue);
+        }
+    }
+    issues.sort_by(|a, b| a.media_id.cmp(&b.media_id));
+
+    Ok(Json(IdentityAuditReport { scanned, issues }))
+}
+
+async fn fix_library_identity(
+    State(state): State<AppState>,
+    Json(input): Json<FixIdentityInput>,
+) -> AppResult<Json<FixIdentityResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let media = state
+        .db
+        .get_media(input.media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
+
+    let raw_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体无本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+
+    match input.action.as_str() {
+        "rebind_tmdb" => {
+            let target_tmdb_id = input
+                .target_tmdb_id
+                .filter(|id| *id > 0)
+                .ok_or_else(|| AppError::BadRequest("缺少有效的 target_tmdb_id".into()))?;
+            let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+            let detail = tmdb.detail("tv", target_tmdb_id).await?;
+            let new_title = detail.summary.title.clone();
+            let new_orig = detail.summary.original_title.clone();
+            let new_year = detail
+                .summary
+                .release_date
+                .as_deref()
+                .and_then(|d| d.get(0..4))
+                .and_then(|y| y.parse::<i64>().ok());
+
+            // Check if another row already holds (target_tmdb_id, media_type)
+            let conflict: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM media_items WHERE tmdb_id = ? AND media_type = ? AND id != ?",
+            )
+            .bind(target_tmdb_id)
+            .bind(&media.media_type)
+            .bind(media.id)
+            .fetch_optional(state.db.pool())
+            .await?;
+            if let Some(other_id) = conflict {
+                return Err(AppError::BadRequest(format!(
+                    "媒体库中已存在 TMDB #{target_tmdb_id}（媒体 #{other_id}），请先合并或删除重复条目"
+                )));
+            }
+
+            sqlx::query(
+                "UPDATE media_items SET tmdb_id = ?, title = ?, original_title = ?, year = ?, \
+                 overview = ?, poster_path = ?, is_anime = ?, updated_at = datetime('now') WHERE id = ?",
+            )
+            .bind(target_tmdb_id)
+            .bind(&new_title)
+            .bind(&new_orig)
+            .bind(new_year)
+            .bind(&detail.summary.overview)
+            .bind(&detail.summary.poster_path)
+            .bind(if detail.summary.is_anime { 1 } else { 0 })
+            .bind(media.id)
+            .execute(state.db.pool())
+            .await?;
+
+            // Clear cached IMDb ID for old TMDB entry & write tvshow.nfo to lock Jellyfin
+            let mut nfo_written = None;
+            if input.write_nfo && local_path.is_dir() {
+                let dir_c = local_path.clone();
+                let t_c = new_title.clone();
+                let o_c = new_orig.clone();
+                let y_c = new_year.map(|v| v as i32);
+                let nfo = tokio::task::spawn_blocking(move || {
+                    write_tvshow_nfo(&dir_c, target_tmdb_id, &t_c, o_c.as_deref(), y_c)
+                })
+                .await
+                .map_err(|e| AppError::Internal(format!("写入 NFO 线程异常: {e}")))??;
+                nfo_written = Some(nfo.to_string_lossy().into_owned());
+            }
+
+            if let Ok(mut guard) = state.disk_stats_cache.lock() {
+                *guard = None;
+            }
+            if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+                let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+                let _ = jf.refresh_library().await;
+            }
+
+            Ok(Json(FixIdentityResponse {
+                ok: true,
+                media_id: media.id,
+                action: "rebind_tmdb".into(),
+                nfo_path: nfo_written,
+                moved_files: 0,
+                message: format!(
+                    "已修正为《{new_title}》(TMDB #{target_tmdb_id}) 并写入 tvshow.nfo 锁定，后续字幕将按新身份检索"
+                ),
+            }))
+        }
+        "move_to_season" => {
+            let target_season = input
+                .target_season
+                .filter(|s| (1..=99).contains(s))
+                .ok_or_else(|| AppError::BadRequest("缺少有效的 target_season (1-99)".into()))?;
+            let dir_c = local_path.clone();
+            let moved = tokio::task::spawn_blocking(move || {
+                move_root_episodes_to_season_dir(&dir_c, target_season)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("移动分季目录线程异常: {e}")))??;
+
+            recompute_series_subtitle_status(&state.db, media.id, &local_path, None).await;
+            if let Ok(mut guard) = state.disk_stats_cache.lock() {
+                *guard = None;
+            }
+            if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+                let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+                let _ = jf.refresh_library().await;
+            }
+
+            Ok(Json(FixIdentityResponse {
+                ok: true,
+                media_id: media.id,
+                action: "move_to_season".into(),
+                nfo_path: None,
+                moved_files: moved,
+                message: format!(
+                    "已将根目录 {moved} 个分集视频（及配套字幕）安全移入 Season {target_season:02}/"
+                ),
+            }))
+        }
+        other => Err(AppError::BadRequest(format!(
+            "不支持的修正动作：{other}"
+        ))),
+    }
 }
 
 #[cfg(test)]

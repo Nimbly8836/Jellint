@@ -39,6 +39,13 @@ pub struct TmdbSeasonSummary {
     pub poster_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmdbEpisodeSummary {
+    pub episode_number: i32,
+    pub name: String,
+    pub air_date: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TmdbGenre {
     pub id: i64,
@@ -987,6 +994,83 @@ impl TmdbClient {
             .imdb_id
             .map(|s| s.trim().to_string())
             .filter(|s| s.starts_with("tt") && s.len() >= 5)
+    }
+
+    /// Searches TMDB TV shows specifically (used for identity self-healing when a series is misidentified).
+    pub async fn search_tv(&self, query: &str) -> AppResult<Vec<TmdbSummary>> {
+        let key = self.require_key()?;
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/search/tv"))
+            .timeout(std::time::Duration::from_secs(8))
+            .query(&[
+                ("api_key", key),
+                ("language", self.settings.language.as_str()),
+                ("query", query),
+                ("page", "1"),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB TV search failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: RawListResponse = resp.json().await?;
+        Ok(body
+            .results
+            .into_iter()
+            .filter_map(|item| map_raw_item(item, Some("tv")))
+            .collect())
+    }
+
+    /// Fetches episode titles for a given TV season (with optional language override such as `ja-JP` or `en-US`).
+    pub async fn fetch_season_episodes(
+        &self,
+        tmdb_id: i64,
+        season_number: i32,
+        language_override: Option<&str>,
+    ) -> AppResult<Vec<TmdbEpisodeSummary>> {
+        let key = self.require_key()?;
+        let lang = language_override.unwrap_or(self.settings.language.as_str());
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/tv/{tmdb_id}/season/{season_number}"))
+            .timeout(std::time::Duration::from_secs(8))
+            .query(&[("api_key", key), ("language", lang)])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Ok(vec![]);
+        }
+
+        #[derive(Deserialize)]
+        struct RawSeason {
+            #[serde(default)]
+            episodes: Vec<RawEpisode>,
+        }
+        #[derive(Deserialize)]
+        struct RawEpisode {
+            episode_number: i32,
+            #[serde(default)]
+            name: String,
+            air_date: Option<String>,
+        }
+
+        let body: RawSeason = resp.json().await.unwrap_or(RawSeason { episodes: vec![] });
+        Ok(body
+            .episodes
+            .into_iter()
+            .map(|e| TmdbEpisodeSummary {
+                episode_number: e.episode_number,
+                name: e.name,
+                air_date: e.air_date,
+            })
+            .collect())
     }
 }
 

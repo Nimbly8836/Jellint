@@ -952,6 +952,58 @@ export const api = {
         relative_path ? { media_id, relative_path } : { media_id }
       ),
     }),
+  auditLibraryIdentity: (payload?: { ids?: number[]; limit?: number }) =>
+    request<IdentityAuditReport>("/api/library/audit-identity", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+  fixLibraryIdentity: (payload: {
+    media_id: number
+    action: "rebind_tmdb" | "move_to_season" | string
+    target_tmdb_id?: number | null
+    target_season?: number | null
+    write_nfo?: boolean
+  }) =>
+    request<FixIdentityResponse>("/api/library/fix-identity", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+}
+
+export interface IdentityAuditIssue {
+  media_id: number
+  current_title: string
+  current_original_title: string | null
+  current_year: number | null
+  current_tmdb_id: number
+  library_path: string
+  issue_kind: "wrong_title" | "episode_count_mismatch" | "wrong_season_at_root" | string
+  confidence: "high" | "medium" | string
+  reason: string
+  evidence_files: string[]
+  local_episode_count: number
+  tmdb_episode_count: number | null
+  suggested_action: "rebind_tmdb" | "move_to_season" | string
+  suggested_tmdb_id: number | null
+  suggested_title: string | null
+  suggested_original_title: string | null
+  suggested_year: number | null
+  suggested_tmdb_episodes: number | null
+  suggested_season: number | null
+}
+
+export interface IdentityAuditReport {
+  scanned: number
+  issues: IdentityAuditIssue[]
+}
+
+export interface FixIdentityResponse {
+  ok: boolean
+  media_id: number
+  action: string
+  nfo_path: string | null
+  moved_files: number
+  message: string
 }
 
 export function tmdbPosterUrl(path: string | null | undefined): string | null {
