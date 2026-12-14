@@ -11,6 +11,7 @@ struct EndpointGuard {
     cooldown_until: Option<Instant>,
     last_reason: String,
     last_request_at: Option<Instant>,
+    consecutive_errors: u32,
 }
 
 struct GuardState {
@@ -341,6 +342,81 @@ pub fn record_endpoint_success(endpoint_key: &str) {
         if let Some(ep) = guard.endpoints.get_mut(endpoint_key) {
             ep.cooldown_until = None;
             ep.last_reason.clear();
+            ep.consecutive_errors = 0;
+        }
+    }
+}
+
+/// Records a non-429 failure for a specific endpoint. Automatically quarantines models that
+/// repeatedly fail (e.g. misconfigured model name, `503 auth_unavailable`, `401/403/404`,
+/// or 3+ consecutive 5xx/timeout errors) so healthy models in the pool run at full speed.
+/// Returns `Some(cooldown_secs)` if the endpoint was quarantined.
+pub fn record_endpoint_error(
+    settings: &SubtitleSettings,
+    endpoint_key: &str,
+    http_status: Option<u16>,
+    reason: &str,
+) -> Option<u64> {
+    let lower = reason.to_lowercase();
+    let is_hard_config_err = matches!(http_status, Some(401 | 403 | 404))
+        || lower.contains("auth_unavailable")
+        || lower.contains("no auth available")
+        || lower.contains("invalid_api_key")
+        || lower.contains("model_not_found")
+        || lower.contains("model not found")
+        || lower.contains("does not exist");
+
+    let Ok(mut guard) = state().lock() else {
+        return None;
+    };
+    let ep = guard
+        .endpoints
+        .entry(endpoint_key.to_string())
+        .or_default();
+    ep.consecutive_errors = ep.consecutive_errors.saturating_add(1);
+    let count = ep.consecutive_errors;
+
+    let quarantine_secs = if matches!(http_status, Some(401 | 403 | 404)) {
+        Some(900) // Immediate 15m quarantine for clear auth/model-not-found errors
+    } else if is_hard_config_err && count >= 2 {
+        Some(900) // 15m quarantine after 2 consecutive `auth_unavailable` / config errors
+    } else if count >= 3 {
+        // Exponential backoff for repeated transient errors: 3m -> 10m -> 30m
+        let step = (count - 3).min(2);
+        Some(match step {
+            0 => 180,
+            1 => 600,
+            _ => 1800,
+        })
+    } else {
+        None
+    };
+
+    if let Some(secs) = quarantine_secs {
+        // Note: quarantine broken models even if user disabled 429 breaker? Respect `llm_circuit_breaker_enabled`
+        // when there is only 1 model, but ALWAYS isolate broken models when >1 models exist in the pool!
+        let multi_model = settings.resolved_llm_endpoints().len() > 1;
+        if settings.llm_circuit_breaker_enabled || multi_model {
+            let preview: String = reason.trim().chars().take(140).collect();
+            ep.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+            ep.last_reason = if preview.is_empty() {
+                format!("连续失败 {count} 次，已自动暂停调用")
+            } else {
+                format!("连续失败 {count} 次（{preview}）")
+            };
+            return Some(secs);
+        }
+    }
+    None
+}
+
+/// Clears all endpoint cooldowns & error counters (called when the user saves updated LLM settings).
+pub fn reset_all_cooldowns() {
+    if let Ok(mut guard) = state().lock() {
+        for ep in guard.endpoints.values_mut() {
+            ep.cooldown_until = None;
+            ep.last_reason.clear();
+            ep.consecutive_errors = 0;
         }
     }
 }
@@ -397,5 +473,37 @@ mod tests {
         // Clean up global guard state for test hygiene
         record_endpoint_success(&eps[0].key);
         record_endpoint_success(&eps[1].key);
+    }
+
+    #[test]
+    fn quarantines_consistently_failing_model_without_blocking_healthy_peer() {
+        let mut settings = SubtitleSettings::default();
+        settings.llm_base_url = "https://quarantine-test.local/v1".to_string();
+        settings.llm_model = "healthy-model".to_string();
+        settings.llm_fallback_models = vec![LlmModelProfile {
+            name: "Broken".to_string(),
+            base_url: String::new(),
+            api_key: String::new(),
+            model: "broken-gemini".to_string(),
+            enabled: true,
+        }];
+        let eps = settings.resolved_llm_endpoints();
+
+        // 1st `503 auth_unavailable` doesn't quarantine yet; 2nd immediately quarantines for 15m
+        assert_eq!(
+            record_endpoint_error(&settings, &eps[1].key, Some(503), "auth_unavailable: no auth"),
+            None
+        );
+        assert_eq!(
+            record_endpoint_error(&settings, &eps[1].key, Some(503), "auth_unavailable: no auth"),
+            Some(900)
+        );
+        assert!(check_endpoint_available(&settings, &eps[1].key).is_err());
+        assert!(check_endpoint_available(&settings, &eps[0].key).is_ok());
+        assert!(check_available(&settings).is_ok());
+
+        // Saving settings resets all quarantines immediately
+        reset_all_cooldowns();
+        assert!(check_endpoint_available(&settings, &eps[1].key).is_ok());
     }
 }

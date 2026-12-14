@@ -148,6 +148,7 @@ impl LlmReviewer {
                     Err(e) => {
                         let latency_ms = started.elapsed().as_millis() as i64;
                         last_err = format!("[{}] 网络请求异常：{e}", ep.label);
+                        llm_guard::record_endpoint_error(&self.settings, &ep.key, None, &last_err);
                         if let Some(ref db) = self.db {
                             let short: String = last_err.chars().take(160).collect();
                             let _ = db
@@ -223,6 +224,12 @@ impl LlmReviewer {
                     } else {
                         format!("[{}] LLM 审核请求返回 HTTP {status}（{preview}）", ep.label)
                     };
+                    llm_guard::record_endpoint_error(
+                        &self.settings,
+                        &ep.key,
+                        Some(status.as_u16()),
+                        &last_err,
+                    );
                     if let Some(ref db) = self.db {
                         let short: String = last_err.chars().take(160).collect();
                         let _ = db

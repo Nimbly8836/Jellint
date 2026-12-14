@@ -247,8 +247,13 @@ function LlmUsageMonitorCard({
                             </Badge>
                           )}
                           {m.status === "cooling_down" ? (
-                            <Badge className="bg-warning/15 text-warning tabular-nums text-[10px]">
-                              冷却 {m.cooldown_remaining_secs ?? 0}s
+                            <Badge
+                              className="bg-warning/15 text-warning tabular-nums text-[10px]"
+                              title={m.cooldown_reason ?? "已暂时跳过调用，冷却或保存设置后自动恢复"}
+                            >
+                              {(m.cooldown_remaining_secs ?? 0) >= 120
+                                ? `已暂停 ${Math.ceil((m.cooldown_remaining_secs ?? 0) / 60)}m`
+                                : `冷却 ${m.cooldown_remaining_secs ?? 0}s`}
                             </Badge>
                           ) : (
                             <Badge className="bg-success/15 text-success text-[10px]">

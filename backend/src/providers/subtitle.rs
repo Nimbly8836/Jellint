@@ -3410,8 +3410,9 @@ impl OpenAiSubtitleTranslator {
             Ok(r) => r,
             Err(e) => {
                 let latency_ms = started.elapsed().as_millis() as i64;
+                let msg: String = e.to_string().chars().take(160).collect();
+                llm_guard::record_endpoint_error(&self.settings, &ep.key, None, &msg);
                 if let Some(ref db) = self.db {
-                    let msg: String = e.to_string().chars().take(160).collect();
                     let _ = db
                         .record_llm_usage(
                             "translate",
@@ -3476,6 +3477,12 @@ impl OpenAiSubtitleTranslator {
                     ep.label
                 )
             };
+            llm_guard::record_endpoint_error(
+                &self.settings,
+                &ep.key,
+                Some(status.as_u16()),
+                &err_text,
+            );
             if let Some(ref db) = self.db {
                 let short: String = err_text.chars().take(160).collect();
                 let _ = db

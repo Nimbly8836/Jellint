@@ -1611,6 +1611,8 @@ async fn save_settings(
     Json(payload): Json<AppSettings>,
 ) -> AppResult<Json<AppSettings>> {
     state.db.save_app_settings(&payload).await?;
+    // Immediately clear any quarantined/cooling LLM models so updated keys/models take effect at once
+    llm_guard::reset_all_cooldowns();
 
     // Recompute suggested_path & naming_compliant immediately so template changes take effect right away
     if let Ok(existing) = state.db.list_media().await {
