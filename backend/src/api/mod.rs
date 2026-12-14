@@ -27,9 +27,11 @@ use crate::engine::ass_cleaner::{
     parse_subtitle_preview, render_bilingual_ass, DialogueCue, SubtitlePreviewCue,
 };
 use crate::engine::identity::{
-    detect_episode_title_language, extract_dominant_filename_title, is_title_strongly_mismatched,
-    move_root_episodes_to_season_dir, root_episodes_without_explicit_season,
-    score_root_episodes_against_season, write_tvshow_nfo, IdentityAuditIssue, IdentityAuditReport,
+    archive_abnormal_season_dirs, detect_episode_title_language,
+    detect_franchise_collection_or_abnormal_seasons, extract_dominant_filename_title,
+    is_title_strongly_mismatched, move_root_episodes_to_season_dir,
+    root_episodes_without_explicit_season, score_root_episodes_against_season, write_tvshow_nfo,
+    IdentityAuditIssue, IdentityAuditReport,
 };
 use crate::engine::llm_guard;
 use crate::engine::organizer::{
@@ -10458,6 +10460,63 @@ async fn audit_single_tv_identity(
     let local_max_season = local_ep_keys.iter().map(|(s, _)| *s).max().unwrap_or(1);
     let evidence_files: Vec<String> = rel_paths.iter().take(5).cloned().collect();
 
+    // 0. Check for multi-work franchise collection packs or legacy abnormal `Season_>=50` dirs
+    let dir_pack = local_path.clone();
+    if let Ok(Some(pack)) = tokio::task::spawn_blocking(move || {
+        detect_franchise_collection_or_abnormal_seasons(&dir_pack)
+    })
+    .await
+    {
+        let mut parts = Vec::new();
+        let mut pack_evidence = Vec::new();
+        if !pack.sub_collection_dirs.is_empty() {
+            parts.push(format!(
+                "目录内混装了 {} 个独立作品子目录（疑似系列全集打包，建议按单部电影/剧集拆分）",
+                pack.sub_collection_dirs.len()
+            ));
+            pack_evidence.extend(pack.sub_collection_dirs.iter().take(4).cloned());
+        }
+        if !pack.abnormal_season_dirs.is_empty() {
+            parts.push(format!(
+                "存在 {} 个畸形季号目录（{}，疑似旧工具将分辨率/年份误认作季号）",
+                pack.abnormal_season_dirs.len(),
+                pack.abnormal_season_dirs
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+            pack_evidence.extend(pack.abnormal_season_dirs.iter().take(3).cloned());
+        }
+        let suggested_action = if !pack.abnormal_season_dirs.is_empty() {
+            "archive_abnormal_seasons"
+        } else {
+            "split_collection"
+        };
+        return Some(IdentityAuditIssue {
+            media_id: media.id,
+            current_title: media.title.clone(),
+            current_original_title: media.original_title.clone(),
+            current_year: media.year,
+            current_tmdb_id: media.tmdb_id,
+            library_path: raw_path.to_string(),
+            issue_kind: "franchise_pack".to_string(),
+            confidence: "high".to_string(),
+            reason: parts.join("；"),
+            evidence_files: pack_evidence,
+            local_episode_count: local_ep_count,
+            tmdb_episode_count: None,
+            suggested_action: suggested_action.to_string(),
+            suggested_tmdb_id: None,
+            suggested_title: None,
+            suggested_original_title: None,
+            suggested_year: None,
+            suggested_tmdb_episodes: None,
+            suggested_season: None,
+        });
+    }
+
     let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
 
     // 1. Check dominant filename title vs scraped title (`wrong_title`)
@@ -10887,6 +10946,31 @@ async fn fix_library_identity(
                 moved_files: moved,
                 message: format!(
                     "已将根目录 {moved} 个分集视频（及配套字幕）安全移入 Season {target_season:02}/"
+                ),
+            }))
+        }
+        "archive_abnormal_seasons" => {
+            let dir_c = local_path.clone();
+            let moved = tokio::task::spawn_blocking(move || archive_abnormal_season_dirs(&dir_c))
+                .await
+                .map_err(|e| AppError::Internal(format!("归档异常分季线程异常: {e}")))??;
+
+            if let Ok(mut guard) = state.disk_stats_cache.lock() {
+                *guard = None;
+            }
+            if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+                let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+                let _ = jf.refresh_library().await;
+            }
+
+            Ok(Json(FixIdentityResponse {
+                ok: true,
+                media_id: media.id,
+                action: "archive_abnormal_seasons".into(),
+                nfo_path: None,
+                moved_files: moved,
+                message: format!(
+                    "已将 {moved} 个异常季号目录安全归档至 extras/archived-seasons/（零文件删除）"
                 ),
             }))
         }

@@ -339,6 +339,118 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Finding emitted when a single TV series directory actually contains a multi-work franchise pack
+/// (e.g. `[1995.11] ..._MOVIE` + `[2002.10] ..._TV` + `[2004.03] ..._MOVIE`) or abnormal legacy-scraper
+/// season folders (`Season_1920`, `Season_1864`, `Season_3840`).
+#[derive(Debug, Clone)]
+pub struct FranchisePackFinding {
+    pub abnormal_season_dirs: Vec<String>,
+    pub sub_collection_dirs: Vec<String>,
+}
+
+fn re_abnormal_season_dir() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^season[\s._-]*(\d{2,5})$").unwrap())
+}
+
+fn re_franchise_subwork_dir() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^\[\d{4}(?:\.\d{2})?.*\]|_(?:movie|tv|ova|dvd)\b|剧场版|劇場版|总集篇|総集編)")
+            .unwrap()
+    })
+}
+
+/// Inspects direct subdirectories of a TV series folder to detect:
+/// 1. Legacy-scraper abnormal season folders with season number >= 50 (e.g. `Season_1920`, `Season_3840`),
+/// 2. Multi-work franchise collection packs (>= 3 distinct dated/typed sub-work folders like `..._MOVIE` / `..._TV`).
+pub fn detect_franchise_collection_or_abnormal_seasons(
+    series_dir: &Path,
+) -> Option<FranchisePackFinding> {
+    let entries = std::fs::read_dir(series_dir).ok()?;
+    let mut abnormal_season_dirs = Vec::new();
+    let mut sub_collection_dirs = Vec::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "extras" | "specials" | "sp" | "metadata" | "sub" | "subs" | "scans"
+        ) {
+            continue;
+        }
+        if let Some(caps) = re_abnormal_season_dir().captures(&name) {
+            if let Ok(num) = caps[1].parse::<u32>() {
+                if num >= 50 {
+                    abnormal_season_dirs.push(name);
+                    continue;
+                }
+            }
+        }
+        if re_franchise_subwork_dir().is_match(&name) {
+            sub_collection_dirs.push(name);
+        }
+    }
+
+    abnormal_season_dirs.sort();
+    sub_collection_dirs.sort();
+
+    if !abnormal_season_dirs.is_empty() || sub_collection_dirs.len() >= 3 {
+        Some(FranchisePackFinding {
+            abnormal_season_dirs,
+            sub_collection_dirs,
+        })
+    } else {
+        None
+    }
+}
+
+/// Safely archives abnormal legacy-scraper season folders (`Season_>=50`, e.g. `Season_1920`)
+/// into `extras/archived-seasons/` without deleting any files.
+pub fn archive_abnormal_season_dirs(series_dir: &Path) -> AppResult<usize> {
+    if !series_dir.is_dir() {
+        return Err(AppError::BadRequest(format!(
+            "剧集目录不存在：{}",
+            series_dir.display()
+        )));
+    }
+    let Some(finding) = detect_franchise_collection_or_abnormal_seasons(series_dir) else {
+        return Ok(0);
+    };
+    if finding.abnormal_season_dirs.is_empty() {
+        return Ok(0);
+    }
+    let target_root = series_dir.join("extras").join("archived-seasons");
+    std::fs::create_dir_all(&target_root)?;
+
+    let mut moved = 0usize;
+    for dir_name in finding.abnormal_season_dirs {
+        let src = series_dir.join(&dir_name);
+        if !src.is_dir() {
+            continue;
+        }
+        let mut dst = target_root.join(&dir_name);
+        if dst.exists() {
+            let mut n = 2usize;
+            while target_root.join(format!("{dir_name}_{n}")).exists() {
+                n += 1;
+            }
+            dst = target_root.join(format!("{dir_name}_{n}"));
+        }
+        std::fs::rename(&src, &dst)?;
+        moved += 1;
+    }
+    Ok(moved)
+}
+
 /// Atomically writes a Jellyfin/Kodi-compatible `tvshow.nfo` locking the corrected TMDB ID so
 /// Jellyfin will never revert the series to the wrong scrape on subsequent library scans.
 pub fn write_tvshow_nfo(
@@ -588,5 +700,35 @@ mod tests {
         assert!(dir.join("映像特典/Menu.mkv").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_and_archives_franchise_pack_and_abnormal_seasons_without_false_positives() {
+        let dir = std::env::temp_dir().join(format!("jellint-pack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("[1995.11] GITS_MOVIE")).unwrap();
+        std::fs::create_dir_all(dir.join("[2002.10] GITS_SAC_TV")).unwrap();
+        std::fs::create_dir_all(dir.join("[2004.03] Innocence_MOVIE")).unwrap();
+        std::fs::create_dir_all(dir.join("Season_1920")).unwrap();
+        std::fs::create_dir_all(dir.join("Season_3840")).unwrap();
+        std::fs::create_dir_all(dir.join("Season 01")).unwrap();
+
+        let finding = detect_franchise_collection_or_abnormal_seasons(&dir).unwrap();
+        assert_eq!(finding.sub_collection_dirs.len(), 3);
+        assert_eq!(finding.abnormal_season_dirs, vec!["Season_1920", "Season_3840"]);
+
+        let archived = archive_abnormal_season_dirs(&dir).unwrap();
+        assert_eq!(archived, 2);
+        assert!(dir.join("extras/archived-seasons/Season_1920").is_dir());
+        assert!(dir.join("extras/archived-seasons/Season_3840").is_dir());
+        assert!(dir.join("Season 01").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Normal multi-season show must return None (0 false positives)
+        let clean = std::env::temp_dir().join(format!("jellint-clean-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(clean.join("Season 01")).unwrap();
+        std::fs::create_dir_all(clean.join("Season 02")).unwrap();
+        std::fs::create_dir_all(clean.join("extras")).unwrap();
+        assert!(detect_franchise_collection_or_abnormal_seasons(&clean).is_none());
+        let _ = std::fs::remove_dir_all(&clean);
     }
 }

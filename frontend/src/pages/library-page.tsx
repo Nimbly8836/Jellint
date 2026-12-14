@@ -3486,12 +3486,15 @@ export function LibraryPage() {
                           ? "疑似刮错片"
                           : issue.issue_kind === "episode_count_mismatch"
                             ? "同名旧版集数溢出"
-                            : "根目录错季"
+                            : issue.issue_kind === "franchise_pack"
+                              ? "系列合集包 / 畸形分季"
+                              : "根目录错季"
                       const canApply =
                         (issue.suggested_action === "rebind_tmdb" &&
                           issue.suggested_tmdb_id !== null) ||
                         (issue.suggested_action === "move_to_season" &&
-                          issue.suggested_season !== null)
+                          issue.suggested_season !== null) ||
+                        issue.suggested_action === "archive_abnormal_seasons"
 
                       return (
                         <div
@@ -3514,7 +3517,7 @@ export function LibraryPage() {
                               </div>
                               <p className="text-xs text-muted-foreground">{issue.reason}</p>
                             </div>
-                            {canApply && (
+                            {canApply ? (
                               <Button
                                 size="sm"
                                 disabled={fixIdentityMutation.isPending}
@@ -3525,7 +3528,21 @@ export function LibraryPage() {
                                   ? "修正中..."
                                   : issue.suggested_action === "move_to_season"
                                     ? `移入 Season ${String(issue.suggested_season).padStart(2, "0")}`
-                                    : "一键修正并写 NFO"}
+                                    : issue.suggested_action === "archive_abnormal_seasons"
+                                      ? "归档异常分季"
+                                      : "一键修正并写 NFO"}
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => {
+                                  setIdentityReport(null)
+                                  setInspectMediaId(issue.media_id)
+                                }}
+                              >
+                                <FolderOpen data-icon="inline-start" />
+                                查看目录
                               </Button>
                             )}
                           </div>
