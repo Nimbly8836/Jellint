@@ -1,6 +1,19 @@
-# Jellint UI & Engineering Conventions
+# Jellint Product, UI & Engineering Conventions
 
-This document defines the mandatory visual design system, component architecture, and engineering rules for all human and AI contributions to **Jellint**. Follow every rule strictly so the interface stays cohesive, modern, fast, and maintainable across iterations.
+This document defines the mandatory product principles, visual design system, component architecture, and engineering rules for all human and AI contributions to **Jellint**.
+
+---
+
+## 0. Product North Star — "Don't Let Me Think" (Highest Priority)
+
+Every feature, default, API, and UI control MUST prioritize **effortless usability and zero cognitive load**:
+
+- **Automate first, configure last**: If code can infer, verify, or self-heal it (multilingual titles, season probing, timing alignment, rejection blacklisting), do it automatically—never make the user repeat manual work.
+- **Zero-config sensible defaults**: Work out of the box with safe defaults. Only add a setting when truly unavoidable, and clearly separate required vs optional config.
+- **One obvious action, instant feedback**: Every screen/dialog has a clear primary action; every click gives immediate feedback, guards against double-clicks, and refreshes live counts.
+- **Human language over jargon**: Errors and statuses must state *what happened* and *what to do next* in plain language—never surface raw internal codes without context.
+- **Safe by default**: Preview batch/destructive changes, never overwrite existing media or break seeding, and only ask the user on genuinely ambiguous cases.
+- **Progressive disclosure**: Keep the default view calm and uncluttered; fold verbose logs, raw paths, rejected items, and power-user switches behind collapses or toggles.
 
 ---
 

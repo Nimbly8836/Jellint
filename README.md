@@ -1,6 +1,8 @@
 # Jellint
 
-轻量、全栈一体化自托管影视与字幕管家，使用 **Rust (`axum` + `tokio` + `sqlx` SQLite)** 与 **React 19 (`Vite` + `TypeScript` + `Tailwind CSS v4` + `shadcn/ui`)** 构建。
+> **Don't Let Me Think** — 以极致易用与零心智负担为第一目标的自托管全栈影视与字幕管家。
+
+使用 **Rust (`axum` + `tokio` + `sqlx` SQLite)** 与 **React 19 (`Vite` + `TypeScript` + `Tailwind CSS v4` + `shadcn/ui`)** 构建。
 
 把 **发现求片（Jellyseerr）**、**搜种推种（Prowlarr / Torznab / RSS + Transmission）**、**硬链接整理与错片/错季自愈**、**7 源多语言字幕抓取 + FFT 离线声学验轴 + 验轴黑名单** 与 **LLM 双语 ASS 翻译** 整合进一个低内存单进程服务中。
 
