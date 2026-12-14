@@ -546,10 +546,10 @@ pub struct AutoGrabSubtitlesInput {
     pub limit: Option<usize>,
     #[serde(default)]
     pub background: bool,
-    /// When true, items/episodes still missing Chinese subtitles after online search are queued
-    /// into a sequential English -> LLM bilingual translation background job.
+    /// Optional override for LLM translation fallback. When omitted (`None`), automatically
+    /// enables LLM fallback whenever LLM base URL and model are configured in Settings.
     #[serde(default)]
-    pub fallback_llm: bool,
+    pub fallback_llm: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -4830,7 +4830,10 @@ async fn retry_job(
     }
 
     // 3. Auto-grab missing subtitles -> restart same job_id in place
-    if job.title.contains("自动抓取") || job.title.contains("自动抓字幕") {
+    if job.title.contains("自动抓取")
+        || job.title.contains("自动抓字幕")
+        || job.title.contains("自动补全缺失字幕")
+    {
         let res = auto_grab_subtitles_with_job(
             state,
             AutoGrabSubtitlesInput {
@@ -4838,7 +4841,7 @@ async fn retry_job(
                 min_score: None,
                 limit: Some(15),
                 background: true,
-                fallback_llm: false,
+                fallback_llm: None,
             },
             Some(id),
         )
@@ -4869,7 +4872,7 @@ async fn retry_job(
                 min_score: Some(50),
                 limit: Some(1),
                 background: true,
-                fallback_llm: false,
+                fallback_llm: None,
             },
             Some(id),
         )
@@ -5163,7 +5166,7 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
                 min_score: None,
                 limit: Some(10),
                 background: false,
-                fallback_llm: false,
+                fallback_llm: Some(false),
             },
             sub_job_id,
         )
@@ -5629,11 +5632,13 @@ async fn sync_jellyfin_library_with_job(
                         }
                     }
                 } else if item.media_type == "movie" && mapped_local.is_file() {
-                    let (has_zh, has_llm) = tokio::task::spawn_blocking(move || {
-                        video_sidecar_chinese_status(&mapped_local)
+                    let (has_zh, has_llm, has_hardcoded) = tokio::task::spawn_blocking(move || {
+                        let (zh, llm) = video_sidecar_chinese_status(&mapped_local);
+                        let hard = !zh && has_hardcoded_chinese_fansub_mp4(&mapped_local);
+                        (zh, llm, hard)
                     })
                     .await
-                    .unwrap_or((false, false));
+                    .unwrap_or((false, false, false));
                     if has_zh {
                         effective_sub_status = if has_llm {
                             "llm".to_string()
@@ -5641,6 +5646,9 @@ async fn sync_jellyfin_library_with_job(
                             "external".to_string()
                         };
                         effective_sub_summary = "已覆盖外挂中文字幕（本地磁盘校验）".to_string();
+                    } else if has_hardcoded {
+                        effective_sub_status = "embedded".to_string();
+                        effective_sub_summary = "已有内嵌中字（硬字幕 MP4）".to_string();
                     }
                 }
             }
@@ -7233,11 +7241,19 @@ async fn auto_grab_subtitles_with_job(
 ) -> AppResult<AutoGrabSubtitlesResponse> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let min_score = input.min_score.unwrap_or(settings.subtitles.min_auto_score);
+    let llm_configured = !settings.subtitles.llm_base_url.trim().is_empty()
+        && !settings.subtitles.llm_model.trim().is_empty();
+    let fallback_active = input.fallback_llm.unwrap_or(llm_configured) && llm_configured;
+    let job_title = if fallback_active {
+        format!("自动补全缺失字幕 + LLM 兜底 (≥{min_score}分)")
+    } else {
+        format!("自动抓取缺失字幕 (≥{min_score}分)")
+    };
     let job_id = acquire_or_reset_job(
         &state.db,
         reuse_job_id,
         "subtitle",
-        &format!("自动抓取缺失字幕 (≥{min_score}分)"),
+        &job_title,
     )
     .await;
 
@@ -7322,7 +7338,9 @@ async fn execute_auto_grab_subtitles(
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut llm_fallback_media: Vec<(MediaItem, PathBuf)> = Vec::new();
-    let fallback_llm = input.fallback_llm;
+    let llm_configured = !settings.subtitles.llm_base_url.trim().is_empty()
+        && !settings.subtitles.llm_model.trim().is_empty();
+    let fallback_llm = input.fallback_llm.unwrap_or(llm_configured) && llm_configured;
 
     for (idx, media) in targets.into_iter().enumerate() {
         let step_num = idx + 1;
@@ -7406,6 +7424,7 @@ async fn execute_auto_grab_subtitles(
                 &local_path,
                 min_score,
                 explicit_ids,
+                fallback_llm,
                 job_id,
                 step_num,
                 total_targets,
@@ -8442,6 +8461,7 @@ async fn auto_grab_tv_series_subtitles(
     local_path: &std::path::Path,
     min_score: i32,
     explicit_ids: bool,
+    fallback_llm: bool,
     job_id: Option<i64>,
     step_num: usize,
     total_targets: usize,
@@ -9205,9 +9225,15 @@ async fn auto_grab_tv_series_subtitles(
         }
     } else {
         let detail = if notes.is_empty() {
-            format!(
-                "整季包与逐集搜索均未命中合格中文字幕（待补 {initial_missing}/{total_eps} 集，可改用英字搜刮 + LLM 整季翻译）"
-            )
+            if fallback_llm {
+                format!(
+                    "整季包与逐集搜索均未命中合格中文字幕（待补 {initial_missing}/{total_eps} 集），将自动转入英字 → LLM 兜底翻译队列"
+                )
+            } else {
+                format!(
+                    "整季包与逐集搜索均未命中合格中文字幕（待补 {initial_missing}/{total_eps} 集，在设置中配置 LLM 后将自动翻译兜底）"
+                )
+            }
         } else {
             format!("未能保存字幕：{}", notes.join("；"))
         };
@@ -10233,10 +10259,41 @@ fn video_sidecar_chinese_status(video_path: &std::path::Path) -> (bool, bool) {
     (has_zh, has_llm)
 }
 
-/// Cached `ffprobe` check for embedded Chinese subtitle streams (SRT/ASS/PGS/VobSub) so
-/// series with embedded Chinese tracks (e.g. AOKANA, Monogatari, Moonshine) are accurately
-/// recognized as covered instead of being falsely flagged as missing subtitles.
+/// Detects Chinese fansub `.mp4` releases with burned-in (hardcoded) Chinese subtitles
+/// (e.g. `[SweetSub][FLCL Alternative][01][720P][CHS].mp4`, `[HYSUB]...[BIG5_MP4].mp4`),
+/// which have zero soft subtitle streams in `ffprobe` yet already contain Chinese subtitles
+/// baked into the video frames. Only matches `.mp4` so `.mkv` files still rely on `ffprobe`.
+fn has_hardcoded_chinese_fansub_mp4(video_path: &std::path::Path) -> bool {
+    let ext = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if ext != "mp4" {
+        return false;
+    }
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:[\[\(【\s._-])(?:chs|cht|sc|tc|gb|big5|big5_mp4|gb_mp4|chs_jp|cht_jp|chs_jpn|cht_jpn|(?:简日|繁日|简繁|简体|繁体|简中|繁中)(?:双语|内嵌|字幕)?|中字|中文字幕|双语|内嵌|硬字|硬字幕)(?:[\]\)】\s._-]|$)",
+        )
+        .unwrap()
+    });
+    re.is_match(stem)
+}
+
+/// Cached `ffprobe` check for embedded Chinese subtitle streams (SRT/ASS/PGS/VobSub) plus
+/// hardcoded Chinese fansub MP4 recognition so series with embedded or burned-in Chinese
+/// subtitles (e.g. FLCL `[CHS].mp4`, The Fire Hunter `[CHS].mp4`, AOKANA, Monogatari) are
+/// accurately recognized as covered instead of being falsely flagged as missing subtitles.
 fn video_has_embedded_chinese_sub(video_path: &std::path::Path) -> bool {
+    if has_hardcoded_chinese_fansub_mp4(video_path) {
+        return true;
+    }
     static EMB_CACHE: std::sync::OnceLock<Mutex<HashMap<(String, u64, u64), bool>>> =
         std::sync::OnceLock::new();
 
@@ -11868,5 +11925,29 @@ mod tests {
         assert!(s01.join("S01E01.en.srt").exists());
         assert!(!s01.join("S01E01.chi.srt").exists());
         assert!(!s01.join("S01E01.zh-Hant.srt").exists());
+    }
+
+    #[test]
+    fn detects_hardcoded_chinese_fansub_mp4_without_false_positives() {
+        assert!(has_hardcoded_chinese_fansub_mp4(std::path::Path::new(
+            "[SweetSub][FLCL Alternative][01][720P][CHS].mp4"
+        )));
+        assert!(has_hardcoded_chinese_fansub_mp4(std::path::Path::new(
+            "[orion origin] Hikari no Ou [10] [END] [1080p] [H265 AAC] [CHS].mp4"
+        )));
+        assert!(has_hardcoded_chinese_fansub_mp4(std::path::Path::new(
+            "[HYSUB][BERSERK 2][09.5][BIG5_MP4][1280X720].mp4"
+        )));
+        assert!(has_hardcoded_chinese_fansub_mp4(std::path::Path::new(
+            "[动漫国字幕组][某番][01][简日双语].mp4"
+        )));
+        // Plain MP4 without Chinese fansub tag must NOT match
+        assert!(!has_hardcoded_chinese_fansub_mp4(std::path::Path::new(
+            "Memento(2000).mp4"
+        )));
+        // MKV relies on ffprobe soft-stream check, not filename tag
+        assert!(!has_hardcoded_chinese_fansub_mp4(std::path::Path::new(
+            "[SweetSub][FLCL Alternative][01][720P][CHS].mkv"
+        )));
     }
 }

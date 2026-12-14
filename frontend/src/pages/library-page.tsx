@@ -1002,37 +1002,42 @@ export function LibraryPage() {
     onError: (err) => setBanner({ ok: false, text: `LLM 翻译失败：${err.message}` }),
   })
 
+  const llmConfigured = Boolean(
+    settingsQuery.data?.subtitles.llm_base_url?.trim() &&
+      settingsQuery.data?.subtitles.llm_model?.trim()
+  )
+
   const autoGrabSubMutation = useMutation({
-    mutationFn: (opts?: { ids?: number[]; fallbackLlm?: boolean }) =>
+    mutationFn: (opts?: { ids?: number[] }) =>
       api.autoGrabSubtitles(
         opts?.ids && opts.ids.length > 0
-          ? { ids: opts.ids, background: true, fallback_llm: Boolean(opts.fallbackLlm) }
-          : { limit: 15, background: true, fallback_llm: Boolean(opts?.fallbackLlm) }
+          ? { ids: opts.ids, background: true }
+          : { limit: 15, background: true }
       ),
-    onSuccess: (res, vars) => {
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       queryClient.invalidateQueries({ queryKey: ["tasks"] })
       queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
       if (res.started_in_background) {
-        const llmTip = vars?.fallbackLlm
-          ? "，中文缺源的影片/分集将自动进入串行英文 → LLM 双语翻译兜底队列"
-          : ""
+        const llmTip = llmConfigured
+          ? "，未命中中文字幕的影片/分集将自动转入英字 → LLM 双语翻译兜底队列"
+          : "（在设置中配置 LLM 后，缺源将自动开启翻译兜底）"
         setBanner({
           ok: true,
-          text: `已启动后台自动抓字幕任务（#${res.job_id ?? "-"}，阈值 ≥${res.min_score} 分）${llmTip}，请前往「任务中心」查看进度。`,
+          text: `已启动后台自动补全字幕任务（#${res.job_id ?? "-"}，阈值 ≥${res.min_score} 分）${llmTip}，请前往「任务中心」查看进度。`,
         })
       } else {
         setAutoGrabResult(res)
         setBanner({
           ok: res.failed === 0,
-          text: `自动抓字幕完成（阈值 ≥${res.min_score} 分）：成功下载 ${res.downloaded} 部，未达标/跳过 ${res.skipped} 部，失败 ${res.failed} 部${
+          text: `自动补全字幕完成（阈值 ≥${res.min_score} 分）：成功下载 ${res.downloaded} 部，未达标/跳过 ${res.skipped} 部，失败 ${res.failed} 部${
             res.queued_llm_count ? `，已入队 LLM 兜底翻译 ${res.queued_llm_count} 部` : ""
           }。`,
         })
       }
     },
-    onError: (err) => setBanner({ ok: false, text: `自动抓字幕失败：${err.message}` }),
+    onError: (err) => setBanner({ ok: false, text: `自动补全字幕失败：${err.message}` }),
   })
 
   const syncMutation = useMutation({
@@ -1373,23 +1378,22 @@ export function LibraryPage() {
             </Button>
             <Button
               size="sm"
-              variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
-              disabled={autoGrabSubMutation.isPending}
-              onClick={() => autoGrabSubMutation.mutate({ fallbackLlm: false })}
-            >
-              <Subtitles data-icon="inline-start" />
-              {autoGrabSubMutation.isPending ? "正在抓取..." : "自动抓缺失字幕"}
-            </Button>
-            <Button
-              size="sm"
               variant="secondary"
               className="rounded-xl"
               disabled={autoGrabSubMutation.isPending}
-              onClick={() => autoGrabSubMutation.mutate({ fallbackLlm: true })}
+              title={
+                llmConfigured
+                  ? "优先搜索并验轴下载中文字幕；未命中时自动触发英字 → LLM 双语翻译兜底"
+                  : "优先搜索并验轴下载中文字幕（在设置中配置 LLM 后缺源自动兜底翻译）"
+              }
+              onClick={() => autoGrabSubMutation.mutate({})}
             >
-              <Sparkles data-icon="inline-start" />
-              抓取 + LLM 兜底
+              {llmConfigured ? (
+                <Sparkles data-icon="inline-start" />
+              ) : (
+                <Subtitles data-icon="inline-start" />
+              )}
+              {autoGrabSubMutation.isPending ? "正在补全..." : "自动补全缺失字幕"}
             </Button>
             <Button
               size="sm"
@@ -1528,27 +1532,23 @@ export function LibraryPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   size="sm"
-                  variant="outline"
-                  disabled={selectedIds.length === 0 || autoGrabSubMutation.isPending}
-                  onClick={() =>
-                    autoGrabSubMutation.mutate({ ids: selectedIds, fallbackLlm: false })
-                  }
-                >
-                  <Subtitles data-icon="inline-start" />
-                  {autoGrabSubMutation.isPending
-                    ? "抓取中..."
-                    : `批量自动抓字幕 (${selectedIds.length})`}
-                </Button>
-                <Button
-                  size="sm"
                   variant="secondary"
                   disabled={selectedIds.length === 0 || autoGrabSubMutation.isPending}
-                  onClick={() =>
-                    autoGrabSubMutation.mutate({ ids: selectedIds, fallbackLlm: true })
+                  title={
+                    llmConfigured
+                      ? "先搜中文字幕，未命中自动转入 LLM 双语翻译兜底"
+                      : "批量搜索并验轴下载中文字幕"
                   }
+                  onClick={() => autoGrabSubMutation.mutate({ ids: selectedIds })}
                 >
-                  <Sparkles data-icon="inline-start" />
-                  抓取 + LLM 兜底 ({selectedIds.length})
+                  {llmConfigured ? (
+                    <Sparkles data-icon="inline-start" />
+                  ) : (
+                    <Subtitles data-icon="inline-start" />
+                  )}
+                  {autoGrabSubMutation.isPending
+                    ? "补全中..."
+                    : `批量补全字幕 (${selectedIds.length})`}
                 </Button>
                 <Button
                   size="sm"
