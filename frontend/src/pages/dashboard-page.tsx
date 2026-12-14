@@ -866,7 +866,7 @@ export function DashboardPage() {
         </Alert>
       ) : null}
 
-      {/* BookOrbit-style Single-Row Horizontal KPI Pill Strip */}
+      {/* Single-Row Horizontal KPI Pill Strip */}
       {statsQuery.isLoading || !d ? (
         <Skeleton className="h-20 w-full rounded-2xl" />
       ) : (

@@ -117,7 +117,7 @@ export function AppShell() {
 
   return (
     <div className="flex min-h-dvh flex-col overflow-x-clip bg-background text-foreground md:flex-row">
-      {/* Desktop BookOrbit-inspired Sidebar */}
+      {/* Desktop Sticky Navigation Sidebar */}
       <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground md:flex">
         {/* Brand Row */}
         <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-3">
@@ -211,7 +211,7 @@ export function AppShell() {
 
           <Separator className="bg-sidebar-border" />
 
-          {/* Libraries Group (BookOrbit style with live counts) */}
+          {/* Libraries Group with live counts */}
           <div className="flex flex-col gap-1">
             <button
               type="button"
@@ -408,7 +408,7 @@ export function AppShell() {
 
         <Separator className="bg-sidebar-border" />
 
-        {/* BookOrbit-inspired Bottom Utility Dock */}
+        {/* Bottom Utility Dock */}
         <div className="flex flex-col gap-2 px-3 py-3">
           <div className="flex items-center justify-between gap-1 rounded-xl border border-sidebar-border bg-background/40 p-1">
             <Button
@@ -529,7 +529,10 @@ export function AppShell() {
           aria-hidden="true"
           className="jellint-starfield pointer-events-none absolute inset-x-0 top-0 h-44 opacity-65"
         />
-        <div className="relative mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 p-4 pb-24 md:gap-6 md:px-7 md:py-6 md:pb-8">
+        <div
+          key={location.pathname}
+          className="jellint-fade-up relative mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 p-4 pb-24 md:gap-6 md:px-7 md:py-6 md:pb-8"
+        >
           <Outlet />
         </div>
       </main>

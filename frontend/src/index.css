@@ -52,7 +52,7 @@
   --radius-4xl: calc(var(--radius) * 2.6);
 }
 
-/* ── Base OKLch Design Tokens (BookOrbit-inspired single-hue surface tinting) ── */
+/* ── Base OKLch Design Tokens (Single-hue surface tinting) ── */
 :root {
   color-scheme: light;
   --tint-h: 245;
@@ -265,7 +265,40 @@
   --accent-primary-fg: oklch(0.14 0.012 200);
 }
 
-/* ── Subtle BookOrbit-style Atmospheric Top Banner ── */
+/* ── Atmospheric Top Banner & Subtle Motion ── */
+@keyframes jellint-nebula-breathe {
+  0%,
+  100% {
+    opacity: 0.88;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0, -4px, 0) scale(1.03);
+  }
+}
+
+@keyframes jellint-star-twinkle {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+@keyframes jellint-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .jellint-atmosphere {
   background-image:
     radial-gradient(
@@ -284,6 +317,8 @@
       color-mix(in oklch, var(--chart-2) 11%, transparent) 0%,
       transparent 72%
     );
+  animation: jellint-nebula-breathe 14s ease-in-out infinite;
+  will-change: transform, opacity;
 }
 
 .jellint-starfield {
@@ -295,6 +330,19 @@
     radial-gradient(1px 1px at 69% 28%, color-mix(in oklch, var(--foreground) 30%, transparent) 50%, transparent 100%),
     radial-gradient(1.2px 1.2px at 82% 54%, color-mix(in oklch, var(--foreground) 25%, transparent) 50%, transparent 100%),
     radial-gradient(1px 1px at 91% 22%, color-mix(in oklch, var(--foreground) 32%, transparent) 50%, transparent 100%);
+  animation: jellint-star-twinkle 8s ease-in-out infinite;
+}
+
+.jellint-fade-up {
+  animation: jellint-fade-up 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jellint-atmosphere,
+  .jellint-starfield,
+  .jellint-fade-up {
+    animation: none;
+  }
 }
 
 @layer base {

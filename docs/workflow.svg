@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="Jellint Autonomous Media Pipeline">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b101b"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <radialGradient id="nebula" cx="50%" cy="0%" r="75%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#6366f1" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0b101b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#172033" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#111827" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="flowLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Canvas & Atmospheric Glow -->
+  <rect width="1120" height="340" rx="20" fill="url(#bg)"/>
+  <rect width="1120" height="340" rx="20" fill="url(#nebula)">
+    <animate attributeName="opacity" values="0.78;1;0.78" dur="7s" repeatCount="indefinite"/>
+  </rect>
+  <rect x="0.75" y="0.75" width="1118.5" height="338.5" rx="19.5" fill="none" stroke="#334155" stroke-opacity="0.55" stroke-width="1.5"/>
+
+  <!-- Subtle Twinkling Stars -->
+  <g fill="#e2e8f0">
+    <circle cx="92" cy="36" r="1.2"><animate attributeName="opacity" values="0.2;0.85;0.2" dur="4.2s" repeatCount="indefinite"/></circle>
+    <circle cx="245" cy="24" r="1.0"><animate attributeName="opacity" values="0.7;0.15;0.7" dur="5.1s" repeatCount="indefinite"/></circle>
+    <circle cx="430" cy="40" r="1.4" fill="#38bdf8"><animate attributeName="opacity" values="0.3;0.95;0.3" dur="3.8s" repeatCount="indefinite"/></circle>
+    <circle cx="670" cy="26" r="1.1"><animate attributeName="opacity" values="0.25;0.8;0.25" dur="4.9s" repeatCount="indefinite"/></circle>
+    <circle cx="885" cy="38" r="1.3" fill="#818cf8"><animate attributeName="opacity" values="0.8;0.2;0.8" dur="4.4s" repeatCount="indefinite"/></circle>
+    <circle cx="1040" cy="28" r="1.1"><animate attributeName="opacity" values="0.2;0.75;0.2" dur="5.6s" repeatCount="indefinite"/></circle>
+  </g>
+
+  <!-- Header -->
+  <text x="40" y="46" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" letter-spacing="0.4">Jellint 全自动影视与字幕闭环</text>
+  <text x="40" y="68" fill="#94a3b8" font-family="ui-sans-serif, system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12">Rust (Axum + Tokio + SQLite) 单进程服务 · 发现 → 推种 → 硬链整理 → 多语字幕与声学验轴 → Jellyfin</text>
+
+  <!-- Live Status Pill -->
+  <g transform="translate(918, 28)">
+    <rect width="162" height="28" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+    <circle cx="16" cy="14" r="4" fill="#34d399" filter="url(#glow)">
+      <animate attributeName="opacity" values="0.45;1;0.45" dur="2s" repeatCount="indefinite"/>
+    </circle>
+    <text x="28" y="18" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">AUTOPILOT ACTIVE</text>
+  </g>
+
+  <!-- Main Flow Rail -->
+  <path id="mainRail" d="M 135 162 L 985 162" fill="none" stroke="url(#flowLine)" stroke-width="2.5" stroke-opacity="0.45" stroke-dasharray="6 6">
+    <animate attributeName="stroke-dashoffset" from="24" to="0" dur="1.4s" repeatCount="indefinite"/>
+  </path>
+
+  <!-- Animated Signal Pulses along Main Rail -->
+  <circle r="4.5" fill="#38bdf8" filter="url(#glow)">
+    <animateMotion dur="4.2s" repeatCount="indefinite" path="M 135 162 L 985 162"/>
+  </circle>
+  <circle r="3.5" fill="#34d399" filter="url(#glow)">
+    <animateMotion dur="4.2s" begin="2.1s" repeatCount="indefinite" path="M 135 162 L 985 162"/>
+  </circle>
+
+  <!-- Stage 1: Discover & Request -->
+  <g transform="translate(40, 102)">
+    <rect width="186" height="122" rx="16" fill="url(#cardBg)" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="14" y="14" width="26" height="26" rx="8" fill="#38bdf8" fill-opacity="0.16"/>
+    <text x="27" y="31" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="12" font-weight="700">01</text>
+    <text x="48" y="31" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">发现与求片</text>
+    <text x="14" y="58" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• TMDB 趋势/筛选/推荐墙</text>
+    <text x="14" y="77" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 演员/导演联动检索</text>
+    <text x="14" y="96" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 标记已入库，一键求片</text>
+    <text x="14" y="112" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="10">需配置: TMDB Key</text>
+  </g>
+
+  <!-- Stage 2: Search & Download -->
+  <g transform="translate(254, 102)">
+    <rect width="186" height="122" rx="16" fill="url(#cardBg)" stroke="#60a5fa" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="14" y="14" width="26" height="26" rx="8" fill="#60a5fa" fill-opacity="0.16"/>
+    <text x="27" y="31" text-anchor="middle" fill="#60a5fa" font-family="ui-monospace, monospace" font-size="12" font-weight="700">02</text>
+    <text x="48" y="31" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">择优搜种推种</text>
+    <text x="14" y="58" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• Torznab / 番剧 RSS 并发</text>
+    <text x="14" y="77" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 代码打分 + 灰区 LLM 审核</text>
+    <text x="14" y="96" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 自动推送 Transmission</text>
+    <text x="14" y="112" fill="#60a5fa" font-family="ui-monospace, monospace" font-size="10">按需: Prowlarr + TR</text>
+  </g>
+
+  <!-- Stage 3: Hardlink & Identity Audit -->
+  <g transform="translate(468, 102)">
+    <rect width="186" height="122" rx="16" fill="url(#cardBg)" stroke="#818cf8" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="14" y="14" width="26" height="26" rx="8" fill="#818cf8" fill-opacity="0.16"/>
+    <text x="27" y="31" text-anchor="middle" fill="#818cf8" font-family="ui-monospace, monospace" font-size="12" font-weight="700">03</text>
+    <text x="48" y="31" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">整理与身份体检</text>
+    <text x="14" y="58" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 零占用硬链接不伤保种</text>
+    <text x="14" y="77" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 错片/错季体检 + NFO 锁</text>
+    <text x="14" y="96" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 自定义模板 &amp; 剧集分季</text>
+    <text x="14" y="112" fill="#a5b4fc" font-family="ui-monospace, monospace" font-size="10">需配置: 路径映射</text>
+  </g>
+
+  <!-- Stage 4: Subtitles + Timing + LLM -->
+  <g transform="translate(682, 102)">
+    <rect width="186" height="122" rx="16" fill="url(#cardBg)" stroke="#c084fc" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="14" y="14" width="26" height="26" rx="8" fill="#c084fc" fill-opacity="0.16"/>
+    <text x="27" y="31" text-anchor="middle" fill="#c084fc" font-family="ui-monospace, monospace" font-size="12" font-weight="700">04</text>
+    <text x="48" y="31" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">字幕验轴与翻译</text>
+    <text x="14" y="58" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 7 源多语检索 (5 源免 Key)</text>
+    <text x="14" y="77" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• FFT 离线验轴 + 错轴黑名单</text>
+    <text x="14" y="96" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 内封/英字 LLM 双语 ASS</text>
+    <text x="14" y="112" fill="#d8b4fe" font-family="ui-monospace, monospace" font-size="10">内置可用 · 可选 LLM</text>
+  </g>
+
+  <!-- Stage 5: Jellyfin Sync -->
+  <g transform="translate(896, 102)">
+    <rect width="184" height="122" rx="16" fill="url(#cardBg)" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="14" y="14" width="26" height="26" rx="8" fill="#34d399" fill-opacity="0.16"/>
+    <text x="27" y="31" text-anchor="middle" fill="#34d399" font-family="ui-monospace, monospace" font-size="12" font-weight="700">05</text>
+    <text x="48" y="31" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">Jellyfin 联动</text>
+    <text x="14" y="58" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 增量同步已有媒体库</text>
+    <text x="14" y="77" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 整理/补字幕后自动刷新</text>
+    <text x="14" y="96" fill="#94a3b8" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="11.5">• 实时仪表盘与任务流监控</text>
+    <text x="14" y="112" fill="#34d399" font-family="ui-monospace, monospace" font-size="10">需配置: Jellyfin Key</text>
+  </g>
+
+  <!-- Feedback Loop Arc (Autopilot) -->
+  <path d="M 988 224 C 988 286, 132 286, 132 224" fill="none" stroke="#38bdf8" stroke-opacity="0.32" stroke-width="1.8" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="0" to="22" dur="1.8s" repeatCount="indefinite"/>
+  </path>
+  <circle r="3.5" fill="#818cf8" filter="url(#glow)">
+    <animateMotion dur="6s" repeatCount="indefinite" path="M 988 224 C 988 286, 132 286, 132 224"/>
+  </circle>
+
+  <!-- Bottom Runtime Capsule -->
+  <g transform="translate(260, 268)">
+    <rect width="600" height="44" rx="22" fill="#0f172a" stroke="#1e293b" stroke-width="1.2"/>
+    <circle cx="24" cy="22" r="4" fill="#38bdf8">
+      <animate attributeName="r" values="3.2;5;3.2" dur="2.4s" repeatCount="indefinite"/>
+    </circle>
+    <text x="38" y="26" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, 'PingFang SC', sans-serif" font-size="12">后台 Autopilot 定时巡检：同步 Jellyfin → 轮询下载入库 → 清理垃圾字幕 → 轮询补中字 → LLM 兜底</text>
+  </g>
+</svg>

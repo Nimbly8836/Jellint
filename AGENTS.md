@@ -4,7 +4,7 @@ This document defines the mandatory visual design system, component architecture
 
 ---
 
-## 1. Visual Design System (BookOrbit-inspired OKLch Architecture)
+## 1. Visual Design System (Single-Hue OKLch Atmospheric Architecture)
 
 ### 1.1 Single-Hue OKLch Design Tokens Only
 - **Single source of truth**: Every color lives in `frontend/src/index.css` as OKLch CSS variables driven by `--tint-h` and `--tint-c`:
