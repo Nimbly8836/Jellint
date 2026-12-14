@@ -267,6 +267,7 @@ export interface MediaItem {
   year: number | null
   overview: string | null
   poster_path: string | null
+  backdrop_path?: string | null
   is_anime: boolean
   monitored: boolean
   status: string
@@ -1041,7 +1042,7 @@ export interface IdentityAuditIssue {
   current_year: number | null
   current_tmdb_id: number
   library_path: string
-  issue_kind: "wrong_title" | "episode_count_mismatch" | "wrong_season_at_root" | string
+  issue_kind: "wrong_title" | "wrong_adaptation" | "episode_count_mismatch" | "wrong_season_at_root" | "franchise_pack" | string
   confidence: "high" | "medium" | string
   reason: string
   evidence_files: string[]
@@ -1154,12 +1155,20 @@ export function tmdbProfileUrl(path: string | null | undefined): string | null {
   return `https://image.tmdb.org/t/p/w185${path}`
 }
 
-export function mediaPosterUrl(mediaId: number): string {
-  return `/api/media/${mediaId}/image/poster`
+export function mediaPosterUrl(
+  mediaId: number,
+  cacheKey?: string | number | null
+): string {
+  const v = cacheKey != null && String(cacheKey).trim() ? `?v=${encodeURIComponent(String(cacheKey))}` : ""
+  return `/api/media/${mediaId}/image/poster${v}`
 }
 
-export function mediaBackdropUrl(mediaId: number): string {
-  return `/api/media/${mediaId}/image/backdrop`
+export function mediaBackdropUrl(
+  mediaId: number,
+  cacheKey?: string | number | null
+): string {
+  const v = cacheKey != null && String(cacheKey).trim() ? `?v=${encodeURIComponent(String(cacheKey))}` : ""
+  return `/api/media/${mediaId}/image/backdrop${v}`
 }
 
 export function jellyfinPlayUrl(

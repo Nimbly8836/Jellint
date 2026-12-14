@@ -49,11 +49,13 @@ export function MediaPosterImage({
   media,
   className = "h-full w-full object-cover",
 }: {
-  media: Pick<MediaItem, "id" | "title" | "media_type" | "poster_path">
+  media: Pick<MediaItem, "id" | "title" | "media_type" | "poster_path"> & {
+    tmdb_id?: number
+  }
   className?: string
 }) {
   const [stage, setStage] = useState<0 | 1 | 2>(0)
-  const localUrl = mediaPosterUrl(media.id)
+  const localUrl = mediaPosterUrl(media.id, media.tmdb_id ?? media.poster_path)
   const tmdbUrl = tmdbPosterUrl(media.poster_path)
   const src = stage === 0 ? localUrl : stage === 1 && tmdbUrl ? tmdbUrl : null
 
@@ -157,7 +159,8 @@ export function SeerrMediaDetailDialog({
     : null
 
   const backdropSrc = media
-    ? tmdbBackdropUrl(summary?.backdrop_path) ?? mediaBackdropUrl(media.id)
+    ? tmdbBackdropUrl(summary?.backdrop_path) ??
+      mediaBackdropUrl(media.id, media.tmdb_id ?? media.backdrop_path)
     : null
 
   const detailYear = summary?.release_date?.slice(0, 4)

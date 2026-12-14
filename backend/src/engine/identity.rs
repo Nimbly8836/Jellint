@@ -874,6 +874,218 @@ pub fn write_tvshow_nfo(
     Ok(nfo_path)
 }
 
+fn re_filename_year() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:^|[^0-9])((?:19[5-9]\d|20[0-3]\d))(?:[^0-9]|$)").unwrap())
+}
+
+fn re_folder_tmdbid() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)[\[\{]tmdb(?:id)?[-=:](\d+)[\]\}]").unwrap())
+}
+
+/// Extracts a `[tmdbid-12345]` / `{tmdb-12345}` ID embedded in a library folder path.
+pub fn extract_folder_tmdbid(path: &str) -> Option<i64> {
+    re_folder_tmdbid()
+        .captures(path)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+}
+
+/// Returns `true` for tiny (< 3 MB) promotional/spam video files embedded by pirate repackers
+/// (e.g. `【更多高清剧集下载请访问 www.BTHDTV.com】.mkv`).
+pub fn is_ad_spam_video(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let looks_ad = name.contains("www.")
+        || name.contains("更多高清")
+        || name.contains("更多剧集")
+        || name.contains("更多电视剧")
+        || name.contains("下载请访问")
+        || name.contains("关注公众号")
+        || name.contains("bthdtv");
+    if !looks_ad {
+        return false;
+    }
+    std::fs::metadata(path)
+        .map(|m| m.len() < 5 * 1024 * 1024)
+        .unwrap_or(false)
+}
+
+/// Extracts the consensus 4-digit release year (`1950..=2035`) from episode filenames when
+/// at least 50% of files (minimum 2) agree.
+pub fn extract_dominant_filename_year(rel_paths: &[String]) -> Option<i32> {
+    if rel_paths.len() < 2 {
+        return None;
+    }
+    let mut counts: HashMap<i32, usize> = HashMap::new();
+    for rel in rel_paths {
+        let basename = rel.rsplit('/').next().unwrap_or(rel);
+        for cap in re_filename_year().captures_iter(basename) {
+            if let Some(m) = cap.get(1) {
+                if let Ok(y) = m.as_str().parse::<i32>() {
+                    *counts.entry(y).or_insert(0) += 1;
+                    break;
+                }
+            }
+        }
+    }
+    let (best_year, best_cnt) = counts.into_iter().max_by_key(|(_, c)| *c)?;
+    if best_cnt >= 2 && best_cnt * 2 >= rel_paths.len() {
+        Some(best_year)
+    } else {
+        None
+    }
+}
+
+/// Infers whether a TV folder is expected to be Anime (`Some(true)`) or Live-Action (`Some(false)`)
+/// from its library root folder (`/Anime/` vs `/Show/`/`/Drama/`/`/TV/`).
+pub fn infer_library_anime_hint(library_path: &str, rel_paths: &[String]) -> Option<bool> {
+    let norm = library_path.replace('\\', "/").to_lowercase();
+    if norm.contains("/anime/") || norm.ends_with("/anime") {
+        return Some(true);
+    }
+    if norm.contains("/show/")
+        || norm.contains("/shows/")
+        || norm.contains("/drama/")
+        || norm.contains("/dramas/")
+        || norm.contains("/tv/")
+    {
+        // Even inside `/Show/`, check if filenames are unmistakably fansub anime (`[字幕组]`/`[BDRip]` + `話`)
+        let anime_fansub_hits = rel_paths
+            .iter()
+            .filter(|r| {
+                let lower = r.to_lowercase();
+                (lower.contains("字幕组") || lower.contains("字幕社") || lower.contains("話"))
+                    && !lower.contains("nowplayer")
+            })
+            .count();
+        if rel_paths.len() >= 2 && anime_fansub_hits * 2 >= rel_paths.len() {
+            return None;
+        }
+        return Some(false);
+    }
+    None
+}
+
+/// Scores a TMDB TV candidate against local directory evidence (title relevance, exact/near year,
+/// exact/near episode count, and live-action vs anime library consistency).
+pub fn score_identity_tmdb_candidate(
+    title_relevance: i32,
+    cand_year: Option<i32>,
+    cand_episodes: i64,
+    cand_is_anime: bool,
+    local_year: Option<i32>,
+    local_episodes: usize,
+    expected_anime: Option<bool>,
+) -> i32 {
+    let mut score = title_relevance;
+
+    if let (Some(cy), Some(ly)) = (cand_year, local_year) {
+        let diff = (cy - ly).abs();
+        if diff == 0 {
+            score += 40;
+        } else if diff == 1 {
+            score += 8;
+        } else {
+            score -= 15;
+        }
+    }
+
+    let le = local_episodes as i64;
+    if cand_episodes > 0 && le > 0 {
+        if cand_episodes == le {
+            score += 35;
+        } else if cand_episodes >= le && cand_episodes <= le + 2 {
+            score += 20;
+        } else if cand_episodes > le + 2 {
+            score += 8;
+        } else if cand_episodes * 3 < le * 2 {
+            score -= 25;
+        }
+    }
+
+    if let Some(exp) = expected_anime {
+        if cand_is_anime == exp {
+            score += 25;
+        } else {
+            score -= 25;
+        }
+    }
+
+    score
+}
+
+/// Purges stale artwork (`poster.*`, `fanart.*`, `banner.*`, `*-thumb.*`) and stale `.nfo` files
+/// from a re-bound TV directory (and season subdirs) before writing fresh metadata, so neither
+/// Jellyfin nor Jellint ever serves the old mis-scraped show's images or episode synopses.
+/// Never touches video or subtitle files.
+pub fn purge_stale_identity_sidecars(series_dir: &Path) -> usize {
+    if !series_dir.is_dir() {
+        return 0;
+    }
+    let mut removed = 0usize;
+    let mut stack = vec![series_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            let is_stale_nfo = name.ends_with(".nfo");
+            let is_stale_art = matches!(
+                name.as_str(),
+                "poster.jpg"
+                    | "poster.jpeg"
+                    | "poster.png"
+                    | "poster.webp"
+                    | "folder.jpg"
+                    | "folder.jpeg"
+                    | "folder.png"
+                    | "fanart.jpg"
+                    | "fanart.jpeg"
+                    | "fanart.png"
+                    | "backdrop.jpg"
+                    | "backdrop.jpeg"
+                    | "backdrop.png"
+                    | "banner.jpg"
+                    | "banner.jpeg"
+                    | "banner.png"
+                    | "landscape.jpg"
+                    | "landscape.png"
+                    | "clearlogo.png"
+                    | "logo.png"
+            ) || name.ends_with("-thumb.jpg")
+                || name.ends_with("-thumb.jpeg")
+                || name.ends_with("-thumb.png")
+                || (name.starts_with("season") && (name.ends_with("-poster.jpg") || name.ends_with("-poster.png")));
+
+            if is_stale_nfo || is_stale_art || is_ad_spam_video(&p) {
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 /// Safely moves root-level episode videos and their matching sidecar subtitles into
 /// `Season {season_number:02}/` without overwriting any existing files or touching subdirectories.
 pub fn move_root_episodes_to_season_dir(
@@ -1200,6 +1412,51 @@ mod tests {
         assert!(out_tv.join("Season01/SAC_01.mkv").is_file());
         assert!(out_tv.join("Season01/SAC_01.chi.srt").is_file());
         assert!(out_ex.join("Season_1920/CM1.mkv").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_live_action_hakozume_2021_over_anime_2022_and_purges_stale_sidecars() {
+        let rels: Vec<String> = (1..=9)
+            .map(|e| format!("Hakozume.E{e:02}.2021.NowPlayer.WEB-DL.1080p.H264.AAC-Xiaomi.mkv"))
+            .collect();
+        let lib_path = "/mnt/NAS/media/Show/Moonshine(2021)[tmdbid-129889]";
+
+        assert_eq!(extract_dominant_filename_year(&rels), Some(2021));
+        assert_eq!(infer_library_anime_hint(lib_path, &rels), Some(false));
+        assert_eq!(extract_folder_tmdbid(lib_path), Some(129889));
+
+        // Live-action J-drama (2021, 9 eps, non-anime) vs Anime adaptation (2022, 13 eps, anime)
+        let live_score = score_identity_tmdb_candidate(90, Some(2021), 9, false, Some(2021), 9, Some(false));
+        let anime_score = score_identity_tmdb_candidate(90, Some(2022), 13, true, Some(2021), 9, Some(false));
+        assert!(
+            live_score >= anime_score + 60,
+            "expected live-action ({live_score}) to decisively beat anime ({anime_score})"
+        );
+
+        let root = std::env::temp_dir().join(format!("jellint_purge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Hakozume.E01.2021.mkv"), b"video").unwrap();
+        std::fs::write(root.join("Hakozume.E01.2021.chi.srt"), b"sub").unwrap();
+        std::fs::write(root.join("poster.jpg"), b"stale moonshine poster").unwrap();
+        std::fs::write(root.join("fanart.jpg"), b"stale moonshine fanart").unwrap();
+        std::fs::write(root.join("banner.jpg"), b"stale moonshine banner").unwrap();
+        std::fs::write(root.join("Hakozume.E01.2021.nfo"), b"<episodedetails/>").unwrap();
+        std::fs::write(root.join("Hakozume.E01.2021-thumb.jpg"), b"thumb").unwrap();
+        std::fs::write(
+            root.join("【更多高清剧集下载请访问 www.BTHDTV.com】.mkv"),
+            b"ad",
+        )
+        .unwrap();
+
+        let removed = purge_stale_identity_sidecars(&root);
+        assert_eq!(removed, 6);
+        assert!(root.join("Hakozume.E01.2021.mkv").is_file());
+        assert!(root.join("Hakozume.E01.2021.chi.srt").is_file());
+        assert!(!root.join("poster.jpg").exists());
+        assert!(!root.join("Hakozume.E01.2021.nfo").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

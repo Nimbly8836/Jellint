@@ -3730,11 +3730,13 @@ export function LibraryPage() {
                       const kindLabel =
                         issue.issue_kind === "wrong_title"
                           ? "疑似刮错片"
-                          : issue.issue_kind === "episode_count_mismatch"
-                            ? "同名旧版集数溢出"
-                            : issue.issue_kind === "franchise_pack"
-                              ? "系列合集包 / 畸形分季"
-                              : "根目录错季"
+                          : issue.issue_kind === "wrong_adaptation"
+                            ? "真人/动画版本错配"
+                            : issue.issue_kind === "episode_count_mismatch"
+                              ? "同名旧版集数溢出"
+                              : issue.issue_kind === "franchise_pack"
+                                ? "系列合集包 / 畸形分季"
+                                : "根目录错季"
                       const canApply =
                         (issue.suggested_action === "rebind_tmdb" &&
                           issue.suggested_tmdb_id !== null) ||

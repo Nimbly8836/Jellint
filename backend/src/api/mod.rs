@@ -32,9 +32,11 @@ use crate::engine::collection::{
 use crate::engine::identity::{
     archive_abnormal_season_dirs, detect_episode_title_language,
     detect_franchise_collection_or_abnormal_seasons, execute_franchise_pack_split,
-    extract_dominant_filename_title, is_title_strongly_mismatched,
-    move_root_episodes_to_season_dir, root_episodes_without_explicit_season,
-    scan_franchise_pack_subworks, score_root_episodes_against_season, write_tvshow_nfo,
+    extract_dominant_filename_title, extract_dominant_filename_year, extract_folder_tmdbid,
+    infer_library_anime_hint, is_ad_spam_video, is_title_strongly_mismatched,
+    move_root_episodes_to_season_dir, purge_stale_identity_sidecars,
+    root_episodes_without_explicit_season, scan_franchise_pack_subworks,
+    score_identity_tmdb_candidate, score_root_episodes_against_season, write_tvshow_nfo,
     IdentityAuditIssue, IdentityAuditReport, SplitPackExecuteResponse, SplitPackPlanItem,
     SplitPackPreviewResponse,
 };
@@ -10540,6 +10542,7 @@ async fn audit_single_tv_identity(
     let rel_paths: Vec<String> = tokio::task::spawn_blocking(move || {
         collect_all_videos(&dir_scan)
             .into_iter()
+            .filter(|p| !is_ad_spam_video(p))
             .filter_map(|p| {
                 let rel = p
                     .strip_prefix(&dir_scan)
@@ -10631,97 +10634,103 @@ async fn audit_single_tv_identity(
     }
 
     let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+    let local_year = extract_dominant_filename_year(&rel_paths);
+    let anime_hint = infer_library_anime_hint(raw_path, &rel_paths);
+    let dom_title_opt = extract_dominant_filename_title(&rel_paths);
 
     // 1. Check dominant filename title vs scraped title (`wrong_title`)
-    if let Some((dom_title, matched_cnt, total_cnt)) = extract_dominant_filename_title(&rel_paths) {
-        if is_title_strongly_mismatched(&dom_title, &media.title, media.original_title.as_deref()) {
+    if let Some((ref dom_title, matched_cnt, total_cnt)) = dom_title_opt {
+        if is_title_strongly_mismatched(dom_title, &media.title, media.original_title.as_deref()) {
             let mut sug_id = None;
             let mut sug_title = None;
             let mut sug_orig = None;
             let mut sug_year = None;
             let mut sug_eps = None;
 
-            if let Ok(hits) = tmdb.search_tv(&dom_title).await {
-                // If TMDB's top 3 results for the filename title include the CURRENT tmdb_id,
-                // then the filename is simply an English/Romaji alias of the SAME show (e.g. ODDTAXI / Chainsmoker Cat).
-                if hits.iter().take(3).any(|h| h.tmdb_id == media.tmdb_id) {
-                    return None;
-                }
-                // Inspect top 4 TMDB TV hits and prefer one that fits local episode count
-                let mut best_cand: Option<(i32, TmdbDetail)> = None;
-                for h in hits.into_iter().take(4) {
-                    if h.tmdb_id == media.tmdb_id {
-                        continue;
-                    }
-                    if let Ok(det) = tmdb.detail("tv", h.tmdb_id).await {
-                        let eps = det.number_of_episodes.unwrap_or(0);
-                        // Skip 1-episode mini-spinoffs when local directory has a full season
-                        if local_ep_count >= 4 && eps > 0 && eps < (local_ep_count as i64 / 2) {
+            if let Ok(hits) = tmdb.search_tv(dom_title).await {
+                // If TMDB's top 3 results include the CURRENT tmdb_id, the filename is an alias
+                // of the same IP — don't trigger `wrong_title` (let Check 2b check anime vs live-action!).
+                let current_in_top3 = hits.iter().take(3).any(|h| h.tmdb_id == media.tmdb_id);
+                if !current_in_top3 {
+                    let mut best_cand: Option<(i32, TmdbDetail)> = None;
+                    for h in hits.into_iter().take(6) {
+                        if h.tmdb_id == media.tmdb_id {
                             continue;
                         }
-                        let rel_score = score_title_relevance(&det.summary.title, &dom_title)
-                            .max(
-                                det.summary
-                                    .original_title
-                                    .as_deref()
-                                    .map(|o| score_title_relevance(o, &dom_title))
-                                    .unwrap_or(0),
+                        if let Ok(det) = tmdb.detail("tv", h.tmdb_id).await {
+                            let eps = det.number_of_episodes.unwrap_or(0);
+                            if local_ep_count >= 4 && eps > 0 && eps < (local_ep_count as i64 / 2) {
+                                continue;
+                            }
+                            let rel_score = score_title_relevance(&det.summary.title, dom_title)
+                                .max(
+                                    det.summary
+                                        .original_title
+                                        .as_deref()
+                                        .map(|o| score_title_relevance(o, dom_title))
+                                        .unwrap_or(0),
+                                );
+                            let cand_year = det
+                                .summary
+                                .release_date
+                                .as_deref()
+                                .and_then(|d| d.get(0..4))
+                                .and_then(|y| y.parse::<i32>().ok());
+                            let total_s = score_identity_tmdb_candidate(
+                                rel_score,
+                                cand_year,
+                                eps,
+                                det.summary.is_anime,
+                                local_year,
+                                local_ep_count,
+                                anime_hint,
                             );
-                        let fit_bonus = if eps >= local_ep_count as i64 { 20 } else { 0 };
-                        let total_s = rel_score + fit_bonus;
-                        if best_cand.as_ref().is_none_or(|(bs, _)| total_s > *bs) {
-                            best_cand = Some((total_s, det));
+                            if best_cand.as_ref().is_none_or(|(bs, _)| total_s > *bs) {
+                                best_cand = Some((total_s, det));
+                            }
                         }
                     }
-                }
-                if let Some((_, det)) = best_cand {
-                    sug_id = Some(det.summary.tmdb_id);
-                    sug_title = Some(det.summary.title.clone());
-                    sug_orig = det.summary.original_title.clone();
-                    sug_year = det
-                        .summary
-                        .release_date
-                        .as_deref()
-                        .and_then(|d| d.get(0..4))
-                        .and_then(|y| y.parse::<i32>().ok());
-                    sug_eps = det.number_of_episodes;
+                    if let Some((_, det)) = best_cand {
+                        sug_id = Some(det.summary.tmdb_id);
+                        sug_title = Some(det.summary.title.clone());
+                        sug_orig = det.summary.original_title.clone();
+                        sug_year = det
+                            .summary
+                            .release_date
+                            .as_deref()
+                            .and_then(|d| d.get(0..4))
+                            .and_then(|y| y.parse::<i32>().ok());
+                        sug_eps = det.number_of_episodes;
+                    }
                 }
             }
 
-            // Skip unresolvable fansub Romaji nicknames (e.g. `You-Zitsu`, `Spy Kyoushitsu`) when
-            // TMDB found no credible alternative TV show.
-            if sug_id.is_none() {
-                return None;
+            if sug_id.is_some() {
+                return Some(IdentityAuditIssue {
+                    media_id: media.id,
+                    current_title: media.title.clone(),
+                    current_original_title: media.original_title.clone(),
+                    current_year: media.year,
+                    current_tmdb_id: media.tmdb_id,
+                    library_path: raw_path.to_string(),
+                    issue_kind: "wrong_title".to_string(),
+                    confidence: "high".to_string(),
+                    reason: format!(
+                        "目录内 {matched_cnt}/{total_cnt} 个文件指向《{dom_title}》，与当前刮削片名《{}》严重不符",
+                        media.title
+                    ),
+                    evidence_files,
+                    local_episode_count: local_ep_count,
+                    tmdb_episode_count: None,
+                    suggested_action: "rebind_tmdb".to_string(),
+                    suggested_tmdb_id: sug_id,
+                    suggested_title: sug_title,
+                    suggested_original_title: sug_orig,
+                    suggested_year: sug_year,
+                    suggested_tmdb_episodes: sug_eps,
+                    suggested_season: None,
+                });
             }
-
-            return Some(IdentityAuditIssue {
-                media_id: media.id,
-                current_title: media.title.clone(),
-                current_original_title: media.original_title.clone(),
-                current_year: media.year,
-                current_tmdb_id: media.tmdb_id,
-                library_path: raw_path.to_string(),
-                issue_kind: "wrong_title".to_string(),
-                confidence: if sug_id.is_some() {
-                    "high".to_string()
-                } else {
-                    "medium".to_string()
-                },
-                reason: format!(
-                    "目录内 {matched_cnt}/{total_cnt} 个文件指向《{dom_title}》，与当前刮削片名《{}》严重不符",
-                    media.title
-                ),
-                evidence_files,
-                local_episode_count: local_ep_count,
-                tmdb_episode_count: None,
-                suggested_action: "rebind_tmdb".to_string(),
-                suggested_tmdb_id: sug_id,
-                suggested_title: sug_title,
-                suggested_original_title: sug_orig,
-                suggested_year: sug_year,
-                suggested_tmdb_episodes: sug_eps,
-                suggested_season: None,
-            });
         }
     }
 
@@ -10801,6 +10810,137 @@ async fn audit_single_tv_identity(
                 reason: format!(
                     "本地共有 {local_ep_count} 集（最高第 {local_max_season} 季），但当前 TMDB #{} 仅 {tmdb_eps} 集 / {tmdb_seasons} 季，疑似刮错同名旧版",
                     media.tmdb_id
+                ),
+                evidence_files,
+                local_episode_count: local_ep_count,
+                tmdb_episode_count: Some(tmdb_eps),
+                suggested_action: "rebind_tmdb".to_string(),
+                suggested_tmdb_id: Some(cand.summary.tmdb_id),
+                suggested_title: Some(cand.summary.title.clone()),
+                suggested_original_title: cand.summary.original_title.clone(),
+                suggested_year: sug_year,
+                suggested_tmdb_episodes: cand.number_of_episodes,
+                suggested_season: None,
+            });
+        }
+    }
+
+    // 2b. Check Live-Action vs Anime adaptation mismatch (`wrong_adaptation`, e.g. Hakozume 2021 J-drama vs 2022 anime)
+    let cur_year = detail
+        .summary
+        .release_date
+        .as_deref()
+        .and_then(|d| d.get(0..4))
+        .and_then(|y| y.parse::<i32>().ok());
+    let cur_is_anime = detail.summary.is_anime;
+    let anime_conflict = anime_hint.is_some_and(|exp| exp != cur_is_anime);
+    let year_and_ep_conflict = local_year.is_some()
+        && cur_year.is_some()
+        && local_year != cur_year
+        && tmdb_eps > 0
+        && tmdb_eps != local_ep_count as i64;
+    if anime_conflict || year_and_ep_conflict {
+        let query_name = dom_title_opt
+            .as_ref()
+            .map(|(t, _, _)| t.clone())
+            .unwrap_or_else(|| {
+                strip_year_from_title_for_search(
+                    media
+                        .original_title
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&media.title),
+                )
+            });
+        let cur_rel = score_title_relevance(&detail.summary.title, &query_name).max(
+            detail
+                .summary
+                .original_title
+                .as_deref()
+                .map(|o| score_title_relevance(o, &query_name))
+                .unwrap_or(0),
+        );
+        let cur_score = score_identity_tmdb_candidate(
+            cur_rel,
+            cur_year,
+            tmdb_eps,
+            cur_is_anime,
+            local_year,
+            local_ep_count,
+            anime_hint,
+        );
+
+        let local_max_ep = local_ep_keys.iter().map(|(_, e)| *e as i64).max().unwrap_or(0);
+        let mut best_alt: Option<(i32, TmdbDetail)> = None;
+        if let Ok(hits) = tmdb.search_tv(&query_name).await {
+            for h in hits.into_iter().take(6) {
+                if h.tmdb_id == media.tmdb_id {
+                    continue;
+                }
+                if let Ok(cand) = tmdb.detail("tv", h.tmdb_id).await {
+                    let c_eps = cand.number_of_episodes.unwrap_or(0);
+                    // Reject candidates whose total episode count cannot even hold our highest local episode number
+                    // (e.g. local has S01E07..E11 anime eps -> max_ep=11 > 8-ep live-action drama).
+                    if local_max_ep > 0 && c_eps > 0 && c_eps < local_max_ep {
+                        continue;
+                    }
+                    let c_year = cand
+                        .summary
+                        .release_date
+                        .as_deref()
+                        .and_then(|d| d.get(0..4))
+                        .and_then(|y| y.parse::<i32>().ok());
+                    let c_rel = score_title_relevance(&cand.summary.title, &query_name).max(
+                        cand.summary
+                            .original_title
+                            .as_deref()
+                            .map(|o| score_title_relevance(o, &query_name))
+                            .unwrap_or(0),
+                    );
+                    let c_score = score_identity_tmdb_candidate(
+                        c_rel,
+                        c_year,
+                        c_eps,
+                        cand.summary.is_anime,
+                        local_year,
+                        local_ep_count,
+                        anime_hint,
+                    );
+                    if c_score >= cur_score + 35
+                        && best_alt.as_ref().is_none_or(|(bs, _)| c_score > *bs)
+                    {
+                        best_alt = Some((c_score, cand));
+                    }
+                }
+            }
+        }
+
+        if let Some((_, cand)) = best_alt {
+            let sug_year = cand
+                .summary
+                .release_date
+                .as_deref()
+                .and_then(|d| d.get(0..4))
+                .and_then(|y| y.parse::<i32>().ok());
+            let cur_kind = if cur_is_anime { "动画版" } else { "真人版" };
+            let alt_kind = if cand.summary.is_anime { "动画版" } else { "真人版" };
+            let year_note = local_year
+                .map(|y| format!("{y} 年"))
+                .unwrap_or_else(|| "本地".into());
+            return Some(IdentityAuditIssue {
+                media_id: media.id,
+                current_title: media.title.clone(),
+                current_original_title: media.original_title.clone(),
+                current_year: media.year,
+                current_tmdb_id: media.tmdb_id,
+                library_path: raw_path.to_string(),
+                issue_kind: "wrong_adaptation".to_string(),
+                confidence: "high".to_string(),
+                reason: format!(
+                    "当前误绑定为{cur_kind}《{}》（{} · {tmdb_eps} 集），但本地目录特征为 {year_note} {local_ep_count} 集，高度匹配{alt_kind}《{}》",
+                    media.title,
+                    cur_year.map(|y| y.to_string()).unwrap_or_else(|| "未知年份".into()),
+                    cand.summary.title
                 ),
                 evidence_files,
                 local_episode_count: local_ep_count,
@@ -10981,9 +11121,65 @@ async fn fix_library_identity(
                 )));
             }
 
+            // 1. Purge stale artwork (poster.jpg / fanart.jpg / banner.jpg / *-thumb.jpg), stale
+            //    episode .nfo files, and tiny ad-spam videos before writing new metadata.
+            let mut active_local_dir = local_path.clone();
+            let mut active_raw_path = raw_path.to_string();
+            let mut folder_renamed = false;
+            if active_local_dir.is_dir() {
+                let purge_dir = active_local_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || purge_stale_identity_sidecars(&purge_dir))
+                    .await;
+
+                // 2. Rename stale directory if its `[tmdbid-OLD]` tag disagrees with target_tmdb_id
+                //    (Jellyfin gives `[tmdbid-OLD]` in folder names priority over tvshow.nfo!).
+                let folder_tmdb = extract_folder_tmdbid(raw_path);
+                let safe_title = sanitize_pack_folder_segment(&new_title);
+                let canonical_folder_name = match new_year {
+                    Some(y) => format!("{safe_title}({y})[tmdbid-{target_tmdb_id}]"),
+                    None => format!("{safe_title}[tmdbid-{target_tmdb_id}]"),
+                };
+                let cur_folder_name = active_local_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let should_rename = folder_tmdb.is_some_and(|id| id != target_tmdb_id)
+                    || cur_folder_name != canonical_folder_name;
+
+                if should_rename {
+                    if let Some(parent_local) = active_local_dir.parent() {
+                        let target_local = parent_local.join(&canonical_folder_name);
+                        if !target_local.exists() {
+                            let src_c = active_local_dir.clone();
+                            let dst_c = target_local.clone();
+                            if tokio::task::spawn_blocking(move || std::fs::rename(&src_c, &dst_c))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .is_some()
+                            {
+                                active_local_dir = target_local;
+                                if let Some(parent_raw) = std::path::Path::new(raw_path).parent() {
+                                    active_raw_path = parent_raw
+                                        .join(&canonical_folder_name)
+                                        .to_string_lossy()
+                                        .into_owned();
+                                }
+                                folder_renamed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Update SQLite record with full TMDB metadata and clear stale `jellyfin_item_id`
+            //    so `get_media_image` immediately serves the fresh poster and Jellyfin re-links cleanly.
             sqlx::query(
                 "UPDATE media_items SET tmdb_id = ?, title = ?, original_title = ?, year = ?, \
-                 overview = ?, poster_path = ?, is_anime = ?, updated_at = datetime('now') WHERE id = ?",
+                 overview = ?, poster_path = ?, backdrop_path = ?, is_anime = ?, \
+                 library_path = ?, suggested_path = CASE WHEN ? = 1 THEN NULL ELSE suggested_path END, \
+                 naming_compliant = CASE WHEN ? = 1 THEN 1 ELSE naming_compliant END, \
+                 jellyfin_item_id = NULL, updated_at = datetime('now') WHERE id = ?",
             )
             .bind(target_tmdb_id)
             .bind(&new_title)
@@ -10991,15 +11187,19 @@ async fn fix_library_identity(
             .bind(new_year)
             .bind(&detail.summary.overview)
             .bind(&detail.summary.poster_path)
+            .bind(&detail.summary.backdrop_path)
             .bind(if detail.summary.is_anime { 1 } else { 0 })
+            .bind(&active_raw_path)
+            .bind(if folder_renamed { 1 } else { 0 })
+            .bind(if folder_renamed { 1 } else { 0 })
             .bind(media.id)
             .execute(state.db.pool())
             .await?;
 
-            // Clear cached IMDb ID for old TMDB entry & write tvshow.nfo to lock Jellyfin
+            // 4. Write fresh tvshow.nfo and immediately download fresh poster.jpg & fanart.jpg from TMDB
             let mut nfo_written = None;
-            if input.write_nfo && local_path.is_dir() {
-                let dir_c = local_path.clone();
+            if input.write_nfo && active_local_dir.is_dir() {
+                let dir_c = active_local_dir.clone();
                 let t_c = new_title.clone();
                 let o_c = new_orig.clone();
                 let y_c = new_year.map(|v| v as i32);
@@ -11011,6 +11211,36 @@ async fn fix_library_identity(
                 nfo_written = Some(nfo.to_string_lossy().into_owned());
             }
 
+            if active_local_dir.is_dir() {
+                for (tmdb_rel, size, filename) in [
+                    (detail.summary.poster_path.as_deref(), "w500", "poster.jpg"),
+                    (detail.summary.backdrop_path.as_deref(), "w1280", "fanart.jpg"),
+                ] {
+                    if let Some(rel) = tmdb_rel.filter(|s| !s.trim().is_empty()) {
+                        let url = format!("https://image.tmdb.org/t/p/{size}{rel}");
+                        if let Ok(resp) = state
+                            .http
+                            .get(&url)
+                            .timeout(std::time::Duration::from_secs(10))
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(bytes) = resp.bytes().await {
+                                    if !bytes.is_empty() {
+                                        let dest = active_local_dir.join(filename);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            std::fs::write(dest, &bytes)
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Ok(mut guard) = state.disk_stats_cache.lock() {
                 *guard = None;
             }
@@ -11019,6 +11249,11 @@ async fn fix_library_identity(
                 let _ = jf.refresh_library().await;
             }
 
+            let rename_note = if folder_renamed {
+                "、重命名旧目录并替换为新封面"
+            } else {
+                "并清理旧封面与 NFO"
+            };
             Ok(Json(FixIdentityResponse {
                 ok: true,
                 media_id: media.id,
@@ -11026,7 +11261,7 @@ async fn fix_library_identity(
                 nfo_path: nfo_written,
                 moved_files: 0,
                 message: format!(
-                    "已修正为《{new_title}》(TMDB #{target_tmdb_id}) 并写入 tvshow.nfo 锁定，后续字幕将按新身份检索"
+                    "已修正为《{new_title}》(TMDB #{target_tmdb_id}){rename_note}，已写入 tvshow.nfo 锁定并通知 Jellyfin 刷新"
                 ),
             }))
         }
