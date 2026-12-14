@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Link } from "react-router-dom"
+import { Link, useSearchParams } from "react-router-dom"
 import {
   Activity,
   Bot,
@@ -9,10 +9,10 @@ import {
   Clock,
   Download,
   HelpCircle,
-  ListChecks,
   RefreshCw,
   RotateCcw,
   Server,
+  Sparkles,
   Square,
   Subtitles,
   Trash2,
@@ -43,10 +43,30 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, formatBytes, type ActivityJob } from "@/lib/api"
 
-type JobKindFilter = "all" | "subtitle" | "download" | "organize" | "sync"
+type TasksTab = "all" | "llm" | "subtitles" | "downloads"
+type JobKindFilter = "all" | "llm" | "subtitle" | "download" | "organize" | "sync"
 
-function jobKindLabel(kind: string) {
-  switch (kind) {
+function isLlmTranslateJob(job: ActivityJob): boolean {
+  return (
+    job.kind === "llm" ||
+    job.title.startsWith("LLM 双语翻译") ||
+    job.title.startsWith("LLM 英文兜底翻译") ||
+    job.title.startsWith("LLM 翻译")
+  )
+}
+
+function parseTasksTab(raw: string | null): TasksTab {
+  if (raw === "llm" || raw === "subtitles" || raw === "downloads") return raw
+  return "all"
+}
+
+function jobKindLabel(job: ActivityJob) {
+  if (isLlmTranslateJob(job)) {
+    return (
+      <Badge className="bg-chart-3/15 text-chart-3">LLM 翻译</Badge>
+    )
+  }
+  switch (job.kind) {
     case "subtitle":
       return <Badge variant="secondary">字幕</Badge>
     case "download":
@@ -56,7 +76,7 @@ function jobKindLabel(kind: string) {
     case "sync":
       return <Badge variant="outline">同步</Badge>
     default:
-      return <Badge variant="outline">{kind}</Badge>
+      return <Badge variant="outline">{job.kind}</Badge>
   }
 }
 
@@ -106,7 +126,7 @@ function JobLogCard({
           ) : (
             <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
           )}
-          {jobKindLabel(job.kind)}
+          {jobKindLabel(job)}
           <span className="truncate text-sm font-medium">{job.title}</span>
           {jobStatusBadge(job.status)}
         </div>
@@ -173,12 +193,33 @@ function JobLogCard({
 }
 
 export function TasksPage() {
+  const [params, setParams] = useSearchParams()
+  const urlTab = params.get("tab")
+  const [activeTab, setActiveTab] = useState<TasksTab>(() => parseTasksTab(urlTab))
   const [kindFilter, setKindFilter] = useState<JobKindFilter>("all")
   const [showExternalTorrents, setShowExternalTorrents] = useState(false)
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({})
   const [busyJobId, setBusyJobId] = useState<number | null>(null)
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const queryClient = useQueryClient()
+
+  useEffect(() => {
+    if (urlTab === "all" || urlTab === "llm" || urlTab === "subtitles" || urlTab === "downloads") {
+      setActiveTab(urlTab)
+    }
+  }, [urlTab])
+
+  function handleTabChange(next: string) {
+    const resolved = parseTasksTab(next)
+    setActiveTab(resolved)
+    const nextParams = new URLSearchParams(params)
+    if (resolved === "all") {
+      nextParams.delete("tab")
+    } else {
+      nextParams.set("tab", resolved)
+    }
+    setParams(nextParams, { replace: true })
+  }
 
   const tasksQuery = useQuery({
     queryKey: ["tasks"],
@@ -276,10 +317,22 @@ export function TasksPage() {
     [liveTorrents]
   )
 
-  const subtitleJobs = jobs.filter((j) => j.kind === "subtitle")
-  const runningJobs = jobs.filter((j) => j.status === "running")
-  const filteredJobs =
-    kindFilter === "all" ? jobs : jobs.filter((j) => j.kind === kindFilter)
+  const llmJobs = useMemo(() => jobs.filter(isLlmTranslateJob), [jobs])
+  const llmRunningCount = useMemo(
+    () => llmJobs.filter((j) => j.status === "running").length,
+    [llmJobs]
+  )
+  const subtitleJobs = useMemo(
+    () => jobs.filter((j) => j.kind === "subtitle" && !isLlmTranslateJob(j)),
+    [jobs]
+  )
+  const runningJobs = useMemo(() => jobs.filter((j) => j.status === "running"), [jobs])
+  const filteredJobs = useMemo(() => {
+    if (kindFilter === "all") return jobs
+    if (kindFilter === "llm") return llmJobs
+    if (kindFilter === "subtitle") return subtitleJobs
+    return jobs.filter((j) => j.kind === kindFilter)
+  }, [jobs, kindFilter, llmJobs, subtitleJobs])
 
   function isJobExpanded(job: ActivityJob) {
     return Boolean(expandedIds[job.id])
@@ -296,44 +349,45 @@ export function TasksPage() {
         value: String(runningJobs.length),
         icon: Clock,
         tone: "bg-primary/15 text-primary",
+        active: activeTab === "all",
+        onClick: () => handleTabChange("all"),
+      },
+      {
+        label: "LLM 翻译",
+        value: String(llmJobs.length),
+        icon: Sparkles,
+        tone: "bg-chart-3/15 text-chart-3",
+        active: activeTab === "llm",
+        onClick: () => handleTabChange("llm"),
+      },
+      {
+        label: "字幕抓取",
+        value: String(subtitleJobs.length),
+        icon: Subtitles,
+        tone: "bg-chart-5/15 text-chart-5",
+        active: activeTab === "subtitles",
+        onClick: () => handleTabChange("subtitles"),
       },
       {
         label: "Jellint 下载",
         value: String(downloadTasks.length),
         icon: Download,
         tone: "bg-chart-1/15 text-chart-1",
-      },
-      {
-        label: "字幕任务",
-        value: String(subtitleJobs.length),
-        icon: Subtitles,
-        tone: "bg-chart-5/15 text-chart-5",
-      },
-      {
-        label: "全部日志记录",
-        value: String(jobs.length),
-        icon: ListChecks,
-        tone: "bg-chart-4/15 text-chart-4",
+        active: activeTab === "downloads",
+        onClick: () => handleTabChange("downloads"),
       },
     ],
-    [runningJobs.length, downloadTasks.length, subtitleJobs.length, jobs.length]
+    [runningJobs.length, llmJobs.length, subtitleJobs.length, downloadTasks.length, activeTab]
   )
 
   return (
-    <Tabs defaultValue="all" className="flex flex-col gap-5">
+    <Tabs value={activeTab} onValueChange={handleTabChange} className="flex flex-col gap-5">
       <PageHeader
         icon={Activity}
         iconTone="bg-primary/15 text-primary ring-primary/30"
         eyebrow="后台作业"
         title="任务中心"
-        description="实时追踪后台运行中的任务流、逐行执行日志、取消/重试控制及下载硬链接入库状态。"
-        inlineSlot={
-          <TabsList>
-            <TabsTrigger value="all">全部任务 ({jobs.length})</TabsTrigger>
-            <TabsTrigger value="downloads">下载 ({downloadTasks.length})</TabsTrigger>
-            <TabsTrigger value="subtitles">字幕 ({subtitleJobs.length})</TabsTrigger>
-          </TabsList>
-        }
+        description="实时追踪后台运行中的任务流、LLM 双语翻译进度、逐行执行日志与下载硬链接入库状态。"
         actions={
           <>
             <Button
@@ -353,7 +407,7 @@ export function TasksPage() {
               onClick={() => autoGrabMutation.mutate()}
             >
               <Subtitles data-icon="inline-start" />
-              {autoGrabMutation.isPending ? "启动中..." : "抓缺失字幕"}
+              {autoGrabMutation.isPending ? "启动中..." : "补全缺失字幕"}
             </Button>
             <Button
               size="sm"
@@ -406,12 +460,28 @@ export function TasksPage() {
 
       <KpiStrip items={kpis} />
 
+      <div className="overflow-x-auto pb-0.5">
+        <TabsList>
+          <TabsTrigger value="all">全部任务 ({jobs.length})</TabsTrigger>
+          <TabsTrigger value="llm">
+            LLM 翻译 ({llmJobs.length})
+          </TabsTrigger>
+          <TabsTrigger value="subtitles">
+            字幕抓取 ({subtitleJobs.length})
+          </TabsTrigger>
+          <TabsTrigger value="downloads">
+            下载 ({downloadTasks.length})
+          </TabsTrigger>
+        </TabsList>
+      </div>
+
       <TabsContent value="all" className="mt-0 flex flex-col gap-4">
         <div className="flex flex-wrap gap-1.5">
           {(
             [
               ["all", `全部 (${jobs.length})`],
-              ["subtitle", `字幕 (${subtitleJobs.length})`],
+              ["llm", `LLM 翻译 (${llmJobs.length})`],
+              ["subtitle", `字幕抓取 (${subtitleJobs.length})`],
               ["download", "下载"],
               ["organize", "整理"],
               ["sync", "同步"],
@@ -459,6 +529,52 @@ export function TasksPage() {
                   <EmptyTitle>暂无任务记录</EmptyTitle>
                   <EmptyDescription>
                     点击右上角「全自动巡检」或「抓缺失字幕」，即可实时查看每一步在干什么。
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            )}
+          </CardContent>
+        </Card>
+      </TabsContent>
+
+      <TabsContent value="llm" className="mt-0 flex flex-col gap-4">
+        <Card>
+          <BentoCardHeader
+            icon={Sparkles}
+            iconTone="bg-chart-3/15 text-chart-3"
+            title={`LLM 双语翻译任务 (${llmJobs.length})`}
+            description="单独展示单部/整季 LLM 双语翻译与自动兜底翻译队列；支持断点缓存续翻，点击卡片可展开逐批翻译日志。"
+            action={
+              llmRunningCount > 0 ? (
+                <Badge className="bg-chart-3/15 text-chart-3 tabular-nums">
+                  正在翻译 {llmRunningCount} 项
+                </Badge>
+              ) : null
+            }
+          />
+          <CardContent className="flex flex-col gap-2.5">
+            {llmJobs.length > 0 ? (
+              llmJobs.map((job) => {
+                const exp = isJobExpanded(job)
+                return (
+                  <JobLogCard
+                    key={job.id}
+                    job={job}
+                    expanded={exp}
+                    busy={busyJobId === job.id}
+                    onToggle={() => toggleJob(job.id, exp)}
+                    onCancel={() => cancelJobMutation.mutate(job.id)}
+                    onRetry={() => retryJobMutation.mutate(job.id)}
+                    onDelete={() => deleteJobMutation.mutate(job.id)}
+                  />
+                )
+              })
+            ) : (
+              <Empty>
+                <EmptyHeader>
+                  <EmptyTitle>暂无 LLM 翻译任务</EmptyTitle>
+                  <EmptyDescription>
+                    在媒体库点击「自动补全缺失字幕」（缺源自动触发兜底）或在单部影片中点击「LLM 双语翻译」，任务进度会独立显示在这里。
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
@@ -539,7 +655,7 @@ export function TasksPage() {
                 <EmptyHeader>
                   <EmptyTitle>暂无通过 Jellint 发起的下载任务</EmptyTitle>
                   <EmptyDescription>
-                    前往「发现影视」或「下载与搜种」推送新种子后，任务和实时进度会集中显示在这里。
+                    前往「发现影视」或「请求与下载」推送新种子后，任务和实时进度会集中显示在这里。
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
@@ -603,8 +719,8 @@ export function TasksPage() {
           <BentoCardHeader
             icon={Subtitles}
             iconTone="bg-chart-5/15 text-chart-5"
-            title={`字幕任务实时进度与日志 (${subtitleJobs.length})`}
-            description="可看到正在搜哪部影片、命中哪个字幕源、多少分、保存到哪条路径或跳过原因。"
+            title={`字幕抓取任务实时进度与日志 (${subtitleJobs.length})`}
+            description="展示在线字幕搜索、验轴校验与落盘日志；LLM 翻译任务已独立归类至「LLM 翻译」页签。"
           />
           <CardContent className="flex flex-col gap-2.5">
             {subtitleJobs.length > 0 ? (

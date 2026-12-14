@@ -8200,7 +8200,7 @@ async fn launch_llm_fallback_queue_job(
         format!("LLM 英文兜底翻译队列（{total_media} 部）")
     };
 
-    let job_id = state.db.start_job("subtitle", &title).await.ok();
+    let job_id = state.db.start_job("llm", &title).await.ok();
     let state_bg = state.clone();
     let child_pid = Arc::new(AtomicU32::new(0));
     let child_pid_bg = child_pid.clone();
@@ -9578,7 +9578,7 @@ async fn translate_subtitle_with_job(
             }
         }
 
-        let job_id = acquire_or_reset_job(&state.db, reuse_job_id, "subtitle", &job_title).await;
+        let job_id = acquire_or_reset_job(&state.db, reuse_job_id, "llm", &job_title).await;
         let state_bg = state.clone();
         let media_bg = media.clone();
         let local_path_bg = local_path.clone();
@@ -9762,7 +9762,7 @@ async fn translate_subtitle_with_job(
         }
     }
 
-    let job_id = acquire_or_reset_job(&state.db, reuse_job_id, "subtitle", &job_title).await;
+    let job_id = acquire_or_reset_job(&state.db, reuse_job_id, "llm", &job_title).await;
 
     let state_bg = state.clone();
     let media_for_bg = media.clone();

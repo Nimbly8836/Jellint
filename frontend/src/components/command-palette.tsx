@@ -46,6 +46,7 @@ const QUICK_ROUTES = [
   { label: "请求与下载", desc: "追剧请求队列、Transmission 任务与硬链接入库", to: "/downloads", icon: Download },
   { label: "聚合搜种", desc: "向 Prowlarr / Jackett / RSS 手动搜种挑种", to: "/downloads?tab=search", icon: Inbox },
   { label: "任务中心", desc: "实时日志、取消/重试后台任务", to: "/tasks", icon: Activity },
+  { label: "LLM 翻译任务", desc: "查看正在运行或历史 LLM 双语翻译队列与断点续翻", to: "/tasks?tab=llm", icon: Sparkles },
   { label: "运行原理与配置引导", desc: "动态流程动画、开箱即用能力与实时配置自检", to: "/guide", icon: HelpCircle },
   { label: "系统设置", desc: "TMDB、Jellyfin、Transmission、字幕与 Autopilot", to: "/settings", icon: Settings },
 ] as const
