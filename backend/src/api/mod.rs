@@ -4819,6 +4819,105 @@ async fn retry_job(
         }));
     }
 
+    // 1b. LLM English fallback queue (single or batch) -> restart same job_id in place,
+    //     prioritizing whichever title was mid-checkpoint in `job.summary`!
+    if job.title.starts_with("LLM 英文兜底翻译") {
+        let settings = state.db.get_app_settings(&state.config).await?;
+        if settings.subtitles.llm_base_url.trim().is_empty()
+            || settings.subtitles.llm_model.trim().is_empty()
+        {
+            return Err(AppError::BadRequest(
+                "请先在「设置 → 字幕与 LLM」中配置 LLM Base URL 与模型名称".into(),
+            ));
+        }
+
+        let all_media = state.db.list_media().await?;
+        let mut queue: Vec<(MediaItem, PathBuf)> = Vec::new();
+        let to_local = |raw: &str| {
+            PathBuf::from(map_jellyfin_path_to_local(
+                raw,
+                &settings.jellyfin.path_prefix,
+                &settings.jellyfin.local_path_prefix,
+            ))
+        };
+
+        if let Some(single_title) = job.title.strip_prefix("LLM 英文兜底翻译：") {
+            let trimmed = single_title.trim();
+            if let Some(m) = all_media.iter().find(|m| m.title == trimmed) {
+                if let Some(raw_p) = m.library_path.as_deref() {
+                    queue.push((m.clone(), to_local(raw_p)));
+                }
+            }
+        } else {
+            // Try recovering exact media IDs logged at queue start (`[queue_ids: 1,2,3]`)
+            let mut parsed_ids: Vec<i64> = Vec::new();
+            if let Some(pos) = job.logs.find("[queue_ids:") {
+                let tail = &job.logs[pos + "[queue_ids:".len()..];
+                if let Some(end) = tail.find(']') {
+                    for tok in tail[..end].split(',') {
+                        if let Ok(mid) = tok.trim().parse::<i64>() {
+                            parsed_ids.push(mid);
+                        }
+                    }
+                }
+            }
+
+            if !parsed_ids.is_empty() {
+                let by_id: HashMap<i64, MediaItem> =
+                    all_media.into_iter().map(|m| (m.id, m)).collect();
+                for mid in parsed_ids {
+                    if let Some(m) = by_id.get(&mid) {
+                        if m.subtitle_status == "missing" {
+                            if let Some(raw_p) = m.library_path.as_deref() {
+                                queue.push((m.clone(), to_local(raw_p)));
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Legacy queue without `[queue_ids: ...]` tag: pick all currently missing-Chinese media
+                for m in all_media {
+                    if m.subtitle_status == "missing" {
+                        if let Some(raw_p) = m.library_path.as_deref() {
+                            queue.push((m.clone(), to_local(raw_p)));
+                        }
+                    }
+                }
+            }
+
+            // Promote the title currently mid-translation in `job.summary` (e.g. `[《不是你的恋爱》S01E09 ...]`)
+            // to the very front of the retry queue so its disk checkpoint finishes immediately!
+            if let Some(summary) = job.summary.as_deref() {
+                if let Some(s_start) = summary.find('《') {
+                    let after = &summary[s_start + '《'.len_utf8()..];
+                    if let Some(s_end) = after.find('》') {
+                        let resume_title = after[..s_end].trim();
+                        if let Some(pos) = queue.iter().position(|(m, _)| m.title == resume_title) {
+                            let item = queue.remove(pos);
+                            queue.insert(0, item);
+                        }
+                    }
+                }
+            }
+        }
+
+        if queue.is_empty() {
+            return Err(AppError::BadRequest(
+                "该兜底队列中的所有影片均已补齐中文字幕，无需重试".into(),
+            ));
+        }
+
+        let count = queue.len();
+        let resumed_id = launch_llm_fallback_queue_job(state, settings, queue, Some(id)).await;
+        return Ok(Json(JobActionResponse {
+            ok: true,
+            job_id: resumed_id.or(Some(id)),
+            message: format!(
+                "已在原任务 #{id} 上续翻 LLM 兜底翻译队列（剩余 {count} 部缺字作品，自动复用已完成断点）"
+            ),
+        }));
+    }
+
     // 2. Autopilot full cycle -> restart same job_id in place
     if job.title.contains("全自动巡检") {
         let res = run_autopilot_with_job(state, Some(id)).await?;
@@ -8136,6 +8235,7 @@ async fn execute_auto_grab_subtitles(
             state.clone(),
             settings.clone(),
             llm_fallback_media,
+            None,
         )
         .await;
     }
@@ -8192,6 +8292,7 @@ async fn launch_llm_fallback_queue_job(
     state: AppState,
     settings: AppSettings,
     queue: Vec<(MediaItem, PathBuf)>,
+    reuse_job_id: Option<i64>,
 ) -> Option<i64> {
     let total_media = queue.len();
     let title = if total_media == 1 {
@@ -8199,8 +8300,13 @@ async fn launch_llm_fallback_queue_job(
     } else {
         format!("LLM 英文兜底翻译队列（{total_media} 部）")
     };
+    let queue_ids_csv: String = queue
+        .iter()
+        .map(|(m, _)| m.id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
 
-    let job_id = state.db.start_job("llm", &title).await.ok();
+    let job_id = acquire_or_reset_job(&state.db, reuse_job_id, "llm", &title).await;
     let state_bg = state.clone();
     let child_pid = Arc::new(AtomicU32::new(0));
     let child_pid_bg = child_pid.clone();
@@ -8263,105 +8369,168 @@ async fn launch_llm_fallback_queue_job(
                     jid,
                     0.02,
                     &format!("已排入 {total_units} 个缺字视频（串行翻译，自动断点缓存）"),
-                    &format!("LLM 英文兜底翻译队列启动：共 {total_units} 个视频待处理"),
+                    &format!(
+                        "LLM 英文兜底翻译队列启动：共 {total_units} 个视频待处理 [queue_ids: {queue_ids_csv}]"
+                    ),
                 )
                 .await;
         }
 
         let mut succeeded = 0usize;
         let mut failed_notes: Vec<String> = Vec::new();
+        const MAX_AUTO_COOLDOWN_SECS: u64 = 180;
+        const MAX_COOLDOWN_WAITS_PER_UNIT: usize = 3;
 
         for (idx, (media, local_root, video_path, season, episode, lbl)) in
             units.into_iter().enumerate()
         {
-            if let Err(cooldown_msg) = llm_guard::check_available(&settings.subtitles) {
-                let msg = format!(
-                    "已完成 {succeeded}/{total_units}，{cooldown_msg}；所有已完成分集与断点已保留，冷却后可重新发起兜底"
-                );
-                if let Some(jid) = job_id {
-                    let _ = state_bg
-                        .db
-                        .finish_job(jid, "failed", None, Some(&msg))
-                        .await;
-                    state_bg.jobs.unregister(jid);
-                }
-                return;
-            }
-
             let pct_base = (idx as f64) / (total_units.max(1) as f64);
             let pct_span = 1.0 / (total_units.max(1) as f64);
             let prefix = format!("[{lbl} {}/{total_units}] ", idx + 1);
 
-            match translate_single_video_to_ass(
-                &state_bg,
-                &settings,
-                &media,
-                &video_path,
-                season,
-                episode,
-                &prefix,
-                pct_base,
-                pct_span,
-                job_id,
-                &child_pid_bg,
-            )
-            .await
-            {
-                Ok((dest, cue_count)) => {
-                    succeeded += 1;
-                    if media.media_type == "tv" && local_root.is_dir() {
-                        recompute_series_subtitle_status(
-                            &state_bg.db,
-                            media.id,
-                            &local_root,
-                            Some("LLM 双语兜底"),
-                        )
-                        .await;
-                    } else {
-                        let _ = sqlx::query(
-                            "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
-                        )
-                        .bind(media.id)
-                        .execute(state_bg.db.pool())
-                        .await;
+            let mut cooldown_waits = 0usize;
+            loop {
+                if let Err(cooldown_msg) = llm_guard::check_available(&settings.subtitles) {
+                    if let Some(rem) = llm_guard::remaining_cooldown_secs(&settings.subtitles) {
+                        if rem <= MAX_AUTO_COOLDOWN_SECS
+                            && cooldown_waits < MAX_COOLDOWN_WAITS_PER_UNIT
+                        {
+                            cooldown_waits += 1;
+                            if let Some(jid) = job_id {
+                                let _ = state_bg
+                                    .db
+                                    .update_job_step(
+                                        jid,
+                                        pct_base,
+                                        &format!(
+                                            "{prefix}LLM 限流冷却中，自动等待 {rem} 秒后从断点续翻..."
+                                        ),
+                                        &format!(
+                                            "{prefix}触发 LLM 限流冷却（{rem} 秒），自动等待结束后继续续翻（第 {cooldown_waits}/{MAX_COOLDOWN_WAITS_PER_UNIT} 次，可随时点取消）"
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(rem + 2)).await;
+                            continue;
+                        }
                     }
+                    let msg = format!(
+                        "已完成 {succeeded}/{total_units}，{cooldown_msg}；所有已完成分集与断点已保留，冷却结束后点「重试」可继续"
+                    );
                     if let Some(jid) = job_id {
                         let _ = state_bg
                             .db
-                            .update_job_step(
-                                jid,
-                                pct_base + pct_span,
-                                &format!("{prefix}完成（{cue_count} 条对白）"),
-                                &format!("{prefix}✓ 已保存 {}（{cue_count} 条）", dest.display()),
+                            .finish_job(jid, "failed", None, Some(&msg))
+                            .await;
+                        state_bg.jobs.unregister(jid);
+                    }
+                    return;
+                }
+
+                match translate_single_video_to_ass(
+                    &state_bg,
+                    &settings,
+                    &media,
+                    &video_path,
+                    season,
+                    episode,
+                    &prefix,
+                    pct_base,
+                    pct_span,
+                    job_id,
+                    &child_pid_bg,
+                )
+                .await
+                {
+                    Ok((dest, cue_count)) => {
+                        succeeded += 1;
+                        if media.media_type == "tv" && local_root.is_dir() {
+                            recompute_series_subtitle_status(
+                                &state_bg.db,
+                                media.id,
+                                &local_root,
+                                Some("LLM 双语兜底"),
                             )
                             .await;
-                    }
-                }
-                Err(err_msg) => {
-                    if llm_guard::is_tripped(&settings.subtitles) {
-                        let msg = format!(
-                            "已完成 {succeeded}/{total_units}，{err_msg}（已保留断点，冷却后重试即可续翻）"
-                        );
+                        } else {
+                            let _ = sqlx::query(
+                                "UPDATE media_items SET subtitle_status = 'llm', subtitle_summary = 'LLM 双语 ASS 已生成', updated_at = datetime('now') WHERE id = ?",
+                            )
+                            .bind(media.id)
+                            .execute(state_bg.db.pool())
+                            .await;
+                        }
                         if let Some(jid) = job_id {
                             let _ = state_bg
                                 .db
-                                .finish_job(jid, "failed", None, Some(&msg))
+                                .update_job_step(
+                                    jid,
+                                    pct_base + pct_span,
+                                    &format!("{prefix}完成（{cue_count} 条对白）"),
+                                    &format!("{prefix}✓ 已保存 {}（{cue_count} 条）", dest.display()),
+                                )
                                 .await;
-                            state_bg.jobs.unregister(jid);
                         }
-                        return;
+                        break;
                     }
-                    failed_notes.push(format!("{lbl}: {err_msg}"));
-                    if let Some(jid) = job_id {
-                        let _ = state_bg
-                            .db
-                            .update_job_step(
-                                jid,
-                                pct_base + pct_span,
-                                &format!("{prefix}跳过失败项，继续下一项..."),
-                                &format!("{prefix}✗ {err_msg}"),
-                            )
-                            .await;
+                    Err(err_msg) => {
+                        if llm_guard::is_tripped(&settings.subtitles) {
+                            if let Some(rem) =
+                                llm_guard::remaining_cooldown_secs(&settings.subtitles)
+                            {
+                                if rem <= MAX_AUTO_COOLDOWN_SECS
+                                    && cooldown_waits < MAX_COOLDOWN_WAITS_PER_UNIT
+                                {
+                                    cooldown_waits += 1;
+                                    if let Some(jid) = job_id {
+                                        let _ = state_bg
+                                            .db
+                                            .update_job_step(
+                                                jid,
+                                                pct_base,
+                                                &format!(
+                                                    "{prefix}LLM 限流冷却中，自动等待 {rem} 秒后从断点续翻..."
+                                                ),
+                                                &format!(
+                                                    "{prefix}触发限流冷却（{rem} 秒），自动等待结束后从当前断点续翻（第 {cooldown_waits}/{MAX_COOLDOWN_WAITS_PER_UNIT} 次，可随时点取消）"
+                                                ),
+                                            )
+                                            .await;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_secs(rem + 2))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            let suffix = if err_msg.contains("断点") {
+                                ""
+                            } else {
+                                "（已保留断点，冷却后点「重试」即可续翻）"
+                            };
+                            let msg = format!("已完成 {succeeded}/{total_units}，{err_msg}{suffix}");
+                            if let Some(jid) = job_id {
+                                let _ = state_bg
+                                    .db
+                                    .finish_job(jid, "failed", None, Some(&msg))
+                                    .await;
+                                state_bg.jobs.unregister(jid);
+                            }
+                            return;
+                        }
+                        failed_notes.push(format!("{lbl}: {err_msg}"));
+                        if let Some(jid) = job_id {
+                            let _ = state_bg
+                                .db
+                                .update_job_step(
+                                    jid,
+                                    pct_base + pct_span,
+                                    &format!("{prefix}跳过失败项，继续下一项..."),
+                                    &format!("{prefix}✗ {err_msg}"),
+                                )
+                                .await;
+                        }
+                        break;
                     }
                 }
             }

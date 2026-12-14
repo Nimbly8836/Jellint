@@ -71,6 +71,21 @@ pub fn is_tripped(settings: &SubtitleSettings) -> bool {
     check_available(settings).is_err()
 }
 
+/// Returns remaining cooldown seconds if the circuit breaker is currently active.
+pub fn remaining_cooldown_secs(settings: &SubtitleSettings) -> Option<u64> {
+    if !settings.llm_circuit_breaker_enabled {
+        return None;
+    }
+    let now = Instant::now();
+    let guard = state().lock().ok()?;
+    let until = guard.cooldown_until?;
+    if until > now {
+        Some(until.saturating_duration_since(now).as_secs().max(1))
+    } else {
+        None
+    }
+}
+
 /// Gently spaces out consecutive LLM requests according to `settings.llm_min_interval_ms`.
 pub async fn pace_request(settings: &SubtitleSettings) {
     let min_ms = settings.llm_min_interval_ms;
