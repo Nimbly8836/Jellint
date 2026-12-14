@@ -1309,7 +1309,7 @@ export function GuidePage() {
                   render={<Link to="/downloads" />}
                 >
                   <Download data-icon="inline-start" />
-                  下载与搜种
+                  请求与下载
                 </Button>
                 <Button
                   size="sm"

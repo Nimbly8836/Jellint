@@ -13,7 +13,6 @@ import {
   Film,
   FolderKanban,
   HelpCircle,
-  Inbox,
   LayoutDashboard,
   Library,
   Moon,
@@ -50,8 +49,7 @@ import { cn } from "@/lib/utils"
 const PRIMARY_NAV = [
   { to: "/", label: "总览仪表盘", shortLabel: "总览", icon: LayoutDashboard, end: true },
   { to: "/discover", label: "发现影视", shortLabel: "发现", icon: Compass, end: false },
-  { to: "/requests", label: "请求队列", shortLabel: "请求", icon: Inbox, end: false },
-  { to: "/downloads", label: "下载与搜种", shortLabel: "下载", icon: Download, end: false },
+  { to: "/downloads", label: "请求与下载", shortLabel: "下载", icon: Download, end: false },
   { to: "/tasks", label: "任务中心", shortLabel: "任务", icon: Activity, end: false },
   { to: "/guide", label: "运行原理与引导", shortLabel: "引导", icon: HelpCircle, end: false },
 ] as const
@@ -176,13 +174,11 @@ export function AppShell() {
           <div className="flex flex-col gap-0.5">
             {PRIMARY_NAV.map(({ to, label, icon: Icon, end }) => {
               const badgeCount =
-                to === "/requests"
-                  ? sb?.requests_pending
-                  : to === "/downloads"
-                    ? sb?.downloads_active
-                    : to === "/tasks"
-                      ? sb?.jobs_running
-                      : undefined
+                to === "/downloads"
+                  ? (sb?.requests_pending ?? 0) + (sb?.downloads_active ?? 0)
+                  : to === "/tasks"
+                    ? sb?.jobs_running
+                    : undefined
               return (
                 <NavLink
                   key={to}

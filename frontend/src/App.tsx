@@ -7,7 +7,6 @@ import { DiscoverPage } from "@/pages/discover-page"
 import { DownloadsPage } from "@/pages/downloads-page"
 import { GuidePage } from "@/pages/guide-page"
 import { LibraryPage } from "@/pages/library-page"
-import { RequestsPage } from "@/pages/requests-page"
 import { SettingsPage } from "@/pages/settings-page"
 import { TasksPage } from "@/pages/tasks-page"
 
@@ -28,7 +27,10 @@ export function App() {
           <Route element={<AppShell />}>
             <Route index element={<DashboardPage />} />
             <Route path="discover" element={<DiscoverPage />} />
-            <Route path="requests" element={<RequestsPage />} />
+            <Route
+              path="requests"
+              element={<Navigate to="/downloads?tab=requests" replace />}
+            />
             <Route path="downloads" element={<DownloadsPage />} />
             <Route path="library" element={<LibraryPage />} />
             <Route path="tasks" element={<TasksPage />} />

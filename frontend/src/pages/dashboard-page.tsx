@@ -1015,7 +1015,7 @@ export function DashboardPage() {
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => navigate("/downloads")}
+                onClick={() => navigate("/downloads?tab=active")}
               >
                 <Download data-icon="inline-start" />
                 查看
@@ -1105,7 +1105,7 @@ export function DashboardPage() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => navigate("/requests")}
+                onClick={() => navigate("/downloads?tab=requests")}
               >
                 全部请求
                 <ArrowUpRight data-icon="inline-end" />
