@@ -4959,7 +4959,12 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
                 if !dir.is_dir() {
                     continue;
                 }
-                let deleted_here = cleanup_numbered_subtitle_spam_in_dir(&dir);
+                let dir_c = dir.clone();
+                let deleted_here = tokio::task::spawn_blocking(move || {
+                    cleanup_numbered_subtitle_spam_in_dir(&dir_c)
+                })
+                .await
+                .unwrap_or(0);
                 if deleted_here > 0 {
                     total_deleted += deleted_here;
                     cleaned_media += 1;
@@ -5134,8 +5139,9 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
 }
 
 /// Safely removes repetitive numbered subtitle spam (e.g. `Movie.chi.0.ass` .. `Movie.chi.114.ass`)
-/// ONLY when >= 5 numbered copies of the same base stem exist, ALWAYS preserving video files
-/// and at least 1 clean unnumbered subtitle (or the first numbered one if no unnumbered exists).
+/// recursively across `dir` and its season subdirectories (up to depth 4) ONLY when >= 5 numbered
+/// copies of the same base stem exist in a folder, ALWAYS preserving video files and at least 1
+/// clean unnumbered subtitle (or the first numbered one if no unnumbered exists).
 fn cleanup_numbered_subtitle_spam_in_dir(dir: &std::path::Path) -> usize {
     use std::collections::BTreeMap;
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -5143,53 +5149,139 @@ fn cleanup_numbered_subtitle_spam_in_dir(dir: &std::path::Path) -> usize {
         regex::Regex::new(r"^(.+?)\.(\d+)\.(ass|srt|ssa|vtt|webvtt|sub|idx)$").unwrap()
     });
 
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut deleted = 0usize;
 
-    let mut unnumbered_bases: HashSet<String> = HashSet::new();
-    let mut numbered_groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() || is_video_file(&p) {
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
             continue;
-        }
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if let Some(caps) = re.captures(&fname) {
-            let key = format!("{}.{}", &caps[1], &caps[3]).to_lowercase();
-            numbered_groups.entry(key).or_default().push(p);
-        } else {
-            let lower = fname.to_lowercase();
-            if [".ass", ".srt", ".ssa", ".vtt", ".webvtt"]
-                .iter()
-                .any(|ext| lower.ends_with(ext))
-            {
-                unnumbered_bases.insert(lower);
+        };
+
+        let mut unnumbered_bases: HashSet<String> = HashSet::new();
+        let mut numbered_groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                let lower_dir = fname.to_ascii_lowercase();
+                if depth < 4 && !fname.starts_with('.') && lower_dir != "metadata" {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            if !p.is_file() || is_video_file(&p) {
+                continue;
+            }
+            if let Some(caps) = re.captures(&fname) {
+                let key = format!("{}.{}", &caps[1], &caps[3]).to_lowercase();
+                numbered_groups.entry(key).or_default().push(p);
+            } else {
+                let lower = fname.to_lowercase();
+                if [".ass", ".srt", ".ssa", ".vtt", ".webvtt"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+                {
+                    unnumbered_bases.insert(lower);
+                }
             }
         }
-    }
 
-    let mut deleted = 0usize;
-    for (base_key, mut paths) in numbered_groups {
-        if paths.len() < 5 {
-            continue;
-        }
-        paths.sort();
-        // If a clean unnumbered subtitle with the same base exists, delete all numbered spam;
-        // otherwise keep the first one and remove the rest.
-        let skip_first = if unnumbered_bases.contains(&base_key) {
-            0
-        } else {
-            1
-        };
-        for p in paths.into_iter().skip(skip_first) {
-            if std::fs::remove_file(&p).is_ok() {
-                deleted += 1;
+        for (base_key, mut paths) in numbered_groups {
+            if paths.len() < 5 {
+                continue;
+            }
+            paths.sort();
+            // If a clean unnumbered subtitle with the same base exists, delete all numbered spam;
+            // otherwise keep the first one and remove the rest.
+            let skip_first = if unnumbered_bases.contains(&base_key) {
+                0
+            } else {
+                1
+            };
+            for p in paths.into_iter().skip(skip_first) {
+                if std::fs::remove_file(&p).is_ok() {
+                    deleted += 1;
+                }
             }
         }
     }
     deleted
+}
+
+/// Removes stale external Chinese subtitle sidecars (e.g. `.chi.srt`, `.zh-Hans.srt`, `.zh-Hant.ass`)
+/// for the same video stem after writing a new canonical Chinese subtitle `keep_path`, preventing
+/// multiple Chinese tracks from stacking up in Jellyfin. Never touches English/Japanese/other tracks.
+fn remove_stale_chinese_subtitles_for_video(
+    video_path: &std::path::Path,
+    keep_path: &std::path::Path,
+) -> usize {
+    let Some(parent) = video_path.parent() else {
+        return 0;
+    };
+    let Some(video_stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    let prefix = format!("{video_stem}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+    let keep_name = keep_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname == keep_name || !fname.starts_with(&prefix) {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(ext.to_ascii_lowercase().as_str(), "srt" | "ass" | "ssa" | "vtt") {
+            continue;
+        }
+        // Extract middle language tokens between `<video_stem>.` and `.<ext>`
+        let suffix_with_ext = &fname[prefix.len()..];
+        let middle = suffix_with_ext
+            .strip_suffix(&format!(".{ext}"))
+            .unwrap_or(suffix_with_ext);
+        let is_zh = middle.split('.').any(|tok| {
+            let t = tok.trim().to_ascii_lowercase();
+            matches!(
+                t.as_str(),
+                "zh" | "zh-hans"
+                    | "zh-hant"
+                    | "zh-cn"
+                    | "zh-tw"
+                    | "zh-hk"
+                    | "chi"
+                    | "zho"
+                    | "chs"
+                    | "cht"
+                    | "sc"
+                    | "tc"
+                    | "cn"
+                    | "gb"
+                    | "big5"
+                    | "bilingual"
+                    | "chs&eng"
+                    | "cht&eng"
+            ) || t.contains("简")
+                || t.contains("繁")
+                || t.contains("双语")
+        });
+        if is_zh && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[utoipa::path(post, path = "/api/downloads/grab", request_body = GrabReleaseInput, responses((status = 200, body = GrabReleaseResponse)))]
@@ -6442,8 +6534,15 @@ async fn download_subtitle(
             let mut total_bytes = 0usize;
             let mut first_verdict: Option<TimingVerdict> = None;
             let mut rejected_notes: Vec<String> = Vec::new();
+            let mut skipped_already_covered = 0usize;
 
             for (idx, (ep, cand_files)) in matched.into_iter().enumerate() {
+                // Skip episodes that already have embedded or external Chinese subtitles so season
+                // packs never stack duplicate Chinese tracks onto already-covered episodes.
+                if !prefer_english && ep.has_chinese_sub {
+                    skipped_already_covered += 1;
+                    continue;
+                }
                 let mut saved_ep = false;
                 let mut last_reject: Option<String> = None;
 
@@ -6524,6 +6623,9 @@ async fn download_subtitle(
                     let parent = ep.path.parent().unwrap_or(&local_media_path);
                     let target_path = parent.join(format!("{stem}.{lang_tag}.{}", file.ext));
                     std::fs::write(&target_path, &file.bytes)?;
+                    if !prefer_english {
+                        remove_stale_chinese_subtitles_for_video(&ep.path, &target_path);
+                    }
                     total_bytes += file.bytes.len();
                     saved_paths.push(target_path.to_string_lossy().into_owned());
                     saved_ep = true;
@@ -6538,6 +6640,24 @@ async fn download_subtitle(
             }
 
             if saved_paths.is_empty() {
+                if skipped_already_covered > 0 && rejected_notes.is_empty() {
+                    let ok_msg = format!(
+                        "季包匹配的 {skipped_already_covered} 集均已存在内封或外挂中文字幕，已跳过避免重复叠加"
+                    );
+                    if let Some(jid) = job_id {
+                        let _ = state
+                            .db
+                            .finish_job(jid, "completed", Some(&ok_msg), None)
+                            .await;
+                    }
+                    return Ok(Json(DownloadSubtitleResponse {
+                        saved_path: local_media_path.to_string_lossy().into_owned(),
+                        saved_count: 0,
+                        bytes: 0,
+                        message: ok_msg,
+                        timing: None,
+                    }));
+                }
                 let err_msg = format!(
                     "季包中匹配到 {total_matched} 集，但均未通过时间轴校验：{}",
                     rejected_notes.join("；")
@@ -6747,6 +6867,11 @@ async fn download_subtitle(
     }
 
     std::fs::write(&target_path, &sub_bytes)?;
+    if !prefer_english {
+        if let Some(ref vf) = video_file {
+            remove_stale_chinese_subtitles_for_video(vf, &target_path);
+        }
+    }
 
     let saved_str = target_path.to_string_lossy().into_owned();
     let timing_note = timing_verdict
@@ -10849,5 +10974,37 @@ mod tests {
         assert!(!dup_names.contains(&"S01E01.en.srt".to_string()));
         assert!(dup_names.contains(&"S01E01.chi.0.ass".to_string()));
         assert!(dup_names.contains(&"S01E01.chi.1.ass".to_string()));
+    }
+
+    #[test]
+    fn cleans_numbered_spam_recursively_and_replaces_stale_chinese_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let s01 = dir.path().join("S01");
+        std::fs::create_dir_all(&s01).unwrap();
+
+        // 1. Recursive numbered subtitle spam inside season subdirectory
+        std::fs::write(s01.join("S01E01.mkv"), b"vid").unwrap();
+        std::fs::write(s01.join("S01E01.chi.srt"), b"canonical").unwrap();
+        for i in 0..6 {
+            std::fs::write(s01.join(format!("S01E01.chi.{i}.srt")), format!("spam-{i}")).unwrap();
+        }
+        let cleaned = cleanup_numbered_subtitle_spam_in_dir(dir.path());
+        assert_eq!(cleaned, 6);
+        assert!(s01.join("S01E01.chi.srt").exists());
+        assert!(!s01.join("S01E01.chi.0.srt").exists());
+
+        // 2. Replacing stale Chinese sidecars preserves English track and new Chinese file
+        let vid = s01.join("S01E01.mkv");
+        let new_zh = s01.join("S01E01.zh-Hans.ass");
+        std::fs::write(&new_zh, b"new-zh").unwrap();
+        std::fs::write(s01.join("S01E01.zh-Hant.srt"), b"old-hant").unwrap();
+        std::fs::write(s01.join("S01E01.en.srt"), b"keep-en").unwrap();
+
+        let removed = remove_stale_chinese_subtitles_for_video(&vid, &new_zh);
+        assert_eq!(removed, 2); // removed `.chi.srt` and `.zh-Hant.srt`
+        assert!(new_zh.exists());
+        assert!(s01.join("S01E01.en.srt").exists());
+        assert!(!s01.join("S01E01.chi.srt").exists());
+        assert!(!s01.join("S01E01.zh-Hant.srt").exists());
     }
 }
