@@ -7440,6 +7440,31 @@ async fn execute_auto_grab_subtitles(
         let step_num = idx + 1;
         let pct = (step_num as f64) / (total_targets.max(1) as f64);
 
+        if let Some(skip_reason) = should_skip_media_live(&state.db, media.id).await {
+            skipped += 1;
+            if let Some(jid) = job_id {
+                let _ = state
+                    .db
+                    .update_job_step(
+                        jid,
+                        pct,
+                        &format!("({step_num}/{total_targets}) 实时跳过《{}》：{skip_reason}", media.title),
+                        &format!("({step_num}/{total_targets}) ⏭ 实时跳过《{}》：{skip_reason}", media.title),
+                    )
+                    .await;
+            }
+            items.push(AutoGrabItemResult {
+                media_id: media.id,
+                title: media.title,
+                status: "skipped".into(),
+                provider: None,
+                score: None,
+                saved_path: None,
+                message: skip_reason.into(),
+            });
+            continue;
+        }
+
         if settings.subtitles.skip_if_embedded_chinese && media.subtitle_status == "embedded" {
             skipped += 1;
             if let Some(jid) = job_id {
@@ -8371,6 +8396,7 @@ async fn launch_llm_fallback_queue_job(
         }
 
         let mut succeeded = 0usize;
+        let mut skipped_live = 0usize;
         let mut failed_notes: Vec<String> = Vec::new();
         const MAX_AUTO_COOLDOWN_SECS: u64 = 180;
         const MAX_COOLDOWN_WAITS_PER_UNIT: usize = 3;
@@ -8382,8 +8408,60 @@ async fn launch_llm_fallback_queue_job(
             let pct_span = 1.0 / (total_units.max(1) as f64);
             let prefix = format!("[{lbl} {}/{total_units}] ", idx + 1);
 
+            if let Some(reason) = should_skip_media_live(&state_bg.db, media.id).await {
+                skipped_live += 1;
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct_base + pct_span,
+                            &format!("{prefix}实时跳过（{reason}）"),
+                            &format!("{prefix}⏭ {reason}"),
+                        )
+                        .await;
+                }
+                continue;
+            }
+            let vp_check = video_path.clone();
+            let already_has_zh = tokio::task::spawn_blocking(move || {
+                video_sidecar_chinese_status(&vp_check).0
+            })
+            .await
+            .unwrap_or(false);
+            if already_has_zh {
+                skipped_live += 1;
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .update_job_step(
+                            jid,
+                            pct_base + pct_span,
+                            &format!("{prefix}已有中文字幕，实时跳过"),
+                            &format!("{prefix}⏭ 检测到已有中文字幕，实时跳过"),
+                        )
+                        .await;
+                }
+                continue;
+            }
+
             let mut cooldown_waits = 0usize;
             loop {
+                if let Some(reason) = should_skip_media_live(&state_bg.db, media.id).await {
+                    skipped_live += 1;
+                    if let Some(jid) = job_id {
+                        let _ = state_bg
+                            .db
+                            .update_job_step(
+                                jid,
+                                pct_base + pct_span,
+                                &format!("{prefix}实时跳过（{reason}）"),
+                                &format!("{prefix}⏭ {reason}"),
+                            )
+                            .await;
+                    }
+                    break;
+                }
                 if let Err(cooldown_msg) = llm_guard::check_available(&settings.subtitles) {
                     if let Some(rem) = llm_guard::remaining_cooldown_secs(&settings.subtitles) {
                         if rem <= MAX_AUTO_COOLDOWN_SECS
@@ -8437,7 +8515,7 @@ async fn launch_llm_fallback_queue_job(
                 )
                 .await
                 {
-                    Ok((dest, cue_count)) => {
+                    Ok(TranslateOutcome::Translated(dest, cue_count)) => {
                         succeeded += 1;
                         if media.media_type == "tv" && local_root.is_dir() {
                             recompute_series_subtitle_status(
@@ -8463,6 +8541,21 @@ async fn launch_llm_fallback_queue_job(
                                     pct_base + pct_span,
                                     &format!("{prefix}完成（{cue_count} 条对白）"),
                                     &format!("{prefix}✓ 已保存 {}（{cue_count} 条）", dest.display()),
+                                )
+                                .await;
+                        }
+                        break;
+                    }
+                    Ok(TranslateOutcome::SkippedLive(reason)) => {
+                        skipped_live += 1;
+                        if let Some(jid) = job_id {
+                            let _ = state_bg
+                                .db
+                                .update_job_step(
+                                    jid,
+                                    pct_base + pct_span,
+                                    &format!("{prefix}实时跳过（{reason}）"),
+                                    &format!("{prefix}⏭ {reason}，已中止后续批次"),
                                 )
                                 .await;
                         }
@@ -8539,24 +8632,31 @@ async fn launch_llm_fallback_queue_job(
         }
 
         if let Some(jid) = job_id {
+            let skip_note = if skipped_live > 0 {
+                format!("，实时跳过无需字幕 {skipped_live} 项")
+            } else {
+                String::new()
+            };
             if failed_notes.is_empty() {
                 let _ = state_bg
                     .db
                     .finish_job(
                         jid,
                         "completed",
-                        Some(&format!("LLM 兜底翻译队列完成：成功 {succeeded}/{total_units} 个视频")),
+                        Some(&format!(
+                            "LLM 兜底翻译队列完成：成功 {succeeded}/{total_units} 个视频{skip_note}"
+                        )),
                         None,
                     )
                     .await;
-            } else if succeeded > 0 {
+            } else if succeeded > 0 || skipped_live > 0 {
                 let _ = state_bg
                     .db
                     .finish_job(
                         jid,
                         "completed",
                         Some(&format!(
-                            "LLM 兜底完成：成功 {succeeded}/{total_units}，跳过 {} 项（{}）",
+                            "LLM 兜底完成：成功 {succeeded}/{total_units}{skip_note}，跳过 {} 项（{}）",
                             failed_notes.len(),
                             failed_notes[0]
                         )),
@@ -9431,6 +9531,21 @@ async fn translate_subtitle(
     Ok(Json(translate_subtitle_with_job(state, input, None).await?))
 }
 
+enum TranslateOutcome {
+    Translated(PathBuf, usize),
+    SkippedLive(&'static str),
+}
+
+/// Re-checks SQLite live before starting the next queued media/episode/batch so that marking
+/// a title as "无需字幕" (`ignored`) or deleting it immediately skips all remaining work.
+async fn should_skip_media_live(db: &Database, media_id: i64) -> Option<&'static str> {
+    match db.get_media(media_id).await {
+        Ok(None) => Some("该作品已从媒体库删除，自动跳过"),
+        Ok(Some(m)) if m.subtitle_status == "ignored" => Some("已标记为无需字幕，实时跳过"),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn translate_single_video_to_ass(
     state: &AppState,
@@ -9444,7 +9559,10 @@ async fn translate_single_video_to_ass(
     pct_span: f64,
     job_id: Option<i64>,
     child_pid: &Arc<AtomicU32>,
-) -> Result<(PathBuf, usize), String> {
+) -> Result<TranslateOutcome, String> {
+    if let Some(reason) = should_skip_media_live(&state.db, media.id).await {
+        return Ok(TranslateOutcome::SkippedLive(reason));
+    }
     let cache_dir = state.config.subtitle_cache_dir();
     let cache_path = subtitle_cache_path(&cache_dir, media.id, video_path);
 
@@ -9615,6 +9733,10 @@ async fn translate_single_video_to_ass(
     let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone());
     let total_cues = cues.len();
     for batch_idx in 0..total_batches {
+        if let Some(reason) = should_skip_media_live(&state.db, media.id).await {
+            let _ = save_cached_cues(&cache_path, &cues);
+            return Ok(TranslateOutcome::SkippedLive(reason));
+        }
         let start = batch_idx * BATCH_SIZE;
         let end = (start + BATCH_SIZE).min(total_cues);
         let chunk = &mut cues[start..end];
@@ -9682,7 +9804,7 @@ async fn translate_single_video_to_ass(
     std::fs::write(&dest, ass_output.as_bytes())
         .map_err(|err| format!("{prefix_label}写入 ASS 失败：{err}"))?;
 
-    Ok((dest, cues.len()))
+    Ok(TranslateOutcome::Translated(dest, cues.len()))
 }
 
 async fn translate_subtitle_with_job(
@@ -9768,6 +9890,23 @@ async fn translate_subtitle_with_job(
             let mut completed_eps = 0usize;
             let mut total_cues = 0usize;
             for (ep_idx, ep) in missing_eps.into_iter().enumerate() {
+                if let Some(reason) = should_skip_media_live(&state_bg.db, media_bg.id).await {
+                    if let Some(jid) = job_id {
+                        let _ = state_bg
+                            .db
+                            .finish_job(
+                                jid,
+                                "completed",
+                                Some(&format!(
+                                    "已停止（{reason}）：已完成 {completed_eps}/{total_missing} 集，剩余分集已实时跳过"
+                                )),
+                                None,
+                            )
+                            .await;
+                        state_bg.jobs.unregister(jid);
+                    }
+                    return;
+                }
                 if let Err(cooldown_msg) = llm_guard::check_available(&settings.subtitles) {
                     let msg = format!(
                         "已完成 {completed_eps}/{total_missing} 集，{cooldown_msg}；冷却结束后点击「重试」可从 S{:02}E{:02} 自动续翻",
@@ -9807,7 +9946,7 @@ async fn translate_subtitle_with_job(
                 )
                 .await
                 {
-                    Ok((dest, cue_count)) => {
+                    Ok(TranslateOutcome::Translated(dest, cue_count)) => {
                         completed_eps += 1;
                         total_cues += cue_count;
                         recompute_series_subtitle_status(
@@ -9833,6 +9972,23 @@ async fn translate_subtitle_with_job(
                                 )
                                 .await;
                         }
+                    }
+                    Ok(TranslateOutcome::SkippedLive(reason)) => {
+                        if let Some(jid) = job_id {
+                            let _ = state_bg
+                                .db
+                                .finish_job(
+                                    jid,
+                                    "completed",
+                                    Some(&format!(
+                                        "已停止（{reason}）：已完成 {completed_eps}/{total_missing} 集，剩余分集已实时跳过"
+                                    )),
+                                    None,
+                                )
+                                .await;
+                            state_bg.jobs.unregister(jid);
+                        }
+                        return;
                     }
                     Err(err_msg) => {
                         let msg = if completed_eps > 0 {
@@ -9966,7 +10122,7 @@ async fn translate_subtitle_with_job(
         )
         .await
         {
-            Ok((_, cue_count)) => {
+            Ok(TranslateOutcome::Translated(_, cue_count)) => {
                 if media_for_bg.media_type == "tv" && local_path_bg.is_dir() {
                     recompute_series_subtitle_status(
                         &state_bg.db,
@@ -9998,6 +10154,15 @@ async fn translate_subtitle_with_job(
                             Some(&format!("翻译 {cue_count} 条对白 → {saved_str_bg}")),
                             None,
                         )
+                        .await;
+                    state_bg.jobs.unregister(jid);
+                }
+            }
+            Ok(TranslateOutcome::SkippedLive(reason)) => {
+                if let Some(jid) = job_id {
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "completed", Some(reason), None)
                         .await;
                     state_bg.jobs.unregister(jid);
                 }
@@ -12128,5 +12293,45 @@ mod tests {
         assert!(!has_hardcoded_chinese_fansub_mp4(std::path::Path::new(
             "[SweetSub][FLCL Alternative][01][720P][CHS].mkv"
         )));
+    }
+
+    #[tokio::test]
+    async fn should_skip_media_live_reacts_immediately_to_ignored_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&dir.path().join("live_skip.db")).await.unwrap();
+        let item = db
+            .upsert_jellyfin_media(
+                99999,
+                "tv",
+                "测试剧集",
+                None,
+                Some(2024),
+                None,
+                false,
+                "jf-99999",
+                Some("/media/Show/Test"),
+                "missing",
+                Some("缺中字"),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(should_skip_media_live(&db, item.id).await.is_none());
+
+        sqlx::query("UPDATE media_items SET subtitle_status = 'ignored' WHERE id = ?")
+            .bind(item.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(should_skip_media_live(&db, item.id)
+            .await
+            .is_some_and(|r| r.contains("无需字幕")));
+
+        db.delete_media(item.id).await.unwrap();
+        assert!(should_skip_media_live(&db, item.id)
+            .await
+            .is_some_and(|r| r.contains("删除")));
     }
 }
