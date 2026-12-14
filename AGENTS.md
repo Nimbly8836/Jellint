@@ -9,6 +9,7 @@ This document defines the mandatory product principles, visual design system, co
 Every feature, default, API, and UI control MUST prioritize **effortless usability and zero cognitive load**:
 
 - **Automate first, configure last**: If code can infer, verify, or self-heal it (multilingual titles, season probing, timing alignment, rejection blacklisting), do it automatically—never make the user repeat manual work.
+- **Turn every one-off fix into permanent automation**: Whenever asked to diagnose or fix a concrete media/NAS/subtitle issue (mis-scraped show, duplicate rip, franchise pack, subtitle stacking, wrong season), never stop at a manual one-off cleanup—always design and ship automatic detection, prevention, or one-click self-healing (with regression tests) so the same class of problem is handled automatically next time.
 - **Zero-config sensible defaults**: Work out of the box with safe defaults. Only add a setting when truly unavoidable, and clearly separate required vs optional config.
 - **One obvious action, instant feedback**: Every screen/dialog has a clear primary action; every click gives immediate feedback, guards against double-clicks, and refreshes live counts.
 - **Human language over jargon**: Errors and statuses must state *what happened* and *what to do next* in plain language—never surface raw internal codes without context.
