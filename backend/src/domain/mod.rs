@@ -131,6 +131,30 @@ impl Default for OrganizerSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LlmModelProfile {
+    #[serde(default)]
+    pub name: String,
+    /// Optional OpenAI-compatible Base URL; empty inherits primary `llm_base_url`.
+    #[serde(default)]
+    pub base_url: String,
+    /// Optional API key; empty inherits primary `llm_api_key`.
+    #[serde(default)]
+    pub api_key: String,
+    pub model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLlmEndpoint {
+    pub key: String,
+    pub label: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SubtitleSettings {
     #[serde(default = "default_sub_languages")]
     pub languages: Vec<String>,
@@ -154,6 +178,12 @@ pub struct SubtitleSettings {
     pub llm_api_key: String,
     #[serde(default = "default_llm_model")]
     pub llm_model: String,
+    /// Additional translation/review models for automatic failover or round-robin load spreading.
+    #[serde(default)]
+    pub llm_fallback_models: Vec<LlmModelProfile>,
+    /// Multi-model scheduling strategy: `"failover"` (priority order) or `"round_robin"` (spread RPM).
+    #[serde(default = "default_llm_routing_strategy")]
+    pub llm_routing_strategy: String,
     #[serde(default = "default_true")]
     pub llm_bilingual_ass: bool,
     #[serde(default = "default_true")]
@@ -213,6 +243,84 @@ fn default_llm_model() -> String {
     "gpt-4o-mini".to_string()
 }
 
+fn default_llm_routing_strategy() -> String {
+    "failover".to_string()
+}
+
+impl SubtitleSettings {
+    /// Resolves the ordered, deduplicated list of enabled LLM endpoints (primary model(s) first,
+    /// followed by enabled `llm_fallback_models` inheriting blank `base_url` / `api_key`).
+    pub fn resolved_llm_endpoints(&self) -> Vec<ResolvedLlmEndpoint> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let primary_base = self.llm_base_url.trim().trim_end_matches('/').to_string();
+        let primary_key = self.llm_api_key.trim().to_string();
+
+        if !primary_base.is_empty() {
+            for raw_model in self.llm_model.split([',', '\n', ';']) {
+                let model = raw_model.trim();
+                if model.is_empty() {
+                    continue;
+                }
+                let key = format!("{primary_base}::{model}");
+                if seen.insert(key.clone()) {
+                    out.push(ResolvedLlmEndpoint {
+                        key,
+                        label: model.to_string(),
+                        base_url: primary_base.clone(),
+                        api_key: primary_key.clone(),
+                        model: model.to_string(),
+                    });
+                }
+            }
+        }
+
+        for prof in &self.llm_fallback_models {
+            if !prof.enabled {
+                continue;
+            }
+            let model = prof.model.trim();
+            if model.is_empty() {
+                continue;
+            }
+            let base = if prof.base_url.trim().is_empty() {
+                primary_base.clone()
+            } else {
+                prof.base_url.trim().trim_end_matches('/').to_string()
+            };
+            if base.is_empty() {
+                continue;
+            }
+            let api_key = if prof.api_key.trim().is_empty() {
+                primary_key.clone()
+            } else {
+                prof.api_key.trim().to_string()
+            };
+            let key = format!("{base}::{model}");
+            if seen.insert(key.clone()) {
+                let label = if prof.name.trim().is_empty() {
+                    model.to_string()
+                } else {
+                    format!("{} ({model})", prof.name.trim())
+                };
+                out.push(ResolvedLlmEndpoint {
+                    key,
+                    label,
+                    base_url: base,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+        }
+
+        out
+    }
+
+    pub fn has_llm_configured(&self) -> bool {
+        !self.resolved_llm_endpoints().is_empty()
+    }
+}
+
 impl Default for SubtitleSettings {
     fn default() -> Self {
         Self {
@@ -227,6 +335,8 @@ impl Default for SubtitleSettings {
             llm_base_url: default_llm_base_url(),
             llm_api_key: String::new(),
             llm_model: default_llm_model(),
+            llm_fallback_models: Vec::new(),
+            llm_routing_strategy: default_llm_routing_strategy(),
             llm_bilingual_ass: true,
             llm_cultural_notes: true,
             llm_review_enabled: true,

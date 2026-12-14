@@ -66,138 +66,147 @@ impl LlmReviewer {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.settings.llm_review_enabled
-            && !self.settings.llm_base_url.trim().is_empty()
-            && !self.settings.llm_model.trim().is_empty()
+        self.settings.llm_review_enabled && self.settings.has_llm_configured()
     }
 
     async fn call_json_review(&self, system_prompt: &str, user_payload: &str) -> AppResult<LlmReviewVerdict> {
-        let base = self.settings.llm_base_url.trim().trim_end_matches('/');
-        if base.is_empty() || self.settings.llm_model.trim().is_empty() {
+        let endpoints = self.settings.resolved_llm_endpoints();
+        if endpoints.is_empty() {
             return Err(AppError::BadRequest(
                 "请先在「设置 → 字幕 & LLM」配置 LLM Base URL 和模型".into(),
             ));
         }
 
-        // Check circuit breaker before issuing any HTTP request
+        // Check pool-level circuit breaker before issuing any HTTP request
         if let Err(msg) = llm_guard::check_available(&self.settings) {
             return Err(AppError::Upstream(msg));
         }
 
-        // Attempt 1: standard OpenAI chat payload.
-        // If upstream returns HTTP 400 (e.g. a routed model that rejects `temperature` or `system` role),
-        // fall back to a minimal single-user-message payload without `temperature`.
-        // On HTTP 429, trip the circuit breaker immediately and stop without hammering the endpoint.
         let mut last_err = String::new();
-        let mut use_minimal = false;
-
-        for attempt in 0..2 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+        for ep in &endpoints {
+            if llm_guard::check_endpoint_available(&self.settings, &ep.key).is_err() {
+                continue;
             }
-            if let Err(msg) = llm_guard::check_available(&self.settings) {
-                return Err(AppError::Upstream(msg));
-            }
-            llm_guard::pace_request(&self.settings).await;
-
-            let body = if use_minimal {
-                json!({
-                    "model": self.settings.llm_model,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": format!("{system_prompt}\n\nInput:\n{user_payload}")
-                        }
-                    ]
-                })
-            } else {
-                json!({
-                    "model": self.settings.llm_model,
-                    "temperature": 0.1,
-                    "messages": [
-                        { "role": "system", "content": system_prompt },
-                        { "role": "user", "content": user_payload }
-                    ]
-                })
-            };
-
-            let mut req = self
-                .http
-                .post(format!("{base}/chat/completions"))
-                .timeout(Duration::from_secs(60))
-                .json(&body);
-            if !self.settings.llm_api_key.trim().is_empty() {
-                req = req.bearer_auth(self.settings.llm_api_key.trim());
-            }
-
-            let resp = req.send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let retry_after = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string);
-                let raw_body = resp.text().await.unwrap_or_default();
-
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    let msg = llm_guard::trip_on_429(
-                        &self.settings,
-                        retry_after.as_deref(),
-                        &raw_body,
-                    );
-                    return Err(AppError::Upstream(msg));
+            let mut use_minimal = false;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
+                if llm_guard::check_endpoint_available(&self.settings, &ep.key).is_err() {
+                    break;
+                }
+                llm_guard::pace_endpoint(&self.settings, &ep.key).await;
 
-                let detail = serde_json::from_str::<Value>(&raw_body)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("error")
-                            .and_then(|e| e.get("message").or(Some(e)))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
+                let body = if use_minimal {
+                    json!({
+                        "model": ep.model,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": format!("{system_prompt}\n\nInput:\n{user_payload}")
+                            }
+                        ]
                     })
-                    .unwrap_or_else(|| raw_body.trim().to_string());
-                let preview: String = detail.chars().take(220).collect();
-                last_err = if preview.is_empty() {
-                    format!("LLM 审核请求返回 HTTP {status}")
                 } else {
-                    format!("LLM 审核请求返回 HTTP {status}（{preview}）")
+                    json!({
+                        "model": ep.model,
+                        "temperature": 0.1,
+                        "messages": [
+                            { "role": "system", "content": system_prompt },
+                            { "role": "user", "content": user_payload }
+                        ]
+                    })
                 };
 
-                if status == reqwest::StatusCode::BAD_REQUEST && !use_minimal {
-                    use_minimal = true;
-                    continue;
+                let mut req = self
+                    .http
+                    .post(format!("{}/chat/completions", ep.base_url))
+                    .timeout(Duration::from_secs(60))
+                    .json(&body);
+                if !ep.api_key.is_empty() {
+                    req = req.bearer_auth(&ep.api_key);
                 }
-                if status.is_server_error() {
-                    continue;
+
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("[{}] 网络请求异常：{e}", ep.label);
+                        break;
+                    }
+                };
+                let status = resp.status();
+                if !status.is_success() {
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    let raw_body = resp.text().await.unwrap_or_default();
+
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        let msg = llm_guard::trip_endpoint_on_429(
+                            &self.settings,
+                            &ep.key,
+                            retry_after.as_deref(),
+                            &raw_body,
+                        );
+                        last_err = format!("[{}] {msg}", ep.label);
+                        break; // Fail over to next model immediately!
+                    }
+
+                    let detail = serde_json::from_str::<Value>(&raw_body)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("error")
+                                .and_then(|e| e.get("message").or(Some(e)))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                        .unwrap_or_else(|| raw_body.trim().to_string());
+                    let preview: String = detail.chars().take(220).collect();
+                    last_err = if preview.is_empty() {
+                        format!("[{}] LLM 审核请求返回 HTTP {status}", ep.label)
+                    } else {
+                        format!("[{}] LLM 审核请求返回 HTTP {status}（{preview}）", ep.label)
+                    };
+
+                    if status == reqwest::StatusCode::BAD_REQUEST && !use_minimal {
+                        use_minimal = true;
+                        continue;
+                    }
+                    if status.is_server_error() {
+                        continue;
+                    }
+                    break;
                 }
-                return Err(AppError::Upstream(last_err));
+
+                llm_guard::record_endpoint_success(&ep.key);
+
+                let val: Value = resp.json().await?;
+                let raw = val
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| AppError::Upstream(format!("[{}] LLM 审核返回空内容", ep.label)))?
+                    .trim();
+
+                let json_slice = raw
+                    .find('{')
+                    .and_then(|start| raw.rfind('}').map(|end| &raw[start..=end]))
+                    .unwrap_or(raw);
+
+                let verdict: LlmReviewVerdict = serde_json::from_str(json_slice).map_err(|e| {
+                    let preview: String = raw.chars().take(160).collect();
+                    AppError::Upstream(format!(
+                        "[{}] LLM 审核 JSON 解析失败: {e} (原文: {preview})",
+                        ep.label
+                    ))
+                })?;
+                return Ok(verdict);
             }
-
-            llm_guard::record_success();
-
-            let val: Value = resp.json().await?;
-            let raw = val
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::Upstream("LLM 审核返回空内容".into()))?
-                .trim();
-
-            let json_slice = raw
-                .find('{')
-                .and_then(|start| raw.rfind('}').map(|end| &raw[start..=end]))
-                .unwrap_or(raw);
-
-            let verdict: LlmReviewVerdict = serde_json::from_str(json_slice).map_err(|e| {
-                let preview: String = raw.chars().take(160).collect();
-                AppError::Upstream(format!("LLM 审核 JSON 解析失败: {e} (原文: {preview})"))
-            })?;
-            return Ok(verdict);
         }
 
         Err(AppError::Upstream(if last_err.is_empty() {

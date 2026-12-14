@@ -3128,6 +3128,7 @@ pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCu
 pub struct OpenAiSubtitleTranslator {
     http: Client,
     settings: SubtitleSettings,
+    rr_cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3155,38 +3156,101 @@ struct TranslatedBatchItem {
 
 impl OpenAiSubtitleTranslator {
     pub fn new(http: Client, settings: SubtitleSettings) -> Self {
-        Self { http, settings }
+        Self {
+            http,
+            settings,
+            rr_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn ordered_endpoints_for_batch(&self) -> Vec<crate::domain::ResolvedLlmEndpoint> {
+        let mut eps = self.settings.resolved_llm_endpoints();
+        if eps.len() > 1 && self.settings.llm_routing_strategy == "round_robin" {
+            let offset = self
+                .rr_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % eps.len();
+            eps.rotate_left(offset);
+        }
+        eps
     }
 
     pub async fn test_connection(&self) -> AppResult<String> {
-        let base = self.settings.llm_base_url.trim().trim_end_matches('/');
-        if base.is_empty() {
+        let eps = self.settings.resolved_llm_endpoints();
+        if eps.is_empty() {
             return Err(AppError::BadRequest(
-                "LLM base URL is not configured".to_string(),
+                "请先配置至少一个 LLM Base URL 和模型名称".to_string(),
             ));
         }
 
-        let mut req = self.http.get(format!("{base}/models"));
-        if !self.settings.llm_api_key.trim().is_empty() {
-            req = req.bearer_auth(self.settings.llm_api_key.trim());
+        // Deduplicate connectivity checks by (base_url, api_key)
+        let mut tested: std::collections::HashMap<(String, String), Result<(), String>> =
+            std::collections::HashMap::new();
+        let mut ok_models: Vec<String> = Vec::new();
+        let mut failed_models: Vec<String> = Vec::new();
+
+        for ep in &eps {
+            let pair = (ep.base_url.clone(), ep.api_key.clone());
+            let status = if let Some(cached) = tested.get(&pair) {
+                cached.clone()
+            } else {
+                let mut req = self
+                    .http
+                    .get(format!("{}/models", ep.base_url))
+                    .timeout(Duration::from_secs(12));
+                if !ep.api_key.is_empty() {
+                    req = req.bearer_auth(&ep.api_key);
+                }
+                let res = match req.send().await {
+                    Ok(resp) if resp.status().is_success() => Ok(()),
+                    Ok(resp) => Err(format!("HTTP {}", resp.status())),
+                    Err(e) => Err(e.to_string()),
+                };
+                tested.insert(pair, res.clone());
+                res
+            };
+
+            match status {
+                Ok(()) => ok_models.push(ep.label.clone()),
+                Err(e) => failed_models.push(format!("{} ({e})", ep.label)),
+            }
         }
 
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
+        if ok_models.is_empty() {
             return Err(AppError::Upstream(format!(
-                "LLM endpoint returned HTTP {}",
-                resp.status()
+                "全部 LLM 端点连接失败：{}",
+                failed_models.join("；")
             )));
         }
-        Ok(format!(
-            "Connected to LLM endpoint ({})",
-            self.settings.llm_model
-        ))
+
+        let strategy_zh = if self.settings.llm_routing_strategy == "round_robin" {
+            "轮询分摊"
+        } else {
+            "主备切换"
+        };
+        if failed_models.is_empty() {
+            Ok(format!(
+                "已连通 {}/{} 个模型（{}）：{}",
+                ok_models.len(),
+                eps.len(),
+                strategy_zh,
+                ok_models.join("、")
+            ))
+        } else {
+            Ok(format!(
+                "已连通 {}/{} 个模型（{}）：{}；异常：{}",
+                ok_models.len(),
+                eps.len(),
+                strategy_zh,
+                ok_models.join("、"),
+                failed_models.join("；")
+            ))
+        }
     }
 
     /// Translates a batch of cleaned dialogue cues into Simplified Chinese with optional cultural notes.
-    /// Includes automatic retries (for 502/503/504/429/timeouts) and recursive batch-splitting fallback
-    /// so flaky or slow upstream LLM routers do not abort long movie translations.
+    /// Supports multi-model failover / round-robin load spreading with per-model 429 cooldown isolation,
+    /// retries for transient 5xx/timeouts, and recursive batch-splitting fallback.
     pub fn translate_batch<'a>(
         &'a self,
         media_title: &'a str,
@@ -3197,34 +3261,63 @@ impl OpenAiSubtitleTranslator {
                 return Ok(());
             }
 
+            let endpoints = self.ordered_endpoints_for_batch();
+            if endpoints.is_empty() {
+                return Err(AppError::BadRequest(
+                    "请先在「设置 → 字幕与 LLM」中配置至少一个模型".to_string(),
+                ));
+            }
+
+            let max_rounds: u32 = if endpoints.len() > 1 { 2 } else { 3 };
             let mut last_err: Option<AppError> = None;
-            for attempt in 0..3u32 {
+
+            for round in 0..max_rounds {
                 if let Err(msg) = llm_guard::check_available(&self.settings) {
                     return Err(AppError::Upstream(msg));
                 }
-                match self.translate_batch_once(media_title, cues).await {
-                    Ok(()) => return Ok(()),
-                    Err(err) => {
-                        // Stop immediately if HTTP 429 tripped the circuit breaker (preserve checkpoint!)
-                        if llm_guard::is_tripped(&self.settings) {
-                            return Err(err);
-                        }
-                        tracing::warn!(
-                            attempt = attempt + 1,
-                            batch_len = cues.len(),
-                            error = %err,
-                            "LLM subtitle batch failed, will retry"
-                        );
-                        last_err = Some(err);
-                        if attempt < 2 {
-                            let delay_ms = 1500 * u64::from(attempt + 1);
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+
+                let mut tried_any = false;
+                for ep in &endpoints {
+                    if llm_guard::check_endpoint_available(&self.settings, &ep.key).is_err() {
+                        continue;
+                    }
+                    tried_any = true;
+                    match self
+                        .translate_batch_once_on(ep, media_title, cues)
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            // If ALL configured models are now cooling down, abort immediately to preserve checkpoint
+                            if llm_guard::is_tripped(&self.settings) {
+                                return Err(err);
+                            }
+                            tracing::warn!(
+                                round = round + 1,
+                                model = %ep.label,
+                                batch_len = cues.len(),
+                                error = %err,
+                                "LLM subtitle batch failed on model, failing over to next available model"
+                            );
+                            last_err = Some(err);
                         }
                     }
                 }
+
+                if !tried_any || llm_guard::is_tripped(&self.settings) {
+                    if let Err(msg) = llm_guard::check_available(&self.settings) {
+                        return Err(AppError::Upstream(msg));
+                    }
+                    break;
+                }
+
+                if round + 1 < max_rounds {
+                    let delay_ms = 1500 * u64::from(round + 1);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
             }
 
-            // If retries failed and batch can still be halved, split and translate each half independently
+            // If retries failed across models and batch can still be halved, split and translate each half independently
             if cues.len() > 4 && !llm_guard::is_tripped(&self.settings) {
                 let mid = cues.len() / 2;
                 tracing::warn!(
@@ -3245,12 +3338,12 @@ impl OpenAiSubtitleTranslator {
         })
     }
 
-    async fn translate_batch_once(
+    async fn translate_batch_once_on(
         &self,
+        ep: &crate::domain::ResolvedLlmEndpoint,
         media_title: &str,
         cues: &mut [DialogueCue],
     ) -> AppResult<()> {
-        let base = self.settings.llm_base_url.trim().trim_end_matches('/');
         let notes_instruction = if self.settings.llm_cultural_notes {
             "If a cue contains an untranslatable pun, slang, or cultural reference, include a concise Chinese `note` (<=25 chars) for top-of-screen display; otherwise set `note` to null."
         } else {
@@ -3270,7 +3363,7 @@ impl OpenAiSubtitleTranslator {
             .collect();
 
         let body = json!({
-            "model": self.settings.llm_model,
+            "model": ep.model,
             "temperature": 0.2,
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -3278,18 +3371,18 @@ impl OpenAiSubtitleTranslator {
             ]
         });
 
-        if let Err(msg) = llm_guard::check_available(&self.settings) {
+        if let Err(msg) = llm_guard::check_endpoint_available(&self.settings, &ep.key) {
             return Err(AppError::Upstream(msg));
         }
-        llm_guard::pace_request(&self.settings).await;
+        llm_guard::pace_endpoint(&self.settings, &ep.key).await;
 
         let mut req = self
             .http
-            .post(format!("{base}/chat/completions"))
+            .post(format!("{}/chat/completions", ep.base_url))
             .timeout(Duration::from_secs(45))
             .json(&body);
-        if !self.settings.llm_api_key.trim().is_empty() {
-            req = req.bearer_auth(self.settings.llm_api_key.trim());
+        if !ep.api_key.is_empty() {
+            req = req.bearer_auth(&ep.api_key);
         }
 
         let resp = req.send().await?;
@@ -3302,31 +3395,33 @@ impl OpenAiSubtitleTranslator {
                 .map(ToString::to_string);
             let raw_body = resp.text().await.unwrap_or_default();
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let msg = llm_guard::trip_on_429(
+                let msg = llm_guard::trip_endpoint_on_429(
                     &self.settings,
+                    &ep.key,
                     retry_after.as_deref(),
                     &raw_body,
                 );
-                return Err(AppError::Upstream(format!(
-                    "{msg}；已保留当前翻译断点，冷却结束后点「重试」可继续"
-                )));
+                return Err(AppError::Upstream(format!("[{}] {msg}", ep.label)));
             }
             let preview: String = raw_body.trim().chars().take(200).collect();
             return Err(AppError::Upstream(if preview.is_empty() {
-                format!("LLM translation request failed with HTTP {status}")
+                format!("[{}] LLM translation request failed with HTTP {status}", ep.label)
             } else {
-                format!("LLM translation request failed with HTTP {status} ({preview})")
+                format!(
+                    "[{}] LLM translation request failed with HTTP {status} ({preview})",
+                    ep.label
+                )
             }));
         }
 
-        llm_guard::record_success();
+        llm_guard::record_endpoint_success(&ep.key);
 
         let parsed: ChatCompletionResponse = resp.json().await?;
         let raw_content = parsed
             .choices
             .first()
             .map(|c| c.message.content.trim())
-            .ok_or_else(|| AppError::Upstream("LLM returned empty choices".into()))?;
+            .ok_or_else(|| AppError::Upstream(format!("[{}] LLM returned empty choices", ep.label)))?;
 
         let json_slice = raw_content
             .find('[')
@@ -3345,9 +3440,10 @@ impl OpenAiSubtitleTranslator {
             }
         }
         if applied == 0 {
-            return Err(AppError::Upstream(
-                "LLM 返回了空翻译结果（未匹配到任何对白编号）".to_string(),
-            ));
+            return Err(AppError::Upstream(format!(
+                "[{}] LLM 返回了空翻译结果（未匹配到任何对白编号）",
+                ep.label
+            )));
         }
 
         Ok(())

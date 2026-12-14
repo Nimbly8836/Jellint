@@ -2,6 +2,8 @@ import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
 import {
+  ArrowDown,
+  ArrowUp,
   Bot,
   CheckCircle2,
   Download,
@@ -239,9 +241,14 @@ export function SettingsPage() {
           },
           {
             label: "LLM 双语引擎",
-            value: form.subtitles.llm_enabled
-              ? form.subtitles.llm_model || "已启用"
-              : "已关闭",
+            value: (() => {
+              if (!form.subtitles.llm_enabled) return "已关闭"
+              const extra = (form.subtitles.llm_fallback_models ?? []).filter(
+                (m) => m.enabled && m.model.trim()
+              ).length
+              const base = form.subtitles.llm_model || "已启用"
+              return extra > 0 ? `${base} +${extra}` : base
+            })(),
             icon: Sparkles,
             tone: form.subtitles.llm_enabled
               ? "bg-chart-6/15 text-chart-6"
@@ -1311,9 +1318,10 @@ export function SettingsPage() {
                   />
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="llm-model">模型名称</FieldLabel>
+                  <FieldLabel htmlFor="llm-model">主力模型名称</FieldLabel>
                   <Input
                     id="llm-model"
+                    placeholder="如 gpt-4o-mini / auto:translate（多个同源模型可用逗号分隔）"
                     value={form.subtitles.llm_model}
                     onChange={(e) =>
                       setForm({
@@ -1322,7 +1330,214 @@ export function SettingsPage() {
                       })
                     }
                   />
+                  <FieldDescription>
+                    支持逗号分隔多个同源模型，或在下方「多模型翻译池」添加带独立地址或 API Key 的备用模型。
+                  </FieldDescription>
                 </Field>
+
+                {/* Multi-model Translation Pool */}
+                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-sm font-medium text-foreground">
+                        多模型翻译池（{(form.subtitles.llm_fallback_models ?? []).length} 个扩展模型）
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        每个模型独立计算 429 限流冷却；单个模型限流或报错时自动无缝切换下一个可用模型。
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Select
+                        value={form.subtitles.llm_routing_strategy || "failover"}
+                        onValueChange={(v) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              llm_routing_strategy: String(v ?? "failover"),
+                            },
+                          })
+                        }
+                      >
+                        <SelectTrigger className="h-8 w-36 rounded-lg bg-card/80 text-xs">
+                          <SelectValue>
+                            {form.subtitles.llm_routing_strategy === "round_robin"
+                              ? "轮询分摊 RPM"
+                              : "主备自动切换"}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value="failover">主备自动切换（推荐）</SelectItem>
+                            <SelectItem value="round_robin">轮询分摊 RPM</SelectItem>
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        className="rounded-lg"
+                        onClick={() =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              llm_fallback_models: [
+                                ...(form.subtitles.llm_fallback_models ?? []),
+                                {
+                                  name: "",
+                                  base_url: "",
+                                  api_key: "",
+                                  model: "",
+                                  enabled: true,
+                                },
+                              ],
+                            },
+                          })
+                        }
+                      >
+                        <Plus data-icon="inline-start" />
+                        添加模型
+                      </Button>
+                    </div>
+                  </div>
+
+                  {(form.subtitles.llm_fallback_models ?? []).length > 0 ? (
+                    <div className="flex flex-col gap-2.5">
+                      {(form.subtitles.llm_fallback_models ?? []).map((prof, idx) => {
+                        const list = form.subtitles.llm_fallback_models ?? []
+                        const updateItem = (patch: Partial<typeof prof>) => {
+                          const next = list.map((it, i) =>
+                            i === idx ? { ...it, ...patch } : it
+                          )
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, llm_fallback_models: next },
+                          })
+                        }
+                        const moveItem = (delta: -1 | 1) => {
+                          const target = idx + delta
+                          if (target < 0 || target >= list.length) return
+                          const next = [...list]
+                          const [picked] = next.splice(idx, 1)
+                          next.splice(target, 0, picked)
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, llm_fallback_models: next },
+                          })
+                        }
+                        const removeItem = () => {
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              llm_fallback_models: list.filter((_, i) => i !== idx),
+                            },
+                          })
+                        }
+                        return (
+                          <div
+                            key={idx}
+                            className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-card/85 p-3"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <Badge variant="secondary" className="shrink-0 tabular-nums">
+                                  备用 #{idx + 1}
+                                </Badge>
+                                <Input
+                                  placeholder="备注名称（选填，如 DeepSeek / 本地 Ollama）"
+                                  value={prof.name}
+                                  onChange={(e) => updateItem({ name: e.target.value })}
+                                  className="h-8 max-w-xs text-xs"
+                                />
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <Switch
+                                  checked={prof.enabled}
+                                  onCheckedChange={(checked) =>
+                                    updateItem({ enabled: checked })
+                                  }
+                                  aria-label="启用该模型"
+                                />
+                                <Button
+                                  type="button"
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  disabled={idx === 0}
+                                  aria-label="上移优先级"
+                                  onClick={() => moveItem(-1)}
+                                >
+                                  <ArrowUp />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  disabled={idx === list.length - 1}
+                                  aria-label="下移优先级"
+                                  onClick={() => moveItem(1)}
+                                >
+                                  <ArrowDown />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  aria-label="删除模型"
+                                  onClick={removeItem}
+                                >
+                                  <Trash2 />
+                                </Button>
+                              </div>
+                            </div>
+                            <div className="grid gap-2.5 sm:grid-cols-3">
+                              <div className="flex flex-col gap-1">
+                                <span className="text-[11px] font-medium text-muted-foreground">
+                                  模型名称 *
+                                </span>
+                                <Input
+                                  placeholder="如 deepseek-chat / gemini-2.5-flash"
+                                  value={prof.model}
+                                  onChange={(e) => updateItem({ model: e.target.value })}
+                                  className="h-8 text-xs"
+                                />
+                              </div>
+                              <div className="flex flex-col gap-1">
+                                <span className="text-[11px] font-medium text-muted-foreground">
+                                  独立 Base URL（留空沿用主力）
+                                </span>
+                                <Input
+                                  placeholder="留空则沿用上方主力 Base URL"
+                                  value={prof.base_url}
+                                  onChange={(e) => updateItem({ base_url: e.target.value })}
+                                  className="h-8 text-xs"
+                                />
+                              </div>
+                              <div className="flex flex-col gap-1">
+                                <span className="text-[11px] font-medium text-muted-foreground">
+                                  独立 API Key（留空沿用主力）
+                                </span>
+                                <Input
+                                  type="password"
+                                  placeholder="留空则沿用上方主力 API Key"
+                                  value={prof.api_key}
+                                  onChange={(e) => updateItem({ api_key: e.target.value })}
+                                  className="h-8 text-xs"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      暂未添加额外模型。点击右上角「添加模型」即可接入多个免费/备用模型，避免单个模型限流中断翻译。
+                    </p>
+                  )}
+                </div>
                 <Field orientation="horizontal">
                   <FieldLabel htmlFor="llm-bilingual">输出 1080p 双语样式化 ASS</FieldLabel>
                   <Switch

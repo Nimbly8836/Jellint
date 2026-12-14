@@ -52,6 +52,14 @@ export interface OrganizerSettings {
   episode_file_template: string
 }
 
+export interface LlmModelProfile {
+  name: string
+  base_url: string
+  api_key: string
+  model: string
+  enabled: boolean
+}
+
 export interface SubtitleSettings {
   languages: string[]
   auto_download: boolean
@@ -64,6 +72,8 @@ export interface SubtitleSettings {
   llm_base_url: string
   llm_api_key: string
   llm_model: string
+  llm_fallback_models: LlmModelProfile[]
+  llm_routing_strategy: "failover" | "round_robin" | string
   llm_bilingual_ass: boolean
   llm_cultural_notes: boolean
   llm_review_enabled: boolean

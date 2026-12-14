@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -5,20 +6,24 @@ use serde_json::Value;
 
 use crate::domain::SubtitleSettings;
 
-struct GuardState {
+#[derive(Default)]
+struct EndpointGuard {
     cooldown_until: Option<Instant>,
     last_reason: String,
     last_request_at: Option<Instant>,
 }
 
+struct GuardState {
+    endpoints: HashMap<String, EndpointGuard>,
+}
+
 static LLM_GUARD: OnceLock<Mutex<GuardState>> = OnceLock::new();
+const DEFAULT_ENDPOINT_KEY: &str = "__default__";
 
 fn state() -> &'static Mutex<GuardState> {
     LLM_GUARD.get_or_init(|| {
         Mutex::new(GuardState {
-            cooldown_until: None,
-            last_reason: String::new(),
-            last_request_at: None,
+            endpoints: HashMap::new(),
         })
     })
 }
@@ -37,8 +42,20 @@ fn format_duration_zh(secs: u64) -> String {
     }
 }
 
-/// Checks whether the LLM circuit breaker is currently open (cooling down after HTTP 429).
-pub fn check_available(settings: &SubtitleSettings) -> Result<(), String> {
+fn active_keys_for_settings(settings: &SubtitleSettings) -> Vec<String> {
+    let eps = settings.resolved_llm_endpoints();
+    if eps.is_empty() {
+        vec![DEFAULT_ENDPOINT_KEY.to_string()]
+    } else {
+        eps.into_iter().map(|e| e.key).collect()
+    }
+}
+
+/// Checks whether a specific LLM endpoint (`base_url::model`) is currently available.
+pub fn check_endpoint_available(
+    settings: &SubtitleSettings,
+    endpoint_key: &str,
+) -> Result<(), String> {
     if !settings.llm_circuit_breaker_enabled {
         return Ok(());
     }
@@ -46,48 +63,113 @@ pub fn check_available(settings: &SubtitleSettings) -> Result<(), String> {
     let Ok(mut guard) = state().lock() else {
         return Ok(());
     };
-    if let Some(until) = guard.cooldown_until {
-        if until > now {
-            let rem = until.saturating_duration_since(now).as_secs().max(1);
-            let reason = if guard.last_reason.is_empty() {
-                "触发 HTTP 429 限流".to_string()
-            } else {
-                guard.last_reason.clone()
-            };
-            return Err(format!(
-                "LLM 熔断冷却中（剩余 {}，原因：{}）",
-                format_duration_zh(rem),
-                reason
-            ));
+    if let Some(ep) = guard.endpoints.get_mut(endpoint_key) {
+        if let Some(until) = ep.cooldown_until {
+            if until > now {
+                let rem = until.saturating_duration_since(now).as_secs().max(1);
+                let reason = if ep.last_reason.is_empty() {
+                    "触发 HTTP 429 限流".to_string()
+                } else {
+                    ep.last_reason.clone()
+                };
+                return Err(format!(
+                    "LLM 熔断冷却中（剩余 {}，原因：{}）",
+                    format_duration_zh(rem),
+                    reason
+                ));
+            }
+            ep.cooldown_until = None;
+            ep.last_reason.clear();
         }
-        guard.cooldown_until = None;
-        guard.last_reason.clear();
     }
     Ok(())
 }
 
-/// Returns true if the circuit breaker is currently open (used to stop retry loops immediately on 429).
+/// Checks whether at least ONE configured LLM endpoint in the pool is currently available.
+/// Only returns `Err` when EVERY configured model is simultaneously cooling down.
+pub fn check_available(settings: &SubtitleSettings) -> Result<(), String> {
+    if !settings.llm_circuit_breaker_enabled {
+        return Ok(());
+    }
+    let keys = active_keys_for_settings(settings);
+    let now = Instant::now();
+    let Ok(mut guard) = state().lock() else {
+        return Ok(());
+    };
+
+    let mut soonest_rem: Option<u64> = None;
+    let mut sample_reason = String::new();
+
+    for key in &keys {
+        let Some(ep) = guard.endpoints.get_mut(key) else {
+            return Ok(());
+        };
+        match ep.cooldown_until {
+            Some(until) if until > now => {
+                let rem = until.saturating_duration_since(now).as_secs().max(1);
+                if soonest_rem.is_none_or(|cur| rem < cur) {
+                    soonest_rem = Some(rem);
+                    sample_reason = ep.last_reason.clone();
+                }
+            }
+            _ => {
+                ep.cooldown_until = None;
+                ep.last_reason.clear();
+                return Ok(());
+            }
+        }
+    }
+
+    let rem = soonest_rem.unwrap_or(1);
+    let reason = if sample_reason.is_empty() {
+        "触发 HTTP 429 限流".to_string()
+    } else {
+        sample_reason
+    };
+    if keys.len() > 1 {
+        Err(format!(
+            "全部 {} 个 LLM 模型均在熔断冷却中（最快 {} 后恢复，原因：{}）",
+            keys.len(),
+            format_duration_zh(rem),
+            reason
+        ))
+    } else {
+        Err(format!(
+            "LLM 熔断冷却中（剩余 {}，原因：{}）",
+            format_duration_zh(rem),
+            reason
+        ))
+    }
+}
+
+/// Returns true only when ALL configured LLM endpoints are currently cooling down.
 pub fn is_tripped(settings: &SubtitleSettings) -> bool {
     check_available(settings).is_err()
 }
 
-/// Returns remaining cooldown seconds if the circuit breaker is currently active.
+/// Returns the soonest remaining cooldown seconds if ALL configured LLM endpoints are cooling down.
 pub fn remaining_cooldown_secs(settings: &SubtitleSettings) -> Option<u64> {
     if !settings.llm_circuit_breaker_enabled {
         return None;
     }
+    let keys = active_keys_for_settings(settings);
     let now = Instant::now();
     let guard = state().lock().ok()?;
-    let until = guard.cooldown_until?;
-    if until > now {
-        Some(until.saturating_duration_since(now).as_secs().max(1))
-    } else {
-        None
+    let mut soonest: Option<u64> = None;
+    for key in &keys {
+        let ep = guard.endpoints.get(key)?;
+        let until = ep.cooldown_until?;
+        if until <= now {
+            return None;
+        }
+        let rem = until.saturating_duration_since(now).as_secs().max(1);
+        soonest = Some(soonest.map_or(rem, |cur| cur.min(rem)));
     }
+    soonest
 }
 
-/// Gently spaces out consecutive LLM requests according to `settings.llm_min_interval_ms`.
-pub async fn pace_request(settings: &SubtitleSettings) {
+/// Gently spaces out consecutive requests for a specific LLM endpoint according to `llm_min_interval_ms`.
+pub async fn pace_endpoint(settings: &SubtitleSettings, endpoint_key: &str) {
     let min_ms = settings.llm_min_interval_ms;
     if min_ms == 0 {
         return;
@@ -97,18 +179,31 @@ pub async fn pace_request(settings: &SubtitleSettings) {
         let Ok(mut guard) = state().lock() else {
             return;
         };
+        let ep = guard
+            .endpoints
+            .entry(endpoint_key.to_string())
+            .or_default();
         let now = Instant::now();
-        let next_slot = match guard.last_request_at {
+        let next_slot = match ep.last_request_at {
             Some(prev) if prev + min_gap > now => prev + min_gap,
             _ => now,
         };
-        guard.last_request_at = Some(next_slot);
+        ep.last_request_at = Some(next_slot);
         next_slot.saturating_duration_since(now)
     };
 
     if !wait_dur.is_zero() {
         tokio::time::sleep(wait_dur).await;
     }
+}
+
+/// Backwards-compatible wrapper using the default endpoint key.
+pub async fn pace_request(settings: &SubtitleSettings) {
+    let key = active_keys_for_settings(settings)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| DEFAULT_ENDPOINT_KEY.to_string());
+    pace_endpoint(settings, &key).await;
 }
 
 /// Parses retry delay from either HTTP `Retry-After` header (seconds) or JSON `error.retryAtMs` / `retryAtMs`.
@@ -143,10 +238,11 @@ pub fn parse_retry_delay_secs(
     default_secs.clamp(15, 3600)
 }
 
-/// Trips the global LLM circuit breaker when an upstream HTTP 429 is received.
-/// Returns the formatted cooldown message.
-pub fn trip_on_429(
+/// Trips the circuit breaker for a SPECIFIC LLM endpoint when HTTP 429 is received,
+/// leaving other models in the pool immediately available for failover.
+pub fn trip_endpoint_on_429(
     settings: &SubtitleSettings,
+    endpoint_key: &str,
     retry_after_header: Option<&str>,
     body_text: &str,
 ) -> String {
@@ -174,8 +270,12 @@ pub fn trip_on_429(
 
     if settings.llm_circuit_breaker_enabled {
         if let Ok(mut guard) = state().lock() {
-            guard.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
-            guard.last_reason = if preview.is_empty() {
+            let ep = guard
+                .endpoints
+                .entry(endpoint_key.to_string())
+                .or_default();
+            ep.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+            ep.last_reason = if preview.is_empty() {
                 "HTTP 429 限流".to_string()
             } else {
                 preview.clone()
@@ -200,17 +300,38 @@ pub fn trip_on_429(
     }
 }
 
-/// Clears any stale cooldown state after a successful LLM call.
-pub fn record_success() {
+/// Backwards-compatible wrapper tripping the primary endpoint.
+pub fn trip_on_429(
+    settings: &SubtitleSettings,
+    retry_after_header: Option<&str>,
+    body_text: &str,
+) -> String {
+    let key = active_keys_for_settings(settings)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| DEFAULT_ENDPOINT_KEY.to_string());
+    trip_endpoint_on_429(settings, &key, retry_after_header, body_text)
+}
+
+/// Clears any stale cooldown state for a specific endpoint after a successful call.
+pub fn record_endpoint_success(endpoint_key: &str) {
     if let Ok(mut guard) = state().lock() {
-        guard.cooldown_until = None;
-        guard.last_reason.clear();
+        if let Some(ep) = guard.endpoints.get_mut(endpoint_key) {
+            ep.cooldown_until = None;
+            ep.last_reason.clear();
+        }
     }
+}
+
+/// Clears stale cooldown state for the primary/default endpoint.
+pub fn record_success() {
+    record_endpoint_success(DEFAULT_ENDPOINT_KEY);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::LlmModelProfile;
 
     #[test]
     fn parses_retry_after_header_and_retry_at_ms_body() {
@@ -219,5 +340,40 @@ mod tests {
         assert_eq!(parse_retry_delay_secs(None, body, 300, 1_000_000), 420);
         // Falls back to default when body has no retry info
         assert_eq!(parse_retry_delay_secs(None, "{}", 240, 1_000_000), 240);
+    }
+
+    #[test]
+    fn isolates_429_cooldown_per_model_endpoint() {
+        let mut settings = SubtitleSettings::default();
+        settings.llm_base_url = "https://pool-test.local/v1".to_string();
+        settings.llm_model = "model-a".to_string();
+        settings.llm_fallback_models = vec![LlmModelProfile {
+            name: "Backup".to_string(),
+            base_url: String::new(), // inherits primary base_url
+            api_key: String::new(),
+            model: "model-b".to_string(),
+            enabled: true,
+        }];
+        let eps = settings.resolved_llm_endpoints();
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].base_url, "https://pool-test.local/v1");
+        assert_eq!(eps[1].base_url, "https://pool-test.local/v1");
+
+        // Trip only model-a -> model-b and overall pool remain available!
+        let _ = trip_endpoint_on_429(&settings, &eps[0].key, Some("60"), "");
+        assert!(check_endpoint_available(&settings, &eps[0].key).is_err());
+        assert!(check_endpoint_available(&settings, &eps[1].key).is_ok());
+        assert!(check_available(&settings).is_ok());
+        assert!(!is_tripped(&settings));
+
+        // Trip model-b too -> now entire pool is tripped with soonest cooldown (30s)
+        let _ = trip_endpoint_on_429(&settings, &eps[1].key, Some("30"), "");
+        assert!(is_tripped(&settings));
+        let rem = remaining_cooldown_secs(&settings).unwrap();
+        assert!(rem <= 30 && rem >= 25, "got rem={rem}");
+
+        // Clean up global guard state for test hygiene
+        record_endpoint_success(&eps[0].key);
+        record_endpoint_success(&eps[1].key);
     }
 }

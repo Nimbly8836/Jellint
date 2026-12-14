@@ -4823,9 +4823,7 @@ async fn retry_job(
     //     prioritizing whichever title was mid-checkpoint in `job.summary`!
     if job.title.starts_with("LLM 英文兜底翻译") {
         let settings = state.db.get_app_settings(&state.config).await?;
-        if settings.subtitles.llm_base_url.trim().is_empty()
-            || settings.subtitles.llm_model.trim().is_empty()
-        {
+        if !settings.subtitles.has_llm_configured() {
             return Err(AppError::BadRequest(
                 "请先在「设置 → 字幕与 LLM」中配置 LLM Base URL 与模型名称".into(),
             ));
@@ -5280,8 +5278,7 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
     // 6. Optional LLM bilingual ASS fallback (at most 1 missing movie or series per cycle to stay gentle on quota)
     if ap.auto_llm_translate_fallback
         && settings.subtitles.llm_enabled
-        && !settings.subtitles.llm_base_url.trim().is_empty()
-        && !settings.subtitles.llm_model.trim().is_empty()
+        && settings.subtitles.has_llm_configured()
         && llm_guard::check_available(&settings.subtitles).is_ok()
     {
         if let Ok(all_media) = state.db.list_media().await {
@@ -7340,8 +7337,7 @@ async fn auto_grab_subtitles_with_job(
 ) -> AppResult<AutoGrabSubtitlesResponse> {
     let settings = state.db.get_app_settings(&state.config).await?;
     let min_score = input.min_score.unwrap_or(settings.subtitles.min_auto_score);
-    let llm_configured = !settings.subtitles.llm_base_url.trim().is_empty()
-        && !settings.subtitles.llm_model.trim().is_empty();
+    let llm_configured = settings.subtitles.has_llm_configured();
     let fallback_active = input.fallback_llm.unwrap_or(llm_configured) && llm_configured;
     let job_title = if fallback_active {
         format!("自动补全缺失字幕 + LLM 兜底 (≥{min_score}分)")
@@ -7437,8 +7433,7 @@ async fn execute_auto_grab_subtitles(
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut llm_fallback_media: Vec<(MediaItem, PathBuf)> = Vec::new();
-    let llm_configured = !settings.subtitles.llm_base_url.trim().is_empty()
-        && !settings.subtitles.llm_model.trim().is_empty();
+    let llm_configured = settings.subtitles.has_llm_configured();
     let fallback_llm = input.fallback_llm.unwrap_or(llm_configured) && llm_configured;
 
     for (idx, media) in targets.into_iter().enumerate() {
@@ -8227,8 +8222,7 @@ async fn execute_auto_grab_subtitles(
     let mut llm_queue_job_id: Option<i64> = None;
     if fallback_llm
         && !llm_fallback_media.is_empty()
-        && !settings.subtitles.llm_base_url.trim().is_empty()
-        && !settings.subtitles.llm_model.trim().is_empty()
+        && settings.subtitles.has_llm_configured()
     {
         queued_llm_count = llm_fallback_media.len();
         llm_queue_job_id = launch_llm_fallback_queue_job(
@@ -9578,6 +9572,25 @@ async fn translate_single_video_to_ass(
 
     const BATCH_SIZE: usize = 15;
     let total_batches = cues.len().div_ceil(BATCH_SIZE).max(1);
+    let active_endpoints = settings.subtitles.resolved_llm_endpoints();
+    let pool_desc = if active_endpoints.len() > 1 {
+        let strategy = if settings.subtitles.llm_routing_strategy == "round_robin" {
+            "轮询分摊"
+        } else {
+            "主备切换"
+        };
+        let names = active_endpoints
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        format!("{} 个模型（{strategy}：{names}）", active_endpoints.len())
+    } else {
+        active_endpoints
+            .first()
+            .map(|e| e.label.clone())
+            .unwrap_or_else(|| settings.subtitles.llm_model.clone())
+    };
     if let Some(jid) = job_id {
         let _ = state
             .db
@@ -9590,11 +9603,10 @@ async fn translate_single_video_to_ass(
                     total_batches
                 ),
                 &format!(
-                    "{prefix_label}准备翻译：共 {} 条对白，每批 {} 条，共 {} 批，模型 {}",
+                    "{prefix_label}准备翻译：共 {} 条对白，每批 {} 条，共 {} 批，模型 {pool_desc}",
                     cues.len(),
                     BATCH_SIZE,
                     total_batches,
-                    settings.subtitles.llm_model
                 ),
             )
             .await;
@@ -9685,9 +9697,7 @@ async fn translate_subtitle_with_job(
         .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
     let settings = state.db.get_app_settings(&state.config).await?;
 
-    if settings.subtitles.llm_base_url.trim().is_empty()
-        || settings.subtitles.llm_model.trim().is_empty()
-    {
+    if !settings.subtitles.has_llm_configured() {
         return Err(AppError::BadRequest(
             "请先在「设置 → 字幕 & LLM」中填写 LLM Base URL 和模型名称".into(),
         ));
