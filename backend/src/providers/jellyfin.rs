@@ -8,6 +8,12 @@ use crate::domain::JellyfinSettings;
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct JellyfinBoxSet {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JellyfinLibrary {
     pub id: String,
     pub name: String,
@@ -381,6 +387,132 @@ impl JellyfinClient {
             )));
         }
         Ok(())
+    }
+
+    /// Lists existing BoxSet collections on the Jellyfin server.
+    pub async fn list_collections(&self) -> AppResult<Vec<JellyfinBoxSet>> {
+        let base = self.base_url()?;
+        let resp = self
+            .http
+            .get(format!("{base}/Items"))
+            .header("X-Emby-Token", &self.settings.api_key)
+            .query(&[
+                ("IncludeItemTypes", "BoxSet"),
+                ("Recursive", "true"),
+                ("Fields", "Path"),
+            ])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "Jellyfin list BoxSets failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: ItemsResponse = resp.json().await?;
+        Ok(body
+            .items
+            .into_iter()
+            .map(|it| JellyfinBoxSet {
+                id: it.id,
+                name: it.name,
+            })
+            .collect())
+    }
+
+    /// Lists Jellyfin item IDs already inside a BoxSet collection.
+    pub async fn list_collection_item_ids(&self, collection_id: &str) -> AppResult<HashSet<String>> {
+        let base = self.base_url()?;
+        let resp = self
+            .http
+            .get(format!("{base}/Items"))
+            .header("X-Emby-Token", &self.settings.api_key)
+            .query(&[("ParentId", collection_id)])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(HashSet::new());
+        }
+        let body: ItemsResponse = resp.json().await?;
+        Ok(body.items.into_iter().map(|it| it.id).collect())
+    }
+
+    /// Idempotently creates or updates a Jellyfin BoxSet collection with the given `item_ids`.
+    /// Returns `(collection_id, created_new, added_item_count)`.
+    pub async fn upsert_collection(
+        &self,
+        name: &str,
+        item_ids: &[String],
+        existing: &[JellyfinBoxSet],
+    ) -> AppResult<(String, bool, usize)> {
+        let base = self.base_url()?;
+        let unique_ids: Vec<String> = {
+            let mut seen = HashSet::new();
+            item_ids
+                .iter()
+                .filter(|id| !id.trim().is_empty() && seen.insert((*id).clone()))
+                .cloned()
+                .collect()
+        };
+        if unique_ids.is_empty() {
+            return Err(AppError::BadRequest("合集内没有已同步的 Jellyfin 条目".into()));
+        }
+
+        if let Some(found) = existing
+            .iter()
+            .find(|b| b.name.trim().eq_ignore_ascii_case(name.trim()))
+        {
+            let already = self.list_collection_item_ids(&found.id).await.unwrap_or_default();
+            let missing: Vec<String> = unique_ids
+                .into_iter()
+                .filter(|id| !already.contains(id))
+                .collect();
+            if missing.is_empty() {
+                return Ok((found.id.clone(), false, 0));
+            }
+            let ids_csv = missing.join(",");
+            let resp = self
+                .http
+                .post(format!("{base}/Collections/{}/Items", found.id))
+                .header("X-Emby-Token", &self.settings.api_key)
+                .query(&[("Ids", ids_csv.as_str())])
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(AppError::Upstream(format!(
+                    "向 Jellyfin 合集《{name}》追加条目失败：HTTP {}",
+                    resp.status()
+                )));
+            }
+            return Ok((found.id.clone(), false, missing.len()));
+        }
+
+        let ids_csv = unique_ids.join(",");
+        let resp = self
+            .http
+            .post(format!("{base}/Collections"))
+            .header("X-Emby-Token", &self.settings.api_key)
+            .query(&[("Name", name.trim()), ("Ids", ids_csv.as_str())])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "创建 Jellyfin 合集《{name}》失败：HTTP {}",
+                resp.status()
+            )));
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct CreateResp {
+            id: Option<String>,
+        }
+        let created_id = resp
+            .json::<CreateResp>()
+            .await
+            .ok()
+            .and_then(|r| r.id)
+            .unwrap_or_default();
+        Ok((created_id, true, unique_ids.len()))
     }
 }
 

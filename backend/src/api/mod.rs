@@ -26,12 +26,17 @@ use crate::engine::ass_cleaner::{
     decode_subtitle_bytes, llm_subtitle_filename, parse_subtitle_bytes_to_cues,
     parse_subtitle_preview, render_bilingual_ass, DialogueCue, SubtitlePreviewCue,
 };
+use crate::engine::collection::{
+    build_franchise_collections, CollectionPlanResponse, PlannedCollection,
+};
 use crate::engine::identity::{
     archive_abnormal_season_dirs, detect_episode_title_language,
-    detect_franchise_collection_or_abnormal_seasons, extract_dominant_filename_title,
-    is_title_strongly_mismatched, move_root_episodes_to_season_dir,
-    root_episodes_without_explicit_season, score_root_episodes_against_season, write_tvshow_nfo,
-    IdentityAuditIssue, IdentityAuditReport,
+    detect_franchise_collection_or_abnormal_seasons, execute_franchise_pack_split,
+    extract_dominant_filename_title, is_title_strongly_mismatched,
+    move_root_episodes_to_season_dir, root_episodes_without_explicit_season,
+    scan_franchise_pack_subworks, score_root_episodes_against_season, write_tvshow_nfo,
+    IdentityAuditIssue, IdentityAuditReport, SplitPackExecuteResponse, SplitPackPlanItem,
+    SplitPackPreviewResponse,
 };
 use crate::engine::llm_guard;
 use crate::engine::organizer::{
@@ -952,6 +957,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/batch-rename", post(batch_rename_media))
         .route("/library/audit-identity", post(audit_library_identity))
         .route("/library/fix-identity", post(fix_library_identity))
+        .route("/library/collections/plan", post(plan_library_collections))
+        .route(
+            "/library/collections/sync-jellyfin",
+            post(sync_library_collections_to_jellyfin),
+        )
+        .route("/library/split-pack/preview", post(preview_split_franchise_pack))
+        .route("/library/split-pack/execute", post(execute_split_franchise_pack))
         .route("/jellyfin/libraries", get(list_jellyfin_libraries))
         .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
@@ -11079,6 +11091,436 @@ async fn fix_library_identity(
             "不支持的修正动作：{other}"
         ))),
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SyncCollectionsInput {
+    #[serde(default)]
+    collection_keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct SyncCollectionsResponse {
+    ok: bool,
+    synced_collections: usize,
+    created_collections: usize,
+    added_items: usize,
+    message: String,
+}
+
+async fn compute_and_enrich_collections(
+    state: &AppState,
+    settings: &AppSettings,
+) -> AppResult<(usize, usize, Vec<PlannedCollection>)> {
+    let mut all_media = state.db.list_media().await?;
+    let total_scanned = all_media.len();
+    let mut tmdb_enriched = 0usize;
+
+    // Lazily enrich movies whose TMDB collection_id hasn't been checked yet (`collection_id IS NULL`)
+    if !settings.tmdb.api_key.trim().is_empty() {
+        let to_check: Vec<(i64, i64)> = all_media
+            .iter()
+            .filter(|m| m.media_type == "movie" && m.tmdb_id > 0 && m.collection_id.is_none())
+            .take(120)
+            .map(|m| (m.id, m.tmdb_id))
+            .collect();
+
+        if !to_check.is_empty() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(6));
+            let mut handles = Vec::with_capacity(to_check.len());
+            for (media_id, tmdb_id) in to_check {
+                let http = state.http.clone();
+                let tmdb_cfg = settings.tmdb.clone();
+                let sem_c = sem.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire().await.ok()?;
+                    let client = TmdbClient::new(http, tmdb_cfg);
+                    let detail = client.detail("movie", tmdb_id).await.ok()?;
+                    Some((media_id, detail.belongs_to_collection))
+                }));
+            }
+
+            let mut updates: HashMap<i64, (i64, Option<String>)> = HashMap::new();
+            for h in handles {
+                if let Ok(Some((mid, col_opt))) = h.await {
+                    let (cid, cname) = match col_opt {
+                        Some(c) => (c.id, Some(c.name)),
+                        None => (0, None), // 0 sentinel = checked, standalone movie
+                    };
+                    let _ = sqlx::query(
+                        "UPDATE media_items SET collection_id = ?, collection_name = COALESCE(?, collection_name), updated_at = datetime('now') WHERE id = ?",
+                    )
+                    .bind(cid)
+                    .bind(&cname)
+                    .bind(mid)
+                    .execute(state.db.pool())
+                    .await;
+                    updates.insert(mid, (cid, cname));
+                    tmdb_enriched += 1;
+                }
+            }
+            for m in &mut all_media {
+                if let Some((cid, cname)) = updates.get(&m.id) {
+                    m.collection_id = Some(*cid);
+                    if cname.is_some() {
+                        m.collection_name = cname.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let collections = build_franchise_collections(&all_media);
+
+    // Persist unified franchise collection_name onto every member so the Poster Wall can fold instantly
+    for col in &collections {
+        for mem in &col.members {
+            let _ = sqlx::query(
+                "UPDATE media_items SET collection_name = ? WHERE id = ? AND (collection_name IS NULL OR collection_name != ?)",
+            )
+            .bind(&col.name)
+            .bind(mem.media_id)
+            .bind(&col.name)
+            .execute(state.db.pool())
+            .await;
+        }
+    }
+
+    Ok((total_scanned, tmdb_enriched, collections))
+}
+
+async fn plan_library_collections(
+    State(state): State<AppState>,
+) -> AppResult<Json<CollectionPlanResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let (total_media_scanned, tmdb_enriched, collections) =
+        compute_and_enrich_collections(&state, &settings).await?;
+    Ok(Json(CollectionPlanResponse {
+        total_media_scanned,
+        tmdb_enriched,
+        collections,
+    }))
+}
+
+async fn sync_library_collections_to_jellyfin(
+    State(state): State<AppState>,
+    Json(input): Json<SyncCollectionsInput>,
+) -> AppResult<Json<SyncCollectionsResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    if settings.jellyfin.url.trim().is_empty() || settings.jellyfin.api_key.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "请先在「设置 → TMDB & Jellyfin」中配置 Jellyfin 地址与 API Key".into(),
+        ));
+    }
+
+    let (_, _, all_collections) = compute_and_enrich_collections(&state, &settings).await?;
+    let key_filter: HashSet<String> = input.collection_keys.into_iter().collect();
+    let targets: Vec<PlannedCollection> = if key_filter.is_empty() {
+        all_collections
+    } else {
+        all_collections
+            .into_iter()
+            .filter(|c| key_filter.contains(&c.key))
+            .collect()
+    };
+
+    let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
+    let existing = jf.list_collections().await.unwrap_or_default();
+
+    let mut synced_collections = 0usize;
+    let mut created_collections = 0usize;
+    let mut added_items = 0usize;
+
+    for col in targets {
+        let jf_ids: Vec<String> = col
+            .members
+            .iter()
+            .filter_map(|m| m.jellyfin_item_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if jf_ids.len() < 2 {
+            continue;
+        }
+        match jf.upsert_collection(&col.name, &jf_ids, &existing).await {
+            Ok((_, created, added)) => {
+                synced_collections += 1;
+                if created {
+                    created_collections += 1;
+                }
+                added_items += added;
+            }
+            Err(err) => {
+                tracing::warn!(collection = %col.name, error = %err, "failed to sync Jellyfin collection");
+            }
+        }
+    }
+
+    if synced_collections > 0 {
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(SyncCollectionsResponse {
+        ok: true,
+        synced_collections,
+        created_collections,
+        added_items,
+        message: format!(
+            "已同步 {synced_collections} 个系列合集到 Jellyfin（新建 {created_collections} 个，新增关联 {added_items} 部影片）"
+        ),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SplitPackPreviewInput {
+    media_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SplitPackExecuteInput {
+    media_id: i64,
+    items: Vec<SplitPackPlanItem>,
+}
+
+fn sanitize_pack_folder_segment(title: &str) -> String {
+    title
+        .replace([':', '：', '/', '\\', '?', '*', '"', '<', '>', '|'], ".")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(".")
+        .replace("..", ".")
+        .trim_matches('.')
+        .to_string()
+}
+
+async fn preview_split_franchise_pack(
+    State(state): State<AppState>,
+    Json(input): Json<SplitPackPreviewInput>,
+) -> AppResult<Json<SplitPackPreviewResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let media = state
+        .db
+        .get_media(input.media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
+    let raw_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体无本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    if !local_path.is_dir() {
+        return Err(AppError::BadRequest(format!(
+            "本地目录不存在：{}",
+            local_path.display()
+        )));
+    }
+
+    let dir_c = local_path.clone();
+    let scanned = tokio::task::spawn_blocking(move || scan_franchise_pack_subworks(&dir_c))
+        .await
+        .map_err(|e| AppError::Internal(format!("扫描合集包异常: {e}")))?;
+
+    let movies_root = PathBuf::from(map_jellyfin_path_to_local(
+        &settings.organizer.movies_dir,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+    let anime_root = PathBuf::from(map_jellyfin_path_to_local(
+        if media.is_anime {
+            &settings.organizer.anime_dir
+        } else {
+            &settings.organizer.series_dir
+        },
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+
+    let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+    let has_tmdb = !settings.tmdb.api_key.trim().is_empty();
+    let mut items = Vec::with_capacity(scanned.len());
+
+    for sub in scanned {
+        if sub.detected_kind == "extra" {
+            let target_dir = local_path
+                .join("extras")
+                .join(if sub.is_abnormal_season {
+                    "archived-seasons"
+                } else {
+                    "franchise-archive"
+                })
+                .to_string_lossy()
+                .into_owned();
+            items.push(SplitPackPlanItem {
+                source_subdir: sub.dir_name,
+                action: "archive_extra".into(),
+                detected_kind: "extra".into(),
+                detected_title: sub.search_title,
+                detected_year: None,
+                video_count: sub.video_count,
+                matched_tmdb_id: None,
+                matched_title: None,
+                matched_original_title: None,
+                matched_year: None,
+                target_season: None,
+                target_dir,
+                note: if sub.is_abnormal_season {
+                    "畸形季号目录，安全归档至 extras".into()
+                } else {
+                    "特典/菜单/游戏附件，保留归档至 extras".into()
+                },
+            });
+            continue;
+        }
+
+        let matched = if has_tmdb {
+            if sub.detected_kind == "movie" {
+                tmdb.search_movie(&sub.search_title, sub.year)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+            } else {
+                tmdb.search_tv(&sub.search_title)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+            }
+        } else {
+            None
+        };
+
+        let (m_id, m_title, m_orig, m_year) = match matched {
+            Some(hit) => {
+                let y = hit
+                    .release_date
+                    .as_deref()
+                    .and_then(|d| d.get(0..4))
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .or(sub.year);
+                (Some(hit.tmdb_id), Some(hit.title), hit.original_title, y)
+            }
+            None => (None, None, None, sub.year),
+        };
+
+        let folder_title = sanitize_pack_folder_segment(
+            m_title.as_deref().unwrap_or(&sub.search_title),
+        );
+        let year_seg = m_year.map(|y| format!("({y})")).unwrap_or_default();
+        let tmdb_seg = m_id.map(|id| format!("[tmdbid-{id}]")).unwrap_or_default();
+        let folder_name = format!("{folder_title}{year_seg}{tmdb_seg}");
+
+        let (action, target_dir, target_season, note) = if sub.detected_kind == "movie" {
+            (
+                "move_movie".to_string(),
+                movies_root.join(&folder_name).to_string_lossy().into_owned(),
+                None,
+                "主影片与字幕移至电影目录，菜单/PV/特典归入 extras".to_string(),
+            )
+        } else {
+            (
+                "move_tv_season".to_string(),
+                anime_root.join(&folder_name).to_string_lossy().into_owned(),
+                Some(1),
+                "正片与字幕移入 Season01 并写入 tvshow.nfo 锁定".to_string(),
+            )
+        };
+
+        items.push(SplitPackPlanItem {
+            source_subdir: sub.dir_name,
+            action,
+            detected_kind: sub.detected_kind,
+            detected_title: sub.search_title,
+            detected_year: sub.year,
+            video_count: sub.video_count,
+            matched_tmdb_id: m_id,
+            matched_title: m_title,
+            matched_original_title: m_orig,
+            matched_year: m_year,
+            target_season,
+            target_dir,
+            note,
+        });
+    }
+
+    Ok(Json(SplitPackPreviewResponse {
+        media_id: media.id,
+        source_path: local_path.to_string_lossy().into_owned(),
+        items,
+    }))
+}
+
+async fn execute_split_franchise_pack(
+    State(state): State<AppState>,
+    Json(input): Json<SplitPackExecuteInput>,
+) -> AppResult<Json<SplitPackExecuteResponse>> {
+    if input.items.is_empty() {
+        return Err(AppError::BadRequest("请至少勾选 1 个需要拆分的子目录".into()));
+    }
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let media = state
+        .db
+        .get_media(input.media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("media #{} not found", input.media_id)))?;
+    let raw_path = media
+        .library_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("该媒体无本地路径".into()))?;
+    let local_path = PathBuf::from(map_jellyfin_path_to_local(
+        raw_path,
+        &settings.jellyfin.path_prefix,
+        &settings.jellyfin.local_path_prefix,
+    ));
+
+    // Path safety validation
+    for it in &input.items {
+        if it.source_subdir.contains("..")
+            || it.source_subdir.contains('/')
+            || it.source_subdir.contains('\\')
+        {
+            return Err(AppError::BadRequest(format!(
+                "非法源子目录名：{}",
+                it.source_subdir
+            )));
+        }
+        if it.target_dir.trim().is_empty() || it.target_dir.contains("..") {
+            return Err(AppError::BadRequest(format!(
+                "非法目标路径：{}",
+                it.target_dir
+            )));
+        }
+    }
+
+    let dir_c = local_path.clone();
+    let items_c = input.items.clone();
+    let (moved_works, archived_extras, created_dirs) = tokio::task::spawn_blocking(move || {
+        execute_franchise_pack_split(&dir_c, &items_c)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("执行拆分线程异常: {e}")))??;
+
+    if let Ok(mut guard) = state.disk_stats_cache.lock() {
+        *guard = None;
+    }
+    if settings.jellyfin.auto_refresh && !settings.jellyfin.url.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin);
+        let _ = jf.refresh_library().await;
+    }
+
+    Ok(Json(SplitPackExecuteResponse {
+        ok: true,
+        media_id: media.id,
+        moved_works,
+        archived_extras,
+        created_dirs,
+        message: format!(
+            "合集包无损拆分完成：拆出 {moved_works} 部独立作品，归档 {archived_extras} 个特典/异常目录，已通知 Jellyfin 刷新"
+        ),
+    }))
 }
 
 #[cfg(test)]

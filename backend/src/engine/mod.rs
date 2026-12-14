@@ -1,4 +1,5 @@
 pub mod ass_cleaner;
+pub mod collection;
 pub mod identity;
 pub mod llm_guard;
 pub mod organizer;

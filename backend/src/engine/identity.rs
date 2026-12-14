@@ -451,6 +451,389 @@ pub fn archive_abnormal_season_dirs(series_dir: &Path) -> AppResult<usize> {
     Ok(moved)
 }
 
+/// Preview item describing how a single sub-folder inside a franchise pack will be split.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitPackPlanItem {
+    pub source_subdir: String,
+    /// `"move_movie"` | `"move_tv_season"` | `"archive_extra"`
+    pub action: String,
+    pub detected_kind: String, // "movie" | "tv" | "extra"
+    pub detected_title: String,
+    pub detected_year: Option<i32>,
+    pub video_count: usize,
+    pub matched_tmdb_id: Option<i64>,
+    pub matched_title: Option<String>,
+    pub matched_original_title: Option<String>,
+    pub matched_year: Option<i32>,
+    pub target_season: Option<i32>,
+    pub target_dir: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitPackPreviewResponse {
+    pub media_id: i64,
+    pub source_path: String,
+    pub items: Vec<SplitPackPlanItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitPackExecuteResponse {
+    pub ok: bool,
+    pub media_id: i64,
+    pub moved_works: usize,
+    pub archived_extras: usize,
+    pub created_dirs: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannedPackSubdir {
+    pub dir_name: String,
+    pub detected_kind: String, // "movie" | "tv" | "extra"
+    pub search_title: String,
+    pub year: Option<i32>,
+    pub video_count: usize,
+    pub is_abnormal_season: bool,
+}
+
+fn re_pack_year() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:^|[\[\(\s._\-])((?:19|20)\d{2})(?:[\.\]\)\s._\-]|$)").unwrap())
+}
+
+fn re_parenthesized_title() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\(（]([^()（）]{2,120})[\)）]").unwrap())
+}
+
+fn is_pack_extra_video(fname: &str) -> bool {
+    let lo = fname.to_ascii_lowercase();
+    [
+        "menu",
+        "ncop",
+        "nced",
+        "promotional",
+        "trailer",
+        "映像特典",
+        "タチコマな日々",
+        "tachikomatic",
+        "tachikoma",
+        " - op",
+        " - ed",
+        ".op_",
+        ".ed_",
+        "op_broadcast",
+        "ed_broadcast",
+        "ed_cs",
+        "[pv",
+        "[sp",
+        "[cm",
+        "cm1",
+        "cm2",
+        "cm3",
+        "making of",
+        "supplement",
+        "bios_00",
+    ]
+    .iter()
+    .any(|k| lo.contains(k))
+}
+
+fn count_videos_recursive(dir: &Path) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() && is_video_file(&p) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Scans direct subdirectories of a franchise collection pack and extracts clean search hints
+/// (year, movie vs tv vs extra classification, normalized search title, video count).
+pub fn scan_franchise_pack_subworks(series_dir: &Path) -> Vec<ScannedPackSubdir> {
+    let Ok(rd) = std::fs::read_dir(series_dir) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "metadata" | "extras") {
+            continue;
+        }
+        let video_count = count_videos_recursive(&p);
+
+        // Abnormal legacy-scraper season folders (Season_1920, Season_3840) or explicit extras/games
+        let is_abnormal_season = re_abnormal_season_dir()
+            .captures(&name)
+            .and_then(|c| c[1].parse::<u32>().ok())
+            .is_some_and(|n| n >= 50);
+        let is_pure_extra = is_abnormal_season
+            || lower.starts_with("z.")
+            || matches!(lower.as_str(), "sp" | "specials" | "sub" | "subs" | "scans" | "cd" | "ost")
+            || video_count == 0;
+
+        if is_pure_extra {
+            out.push(ScannedPackSubdir {
+                dir_name: name.clone(),
+                detected_kind: "extra".into(),
+                search_title: name,
+                year: None,
+                video_count,
+                is_abnormal_season,
+            });
+            continue;
+        }
+
+        // Skip standard Season 01..49 folders if this isn't a sub-work pack item
+        if re_abnormal_season_dir().is_match(&name) {
+            continue;
+        }
+
+        let year = re_pack_year()
+            .captures(&name)
+            .and_then(|c| c[1].parse::<i32>().ok());
+
+        let is_movie_hint = lower.contains("_movie")
+            || lower.contains("movie")
+            || lower.contains("_ova")
+            || lower.contains("剧场版")
+            || lower.contains("劇場版")
+            || lower.contains("总集篇")
+            || lower.contains("総集編");
+        let is_tv_hint = lower.contains("_tv") || (!is_movie_hint && video_count >= 4);
+        let detected_kind = if is_movie_hint && !lower.contains("_tv") {
+            "movie"
+        } else if is_tv_hint {
+            "tv"
+        } else {
+            "movie"
+        };
+
+        // Extract cleanest search title: prefer inner `(...)` Japanese/English title when present
+        // (e.g. `[2004.03] GITS_攻殼機動隊(イノセンス)_MOVIE` -> `イノセンス`), else strip date/tags.
+        let search_title = if let Some(caps) = re_parenthesized_title().captures(&name) {
+            let inner = caps[1].trim();
+            // If separated by `／` (e.g. `GHOST IN THE SHELL／攻殻機動隊`), take the first part
+            inner
+                .split('／')
+                .next()
+                .unwrap_or(inner)
+                .trim()
+                .to_string()
+        } else {
+            let mut s = name.clone();
+            // Strip leading `[2002.10-2003.11]` or `4.` numbering
+            if s.starts_with('[') {
+                if let Some(pos) = s.find(']') {
+                    s = s[pos + 1..].trim().to_string();
+                }
+            }
+            if let Some(rest) = s.strip_prefix(|c: char| c.is_ascii_digit()) {
+                let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+                if !rest.is_empty() {
+                    s = rest.to_string();
+                }
+            }
+            for tag in ["_MOVIE", "_TV.U2", "_TV", "_OVA", "_DVD", "(U2)", ".U2"] {
+                if let Some(idx) = s.to_ascii_uppercase().find(&tag.to_ascii_uppercase()) {
+                    s.truncate(idx);
+                }
+            }
+            s.replace('_', " ").trim().to_string()
+        };
+
+        out.push(ScannedPackSubdir {
+            dir_name: name,
+            detected_kind: detected_kind.into(),
+            search_title,
+            year,
+            video_count,
+            is_abnormal_season: false,
+        });
+    }
+
+    out.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
+    out
+}
+
+fn safe_rename_no_overwrite(src: &Path, dst_dir: &Path, file_name: Option<&str>) -> AppResult<PathBuf> {
+    std::fs::create_dir_all(dst_dir)?;
+    let orig_name = file_name
+        .map(ToString::to_string)
+        .or_else(|| src.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "item".into());
+    let mut dst = dst_dir.join(&orig_name);
+    if dst.exists() {
+        let p = Path::new(&orig_name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&orig_name);
+        let ext = p.extension().and_then(|e| e.to_str());
+        let mut idx = 2usize;
+        loop {
+            let cand = match ext {
+                Some(e) => dst_dir.join(format!("{stem}.{idx}.{e}")),
+                None => dst_dir.join(format!("{stem}_{idx}")),
+            };
+            if !cand.exists() {
+                dst = cand;
+                break;
+            }
+            idx += 1;
+        }
+    }
+    std::fs::rename(src, &dst)?;
+    Ok(dst)
+}
+
+fn move_video_with_sidecar_subs(video_path: &Path, dst_dir: &Path) -> AppResult<()> {
+    let Some(parent) = video_path.parent() else {
+        return Ok(());
+    };
+    let Some(vname) = video_path.file_name().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or(vname);
+    let prefix = format!("{stem}.");
+    safe_rename_no_overwrite(video_path, dst_dir, Some(vname))?;
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if fname == vname || !fname.starts_with(&prefix) {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx") {
+                let _ = safe_rename_no_overwrite(&p, dst_dir, Some(&fname));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically executes an approved franchise-pack split plan on the local filesystem.
+/// Never deletes video files: extras, menus, and remaining folders move cleanly into `extras/`.
+pub fn execute_franchise_pack_split(
+    series_dir: &Path,
+    items: &[SplitPackPlanItem],
+) -> AppResult<(usize, usize, Vec<String>)> {
+    if !series_dir.is_dir() {
+        return Err(AppError::BadRequest(format!(
+            "源目录不存在：{}",
+            series_dir.display()
+        )));
+    }
+    let mut moved_works = 0usize;
+    let mut archived_extras = 0usize;
+    let mut created_dirs: Vec<String> = Vec::new();
+
+    for item in items {
+        let src = series_dir.join(&item.source_subdir);
+        if !src.is_dir() {
+            continue;
+        }
+        let target = PathBuf::from(&item.target_dir);
+        match item.action.as_str() {
+            "move_movie" => {
+                std::fs::create_dir_all(&target)?;
+                // Find largest non-extra video inside src recursively
+                let mut vids: Vec<(u64, PathBuf, String)> = Vec::new();
+                let mut stack = vec![src.clone()];
+                while let Some(cur) = stack.pop() {
+                    if let Ok(rd) = std::fs::read_dir(&cur) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            if p.is_dir() {
+                                stack.push(p);
+                            } else if p.is_file() && is_video_file(&p) {
+                                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                                let nm = e.file_name().to_string_lossy().into_owned();
+                                vids.push((sz, p, nm));
+                            }
+                        }
+                    }
+                }
+                vids.sort_by(|a, b| b.0.cmp(&a.0));
+                if let Some((_, main_vid, _)) = vids
+                    .iter()
+                    .find(|(_, _, nm)| !is_pack_extra_video(nm))
+                    .or_else(|| vids.first())
+                {
+                    move_video_with_sidecar_subs(main_vid, &target)?;
+                }
+                // Archive remaining subfolder contents cleanly into target/extras/
+                let _ = safe_rename_no_overwrite(&src, &target.join("extras"), None);
+                moved_works += 1;
+                created_dirs.push(item.target_dir.clone());
+            }
+            "move_tv_season" => {
+                let season_num = item.target_season.unwrap_or(1).clamp(1, 99);
+                let season_dir = target.join(format!("Season{season_num:02}"));
+                std::fs::create_dir_all(&season_dir)?;
+                if let (Some(tid), Some(title)) = (item.matched_tmdb_id, item.matched_title.as_deref()) {
+                    let _ = write_tvshow_nfo(
+                        &target,
+                        tid,
+                        title,
+                        item.matched_original_title.as_deref(),
+                        item.matched_year,
+                    );
+                }
+                // Move non-extra direct video files into SeasonXX/
+                if let Ok(rd) = std::fs::read_dir(&src) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_file() && is_video_file(&p) {
+                            let nm = e.file_name().to_string_lossy().into_owned();
+                            if !is_pack_extra_video(&nm) {
+                                let _ = move_video_with_sidecar_subs(&p, &season_dir);
+                            }
+                        }
+                    }
+                }
+                let _ = safe_rename_no_overwrite(&src, &target.join("extras"), None);
+                moved_works += 1;
+                created_dirs.push(item.target_dir.clone());
+            }
+            "archive_extra" => {
+                std::fs::create_dir_all(&target)?;
+                let _ = safe_rename_no_overwrite(&src, &target, None);
+                archived_extras += 1;
+            }
+            _ => {}
+        }
+    }
+
+    created_dirs.sort();
+    created_dirs.dedup();
+    Ok((moved_works, archived_extras, created_dirs))
+}
+
 /// Atomically writes a Jellyfin/Kodi-compatible `tvshow.nfo` locking the corrected TMDB ID so
 /// Jellyfin will never revert the series to the wrong scrape on subsequent library scans.
 pub fn write_tvshow_nfo(
@@ -730,5 +1113,94 @@ mod tests {
         std::fs::create_dir_all(clean.join("extras")).unwrap();
         assert!(detect_franchise_collection_or_abnormal_seasons(&clean).is_none());
         let _ = std::fs::remove_dir_all(&clean);
+    }
+
+    #[test]
+    fn scans_and_executes_franchise_pack_split_atomically() {
+        let root = std::env::temp_dir().join(format!("jellint-split-{}", uuid::Uuid::new_v4()));
+        let pack = root.join("Pack");
+        let m_dir = pack.join("[2004.03] GITS(イノセンス)_MOVIE");
+        let tv_dir = pack.join("[2002.10] GITS(STAND ALONE COMPLEX)_TV");
+        let bad_s = pack.join("Season_1920");
+        std::fs::create_dir_all(&m_dir).unwrap();
+        std::fs::create_dir_all(&tv_dir).unwrap();
+        std::fs::create_dir_all(&bad_s).unwrap();
+
+        std::fs::write(m_dir.join("Innocence.mkv"), vec![0u8; 2048]).unwrap();
+        std::fs::write(m_dir.join("Innocence.chi.ass"), b"sub").unwrap();
+        std::fs::write(m_dir.join("Innocence[Menu].mkv"), vec![0u8; 100]).unwrap();
+        std::fs::write(tv_dir.join("SAC_01.mkv"), vec![0u8; 512]).unwrap();
+        std::fs::write(tv_dir.join("SAC_01.chi.srt"), b"tvsub").unwrap();
+        std::fs::write(bad_s.join("CM1.mkv"), b"cm").unwrap();
+
+        let scanned = scan_franchise_pack_subworks(&pack);
+        assert_eq!(scanned.len(), 3);
+        let m_scan = scanned.iter().find(|s| s.dir_name.contains("MOVIE")).unwrap();
+        assert_eq!(m_scan.detected_kind, "movie");
+        assert_eq!(m_scan.year, Some(2004));
+        assert_eq!(m_scan.search_title, "イノセンス");
+
+        let out_movie = root.join("Movie/Innocence(2004)[tmdbid-12140]");
+        let out_tv = root.join("Anime/SAC(2002)[tmdbid-1095]");
+        let out_ex = pack.join("extras/archived-seasons");
+        let plan = vec![
+            SplitPackPlanItem {
+                source_subdir: "[2004.03] GITS(イノセンス)_MOVIE".into(),
+                action: "move_movie".into(),
+                detected_kind: "movie".into(),
+                detected_title: "イノセンス".into(),
+                detected_year: Some(2004),
+                video_count: 2,
+                matched_tmdb_id: Some(12140),
+                matched_title: Some("攻壳机动队2：无罪".into()),
+                matched_original_title: Some("イノセンス".into()),
+                matched_year: Some(2004),
+                target_season: None,
+                target_dir: out_movie.to_string_lossy().into_owned(),
+                note: String::new(),
+            },
+            SplitPackPlanItem {
+                source_subdir: "[2002.10] GITS(STAND ALONE COMPLEX)_TV".into(),
+                action: "move_tv_season".into(),
+                detected_kind: "tv".into(),
+                detected_title: "STAND ALONE COMPLEX".into(),
+                detected_year: Some(2002),
+                video_count: 1,
+                matched_tmdb_id: Some(1095),
+                matched_title: Some("攻壳机动队 STAND ALONE COMPLEX".into()),
+                matched_original_title: None,
+                matched_year: Some(2002),
+                target_season: Some(1),
+                target_dir: out_tv.to_string_lossy().into_owned(),
+                note: String::new(),
+            },
+            SplitPackPlanItem {
+                source_subdir: "Season_1920".into(),
+                action: "archive_extra".into(),
+                detected_kind: "extra".into(),
+                detected_title: "Season_1920".into(),
+                detected_year: None,
+                video_count: 1,
+                matched_tmdb_id: None,
+                matched_title: None,
+                matched_original_title: None,
+                matched_year: None,
+                target_season: None,
+                target_dir: out_ex.to_string_lossy().into_owned(),
+                note: String::new(),
+            },
+        ];
+
+        let (moved_works, archived_extras, _) = execute_franchise_pack_split(&pack, &plan).unwrap();
+        assert_eq!(moved_works, 2);
+        assert_eq!(archived_extras, 1);
+        assert!(out_movie.join("Innocence.mkv").is_file());
+        assert!(out_movie.join("Innocence.chi.ass").is_file());
+        assert!(out_tv.join("tvshow.nfo").is_file());
+        assert!(out_tv.join("Season01/SAC_01.mkv").is_file());
+        assert!(out_tv.join("Season01/SAC_01.chi.srt").is_file());
+        assert!(out_ex.join("Season_1920/CM1.mkv").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

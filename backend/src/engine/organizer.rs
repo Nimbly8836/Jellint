@@ -435,6 +435,8 @@ mod tests {
             subtitle_summary: None,
             naming_compliant: false,
             suggested_path: None,
+            collection_id: None,
+            collection_name: None,
             created_at: String::new(),
             updated_at: String::new(),
         }

@@ -90,6 +90,7 @@ import {
   jellyfinPlayUrl,
   type AutoGrabSubtitlesResponse,
   type BatchRenameMediaResponse,
+  type CollectionPlanResponse,
   type DedupeSubtitlesResponse,
   type DiskFileEntry,
   type DuplicateVideoGroup,
@@ -98,6 +99,8 @@ import {
   type LlmReviewVerdict,
   type MediaItem,
   type RenameMediaResponse,
+  type SplitPackPlanItem,
+  type SplitPackPreviewResponse,
   type VerifySubtitleTimingResponse,
 } from "@/lib/api"
 
@@ -579,6 +582,18 @@ export function LibraryPage() {
   const [pageSize, setPageSize] = useState(20)
   const [identityReport, setIdentityReport] = useState<IdentityAuditReport | null>(null)
   const [fixingIdentityId, setFixingIdentityId] = useState<number | null>(null)
+  const [collectionsPlan, setCollectionsPlan] = useState<CollectionPlanResponse | null>(null)
+  const [syncingCollectionKey, setSyncingCollectionKey] = useState<string | null>(null)
+  const [splitPackPreview, setSplitPackPreview] = useState<SplitPackPreviewResponse | null>(null)
+  const [selectedSplitSubdirs, setSelectedSplitSubdirs] = useState<string[]>([])
+  const [foldSeries, setFoldSeries] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("jellint-library-fold-series") !== "false"
+    } catch {
+      return true
+    }
+  })
+  const [activeCollection, setActiveCollection] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<"poster" | "table">(() => {
     try {
       return localStorage.getItem("jellint-library-view") === "table"
@@ -795,6 +810,53 @@ export function LibraryPage() {
     },
     onError: (err) => setBanner({ ok: false, text: `修正媒体身份失败：${err.message}` }),
     onSettled: () => setFixingIdentityId(null),
+  })
+
+  const planCollectionsMutation = useMutation({
+    mutationFn: () => api.planLibraryCollections(),
+    onSuccess: (res) => {
+      setCollectionsPlan(res)
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+    },
+    onError: (err) => setBanner({ ok: false, text: `分析系列合集失败：${err.message}` }),
+  })
+
+  const syncCollectionsMutation = useMutation({
+    mutationFn: (keys?: string[]) => {
+      setSyncingCollectionKey(keys && keys.length === 1 ? keys[0] : "__all__")
+      return api.syncLibraryCollections(keys)
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `同步 Jellyfin 合集失败：${err.message}` }),
+    onSettled: () => setSyncingCollectionKey(null),
+  })
+
+  const previewSplitPackMutation = useMutation({
+    mutationFn: (mediaId: number) => api.previewSplitFranchisePack(mediaId),
+    onSuccess: (res) => {
+      setIdentityReport(null)
+      setSplitPackPreview(res)
+      setSelectedSplitSubdirs(res.items.map((i) => i.source_subdir))
+    },
+    onError: (err) => setBanner({ ok: false, text: `生成合集包拆分预览失败：${err.message}` }),
+  })
+
+  const executeSplitPackMutation = useMutation({
+    mutationFn: ({ mediaId, items }: { mediaId: number; items: SplitPackPlanItem[] }) =>
+      api.executeSplitFranchisePack(mediaId, items),
+    onSuccess: (res) => {
+      setSplitPackPreview(null)
+      setSelectedSplitSubdirs([])
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["media-files"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `执行合集包拆分失败：${err.message}` }),
   })
 
   const verifyTimingMutation = useMutation({
@@ -1103,6 +1165,7 @@ export function LibraryPage() {
   const filteredMedia = useMemo(() => {
     const q = keyword.trim().toLowerCase()
     const list = allMedia.filter((m) => {
+      if (activeCollection && m.collection_name !== activeCollection) return false
       if (filter === "missing_sub" && m.subtitle_status !== "missing") return false
       if (filter === "needs_rename" && (!m.library_path || m.naming_compliant)) return false
       if (filter === "movie" && (m.media_type !== "movie" || m.is_anime)) return false
@@ -1111,12 +1174,15 @@ export function LibraryPage() {
       if (filter === "anime_tv" && (m.media_type !== "tv" || !m.is_anime)) return false
       if (filter === "anime" && !m.is_anime) return false
       if (q) {
-        const hay = `${m.title} ${m.original_title ?? ""} ${m.library_path ?? ""}`.toLowerCase()
+        const hay = `${m.title} ${m.original_title ?? ""} ${m.collection_name ?? ""} ${m.library_path ?? ""}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
     return [...list].sort((a, b) => {
+      if (activeCollection) {
+        return (a.year ?? 9999) - (b.year ?? 9999) || a.media_type.localeCompare(b.media_type)
+      }
       if (sortBy === "year_desc") return (b.year ?? 0) - (a.year ?? 0) || b.id - a.id
       if (sortBy === "title") return a.title.localeCompare(b.title, "zh-CN")
       if (sortBy === "missing_first") {
@@ -1131,14 +1197,64 @@ export function LibraryPage() {
       }
       return b.id - a.id
     })
-  }, [allMedia, filter, keyword, sortBy])
+  }, [allMedia, filter, keyword, sortBy, activeCollection])
 
-  const totalPages = Math.max(1, Math.ceil(filteredMedia.length / pageSize))
+  type PosterGridEntry =
+    | { kind: "single"; item: MediaItem }
+    | { kind: "collection"; name: string; items: MediaItem[]; lead: MediaItem }
+
+  const posterEntries = useMemo<PosterGridEntry[]>(() => {
+    if (viewMode !== "poster" || !foldSeries || activeCollection !== null) {
+      return filteredMedia.map((item) => ({ kind: "single", item }))
+    }
+    const byCol = new Map<string, MediaItem[]>()
+    for (const m of filteredMedia) {
+      const cname = m.collection_name?.trim()
+      if (!cname) continue
+      const arr = byCol.get(cname) ?? []
+      arr.push(m)
+      byCol.set(cname, arr)
+    }
+    const emittedCols = new Set<string>()
+    const entries: PosterGridEntry[] = []
+    for (const m of filteredMedia) {
+      const cname = m.collection_name?.trim()
+      const group = cname ? byCol.get(cname) : undefined
+      if (cname && group && group.length >= 2) {
+        if (emittedCols.has(cname)) continue
+        emittedCols.add(cname)
+        const sortedGroup = [...group].sort(
+          (a, b) => (a.year ?? 9999) - (b.year ?? 9999) || a.id - b.id
+        )
+        entries.push({
+          kind: "collection",
+          name: cname,
+          items: sortedGroup,
+          lead: sortedGroup[0],
+        })
+      } else {
+        entries.push({ kind: "single", item: m })
+      }
+    }
+    return entries
+  }, [filteredMedia, viewMode, foldSeries, activeCollection])
+
+  const foldedCollectionCount = useMemo(
+    () => posterEntries.filter((e) => e.kind === "collection").length,
+    [posterEntries]
+  )
+
+  const totalDisplayCount = viewMode === "poster" ? posterEntries.length : filteredMedia.length
+  const totalPages = Math.max(1, Math.ceil(totalDisplayCount / pageSize))
   const safePage = Math.min(page, totalPages)
   const pageItems = useMemo(() => {
     const start = (safePage - 1) * pageSize
     return filteredMedia.slice(start, start + pageSize)
   }, [filteredMedia, safePage, pageSize])
+  const pagePosterEntries = useMemo(() => {
+    const start = (safePage - 1) * pageSize
+    return posterEntries.slice(start, start + pageSize)
+  }, [posterEntries, safePage, pageSize])
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   const allPageSelected =
@@ -1234,6 +1350,16 @@ export function LibraryPage() {
             >
               <ShieldCheck data-icon="inline-start" />
               {auditIdentityMutation.isPending ? "扫描错片/错季..." : "错片/错季体检"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              disabled={planCollectionsMutation.isPending}
+              onClick={() => planCollectionsMutation.mutate()}
+            >
+              <Library data-icon="inline-start" />
+              {planCollectionsMutation.isPending ? "整理系列中..." : "系列合集"}
             </Button>
             <Button
               size="sm"
@@ -1495,6 +1621,30 @@ export function LibraryPage() {
                   </Button>
                 </div>
 
+                {viewMode === "poster" && (
+                  <Button
+                    size="sm"
+                    variant={foldSeries ? "secondary" : "outline"}
+                    className="rounded-xl"
+                    title="将同系列电影与剧集折叠为合集卡片，保持海报墙清爽"
+                    onClick={() => {
+                      const next = !foldSeries
+                      setFoldSeries(next)
+                      setPage(1)
+                      try {
+                        localStorage.setItem("jellint-library-fold-series", String(next))
+                      } catch {
+                        // ignore storage errors
+                      }
+                    }}
+                  >
+                    <Layers data-icon="inline-start" />
+                    {foldSeries
+                      ? `按系列折叠${foldedCollectionCount > 0 ? ` (${foldedCollectionCount})` : ""}`
+                      : "平铺展开"}
+                  </Button>
+                )}
+
                 <Select
                   value={sortBy}
                   onValueChange={(v) => {
@@ -1560,10 +1710,35 @@ export function LibraryPage() {
             </CardHeader>
 
             <CardContent className="flex flex-col gap-4">
+              {activeCollection && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/10 px-3.5 py-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <Layers className="size-4 text-primary" />
+                    <span className="font-semibold text-foreground">
+                      正在浏览系列：{activeCollection}
+                    </span>
+                    <Badge variant="secondary" className="tabular-nums">
+                      共 {filteredMedia.length} 部（按年份排序）
+                    </Badge>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-lg"
+                    onClick={() => {
+                      setActiveCollection(null)
+                      setPage(1)
+                    }}
+                  >
+                    <ChevronLeft data-icon="inline-start" />
+                    返回全部媒体
+                  </Button>
+                </div>
+              )}
               {pageItems.length > 0 ? (
                 <>
                   {viewMode === "poster" ? (
-                    /* Seerr-style Poster Wall View */
+                    /* Seerr-style Poster Wall View (with optional Franchise Series Folding) */
                     <div className="flex flex-col gap-3">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                         <label className="flex cursor-pointer items-center gap-2">
@@ -1576,11 +1751,82 @@ export function LibraryPage() {
                           />
                           <span>全选本页 ({pageItems.length} 部)</span>
                         </label>
-                        <span>点击海报查看 Seerr 风格完整详情、演职员与快捷操作</span>
+                        <span>
+                          {foldSeries && !activeCollection && foldedCollectionCount > 0
+                            ? `已折叠 ${foldedCollectionCount} 个系列合集 · 点击合集卡片展开查看`
+                            : "点击海报查看 Seerr 风格完整详情、演职员与快捷操作"}
+                        </span>
                       </div>
 
                       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                        {pageItems.map((m) => {
+                        {pagePosterEntries.map((entry) => {
+                          if (entry.kind === "collection") {
+                            const years = entry.items
+                              .map((x) => x.year)
+                              .filter((y): y is number => typeof y === "number")
+                            const yMin = years.length > 0 ? Math.min(...years) : null
+                            const yMax = years.length > 0 ? Math.max(...years) : null
+                            const yearSpan =
+                              yMin && yMax
+                                ? yMin === yMax
+                                  ? `${yMin}`
+                                  : `${yMin}–${yMax}`
+                                : null
+                            const moviesN = entry.items.filter((x) => x.media_type === "movie").length
+                            const tvN = entry.items.filter((x) => x.media_type === "tv").length
+                            return (
+                              <Card
+                                key={`col-${entry.name}`}
+                                className="group relative cursor-pointer overflow-hidden p-0 ring-1 ring-primary/40 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary"
+                                onClick={() => {
+                                  setActiveCollection(entry.name)
+                                  setPage(1)
+                                }}
+                              >
+                                <div className="relative aspect-[2/3] w-full overflow-hidden bg-muted">
+                                  <MediaPosterImage
+                                    media={entry.lead}
+                                    className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                                  />
+                                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-background via-background/55 to-transparent" />
+                                  <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                                    <Badge className="gap-1 bg-primary text-primary-foreground shadow-sm">
+                                      <Layers className="size-3" />
+                                      <span className="tabular-nums">
+                                        系列 · {entry.items.length} 部
+                                      </span>
+                                    </Badge>
+                                  </div>
+                                  {yearSpan && (
+                                    <div className="absolute right-2 bottom-2 rounded-full border border-border/60 bg-background/85 px-2 py-0.5 text-[11px] font-medium tabular-nums backdrop-blur-sm">
+                                      {yearSpan}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="flex flex-col gap-1.5 p-2.5">
+                                  <span
+                                    title={entry.name}
+                                    className="truncate text-sm font-semibold"
+                                  >
+                                    {entry.name}
+                                  </span>
+                                  <span className="truncate text-[11px] text-muted-foreground tabular-nums">
+                                    {[
+                                      moviesN > 0 ? `${moviesN} 部电影` : null,
+                                      tvN > 0 ? `${tvN} 部剧集` : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ") || `${entry.items.length} 部作品`}
+                                  </span>
+                                  <div className="flex items-center justify-between pt-0.5 text-[11px] text-primary">
+                                    <span>点击展开系列作品</span>
+                                    <ChevronRight className="size-3.5" />
+                                  </div>
+                                </div>
+                              </Card>
+                            )
+                          }
+                          const m = entry.item
                           const isSelected = selectedSet.has(m.id)
                           const playUrl = jellyfinPlayUrl(
                             settingsQuery.data?.jellyfin.url,
@@ -3517,34 +3763,53 @@ export function LibraryPage() {
                               </div>
                               <p className="text-xs text-muted-foreground">{issue.reason}</p>
                             </div>
-                            {canApply ? (
-                              <Button
-                                size="sm"
-                                disabled={fixIdentityMutation.isPending}
-                                onClick={() => fixIdentityMutation.mutate(issue)}
-                              >
-                                <Wand2 data-icon="inline-start" />
-                                {isFixing
-                                  ? "修正中..."
-                                  : issue.suggested_action === "move_to_season"
-                                    ? `移入 Season ${String(issue.suggested_season).padStart(2, "0")}`
-                                    : issue.suggested_action === "archive_abnormal_seasons"
-                                      ? "归档异常分季"
-                                      : "一键修正并写 NFO"}
-                              </Button>
-                            ) : (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => {
-                                  setIdentityReport(null)
-                                  setInspectMediaId(issue.media_id)
-                                }}
-                              >
-                                <FolderOpen data-icon="inline-start" />
-                                查看目录
-                              </Button>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {issue.issue_kind === "franchise_pack" && (
+                                <Button
+                                  size="sm"
+                                  disabled={previewSplitPackMutation.isPending}
+                                  onClick={() => previewSplitPackMutation.mutate(issue.media_id)}
+                                >
+                                  <Wand2 data-icon="inline-start" />
+                                  {previewSplitPackMutation.isPending
+                                    ? "解析中..."
+                                    : "预览智能拆分"}
+                                </Button>
+                              )}
+                              {canApply ? (
+                                <Button
+                                  size="sm"
+                                  variant={
+                                    issue.issue_kind === "franchise_pack"
+                                      ? "outline"
+                                      : "default"
+                                  }
+                                  disabled={fixIdentityMutation.isPending}
+                                  onClick={() => fixIdentityMutation.mutate(issue)}
+                                >
+                                  <Wand2 data-icon="inline-start" />
+                                  {isFixing
+                                    ? "修正中..."
+                                    : issue.suggested_action === "move_to_season"
+                                      ? `移入 Season ${String(issue.suggested_season).padStart(2, "0")}`
+                                      : issue.suggested_action === "archive_abnormal_seasons"
+                                        ? "仅归档异常分季"
+                                        : "一键修正并写 NFO"}
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => {
+                                    setIdentityReport(null)
+                                    setInspectMediaId(issue.media_id)
+                                  }}
+                                >
+                                  <FolderOpen data-icon="inline-start" />
+                                  查看目录
+                                </Button>
+                              )}
+                            </div>
                           </div>
 
                           {issue.suggested_action === "rebind_tmdb" && issue.suggested_title && (
@@ -3597,6 +3862,277 @@ export function LibraryPage() {
             <Button variant="outline" onClick={() => setIdentityReport(null)}>
               关闭
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Smart Franchise Collections Dialog (Jellyfin BoxSets Sync + Poster Wall Folding) */}
+      <Dialog
+        open={collectionsPlan !== null}
+        onOpenChange={(open) => {
+          if (!open) setCollectionsPlan(null)
+        }}
+      >
+        <DialogContent className="flex max-h-[85dvh] max-w-3xl flex-col overflow-hidden">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Library className="size-5 text-primary" />
+              智能系列合集（磁盘独立 · 逻辑聚合）
+            </DialogTitle>
+            <DialogDescription>
+              {collectionsPlan
+                ? `已扫描 ${collectionsPlan.total_media_scanned} 部媒体${
+                    collectionsPlan.tmdb_enriched > 0
+                      ? `（补全 ${collectionsPlan.tmdb_enriched} 部 TMDB 系列归属）`
+                      : ""
+                  }，共识别 ${collectionsPlan.collections.length} 个多部作品系列。同步后 Jellyfin 自动生成合集卡片，Jellint 海报墙同步支持按系列折叠。`
+                : "正在扫描系列合集..."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {collectionsPlan && (
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+              {collectionsPlan.collections.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border/70 bg-muted/20 py-10 text-center">
+                  <Library className="size-8 text-muted-foreground" />
+                  <p className="text-sm font-medium">当前库中暂未识别出多部作品系列</p>
+                  <p className="text-xs text-muted-foreground">
+                    当同一系列包含 2 部及以上电影或剧集时会自动归拢。
+                  </p>
+                </div>
+              ) : (
+                <ScrollArea className="min-h-0 flex-1 pr-2">
+                  <div className="flex flex-col gap-3">
+                    {collectionsPlan.collections.map((col) => {
+                      const isSyncingThis =
+                        syncCollectionsMutation.isPending &&
+                        (syncingCollectionKey === col.key || syncingCollectionKey === "__all__")
+                      return (
+                        <div
+                          key={col.key}
+                          className="flex flex-col gap-2.5 rounded-2xl border border-border/80 bg-card/80 p-3.5"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 flex-col gap-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold">{col.name}</span>
+                                <Badge variant="secondary" className="tabular-nums">
+                                  共 {col.members.length} 部
+                                </Badge>
+                                {col.movie_count > 0 && (
+                                  <Badge variant="outline" className="tabular-nums">
+                                    电影 {col.movie_count}
+                                  </Badge>
+                                )}
+                                {col.tv_count > 0 && (
+                                  <Badge variant="outline" className="tabular-nums">
+                                    剧集 {col.tv_count}
+                                  </Badge>
+                                )}
+                                {col.year_min && col.year_max && (
+                                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                                    {col.year_min === col.year_max
+                                      ? col.year_min
+                                      : `${col.year_min}–${col.year_max}`}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => {
+                                  setCollectionsPlan(null)
+                                  setActiveCollection(col.name)
+                                  setPage(1)
+                                }}
+                              >
+                                <Eye data-icon="inline-start" />
+                                筛选查看
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={
+                                  syncCollectionsMutation.isPending ||
+                                  col.jellyfin_ready_count < 2
+                                }
+                                onClick={() => syncCollectionsMutation.mutate([col.key])}
+                              >
+                                <RefreshCw data-icon="inline-start" />
+                                {isSyncingThis ? "同步中..." : "同步到 Jellyfin"}
+                              </Button>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {col.members.map((mem) => (
+                              <Badge
+                                key={mem.media_id}
+                                variant="secondary"
+                                className="max-w-full truncate text-[11px]"
+                              >
+                                {mem.title}
+                                {mem.year ? ` (${mem.year})` : ""}
+                              </Badge>
+                            ))}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </ScrollArea>
+              )}
+            </div>
+          )}
+
+          <DialogFooter className="flex flex-wrap items-center justify-between gap-2">
+            <Button variant="outline" onClick={() => setCollectionsPlan(null)}>
+              关闭
+            </Button>
+            {collectionsPlan && collectionsPlan.collections.length > 0 && (
+              <Button
+                disabled={syncCollectionsMutation.isPending}
+                onClick={() => syncCollectionsMutation.mutate(undefined)}
+              >
+                <Sparkles data-icon="inline-start" />
+                {syncCollectionsMutation.isPending
+                  ? "正在同步 Jellyfin 合集..."
+                  : `一键同步全部 ${collectionsPlan.collections.length} 个合集到 Jellyfin`}
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Franchise Collection Pack Split Preview Dialog */}
+      <Dialog
+        open={splitPackPreview !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setSplitPackPreview(null)
+            setSelectedSplitSubdirs([])
+          }
+        }}
+      >
+        <DialogContent className="flex max-h-[85dvh] max-w-4xl flex-col overflow-hidden">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Wand2 className="size-5 text-primary" />
+              系列合集包无损拆分预览
+            </DialogTitle>
+            <DialogDescription>
+              {splitPackPreview
+                ? `源目录：${splitPackPreview.source_path}（共识别 ${splitPackPreview.items.length} 个子目录；同盘原子移动，不删除任何视频与特典）`
+                : "正在解析合集包..."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {splitPackPreview && (
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+              {splitPackPreview.items.length === 0 ? (
+                <div className="rounded-2xl border border-border/70 bg-muted/20 py-10 text-center text-sm text-muted-foreground">
+                  未检测到可拆分的子作品目录。
+                </div>
+              ) : (
+                <ScrollArea className="min-h-0 flex-1 pr-2">
+                  <div className="flex flex-col gap-2.5">
+                    {splitPackPreview.items.map((item) => {
+                      const checked = selectedSplitSubdirs.includes(item.source_subdir)
+                      return (
+                        <div
+                          key={item.source_subdir}
+                          className="flex items-start gap-3 rounded-xl border border-border/75 bg-card/80 p-3"
+                        >
+                          <Checkbox
+                            className="mt-1"
+                            checked={checked}
+                            onCheckedChange={(v) => {
+                              setSelectedSplitSubdirs((prev) =>
+                                v
+                                  ? [...prev, item.source_subdir]
+                                  : prev.filter((s) => s !== item.source_subdir)
+                              )
+                            }}
+                          />
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge
+                                className={cn(
+                                  "border-0 text-[11px]",
+                                  item.action === "move_movie"
+                                    ? "bg-chart-1/15 text-chart-1"
+                                    : item.action === "move_tv_season"
+                                      ? "bg-chart-5/15 text-chart-5"
+                                      : "bg-muted text-muted-foreground"
+                                )}
+                              >
+                                {item.action === "move_movie"
+                                  ? "拆为独立电影"
+                                  : item.action === "move_tv_season"
+                                    ? "拆为独立剧集"
+                                    : "归档特典/异常"}
+                              </Badge>
+                              <span className="truncate text-sm font-medium">
+                                {item.matched_title ?? item.detected_title}
+                                {(item.matched_year ?? item.detected_year)
+                                  ? ` (${item.matched_year ?? item.detected_year})`
+                                  : ""}
+                              </span>
+                              {item.matched_tmdb_id && (
+                                <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
+                                  TMDB #{item.matched_tmdb_id}
+                                </Badge>
+                              )}
+                              <span className="text-xs text-muted-foreground tabular-nums">
+                                {item.video_count} 个视频
+                              </span>
+                            </div>
+                            <span className="truncate font-mono text-[11px] text-muted-foreground">
+                              源：{item.source_subdir}
+                            </span>
+                            <span className="truncate font-mono text-[11px] text-success">
+                              目标：{item.target_dir}
+                            </span>
+                            <span className="text-xs text-muted-foreground">{item.note}</span>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </ScrollArea>
+              )}
+            </div>
+          )}
+
+          <DialogFooter className="flex flex-wrap items-center justify-between gap-2">
+            <Button
+              variant="outline"
+              onClick={() => {
+                setSplitPackPreview(null)
+                setSelectedSplitSubdirs([])
+              }}
+            >
+              取消
+            </Button>
+            {splitPackPreview && selectedSplitSubdirs.length > 0 && (
+              <Button
+                disabled={executeSplitPackMutation.isPending}
+                onClick={() =>
+                  executeSplitPackMutation.mutate({
+                    mediaId: splitPackPreview.media_id,
+                    items: splitPackPreview.items.filter((i) =>
+                      selectedSplitSubdirs.includes(i.source_subdir)
+                    ),
+                  })
+                }
+              >
+                <Wand2 data-icon="inline-start" />
+                {executeSplitPackMutation.isPending
+                  ? "正在无损拆分..."
+                  : `确认无损拆分 (${selectedSplitSubdirs.length} 项)`}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

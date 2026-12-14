@@ -110,6 +110,14 @@ pub struct TmdbPersonFilmography {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbCollectionRef {
+    pub id: i64,
+    pub name: String,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TmdbDetail {
     pub summary: TmdbSummary,
     pub genres: Vec<String>,
@@ -126,6 +134,7 @@ pub struct TmdbDetail {
     pub number_of_seasons: Option<i64>,
     pub number_of_episodes: Option<i64>,
     pub seasons: Vec<TmdbSeasonSummary>,
+    pub belongs_to_collection: Option<TmdbCollectionRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,6 +261,7 @@ struct RawDetail {
     number_of_episodes: Option<i64>,
     #[serde(default)]
     seasons: Vec<RawSeason>,
+    belongs_to_collection: Option<TmdbCollectionRef>,
     credits: Option<RawCredits>,
 }
 
@@ -609,6 +619,7 @@ impl TmdbClient {
                     poster_path: s.poster_path,
                 })
                 .collect(),
+            belongs_to_collection: raw.belongs_to_collection,
         })
     }
 
@@ -1006,6 +1017,41 @@ impl TmdbClient {
             .imdb_id
             .map(|s| s.trim().to_string())
             .filter(|s| s.starts_with("tt") && s.len() >= 5)
+    }
+
+    /// Searches TMDB movies specifically with optional release year (used for franchise pack splitting).
+    pub async fn search_movie(&self, query: &str, year: Option<i32>) -> AppResult<Vec<TmdbSummary>> {
+        let key = self.require_key()?;
+        let mut params: Vec<(&str, String)> = vec![
+            ("api_key", key.to_string()),
+            ("language", self.settings.language.clone()),
+            ("query", query.to_string()),
+            ("page", "1".to_string()),
+        ];
+        if let Some(y) = year {
+            params.push(("year", y.to_string()));
+        }
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/search/movie"))
+            .timeout(std::time::Duration::from_secs(8))
+            .query(&params)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB movie search failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: RawListResponse = resp.json().await?;
+        Ok(body
+            .results
+            .into_iter()
+            .filter_map(|item| map_raw_item(item, Some("movie")))
+            .collect())
     }
 
     /// Searches TMDB TV shows specifically (used for identity self-healing when a series is misidentified).

@@ -276,6 +276,8 @@ export interface MediaItem {
   subtitle_summary: string | null
   naming_compliant: boolean
   suggested_path: string | null
+  collection_id?: number | null
+  collection_name?: string | null
 }
 
 export interface JellyfinSyncResponse {
@@ -1002,7 +1004,7 @@ export const api = {
     }),
   fixLibraryIdentity: (payload: {
     media_id: number
-    action: "rebind_tmdb" | "move_to_season" | string
+    action: "rebind_tmdb" | "move_to_season" | "archive_abnormal_seasons" | string
     target_tmdb_id?: number | null
     target_season?: number | null
     write_nfo?: boolean
@@ -1010,6 +1012,25 @@ export const api = {
     request<FixIdentityResponse>("/api/library/fix-identity", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  planLibraryCollections: () =>
+    request<CollectionPlanResponse>("/api/library/collections/plan", {
+      method: "POST",
+    }),
+  syncLibraryCollections: (collectionKeys?: string[]) =>
+    request<SyncCollectionsResponse>("/api/library/collections/sync-jellyfin", {
+      method: "POST",
+      body: JSON.stringify({ collection_keys: collectionKeys ?? [] }),
+    }),
+  previewSplitFranchisePack: (mediaId: number) =>
+    request<SplitPackPreviewResponse>("/api/library/split-pack/preview", {
+      method: "POST",
+      body: JSON.stringify({ media_id: mediaId }),
+    }),
+  executeSplitFranchisePack: (mediaId: number, items: SplitPackPlanItem[]) =>
+    request<SplitPackExecuteResponse>("/api/library/split-pack/execute", {
+      method: "POST",
+      body: JSON.stringify({ media_id: mediaId, items }),
     }),
 }
 
@@ -1046,6 +1067,75 @@ export interface FixIdentityResponse {
   action: string
   nfo_path: string | null
   moved_files: number
+  message: string
+}
+
+export interface CollectionMemberSummary {
+  media_id: number
+  tmdb_id: number
+  media_type: string
+  title: string
+  year: number | null
+  jellyfin_item_id: string | null
+  poster_path: string | null
+}
+
+export interface PlannedCollection {
+  key: string
+  name: string
+  source: "tmdb" | "franchise" | "hybrid" | string
+  tmdb_collection_id: number | null
+  lead_media_id: number
+  movie_count: number
+  tv_count: number
+  year_min: number | null
+  year_max: number | null
+  jellyfin_ready_count: number
+  members: CollectionMemberSummary[]
+}
+
+export interface CollectionPlanResponse {
+  total_media_scanned: number
+  tmdb_enriched: number
+  collections: PlannedCollection[]
+}
+
+export interface SyncCollectionsResponse {
+  ok: boolean
+  synced_collections: number
+  created_collections: number
+  added_items: number
+  message: string
+}
+
+export interface SplitPackPlanItem {
+  source_subdir: string
+  action: "move_movie" | "move_tv_season" | "archive_extra" | string
+  detected_kind: "movie" | "tv" | "extra" | string
+  detected_title: string
+  detected_year: number | null
+  video_count: number
+  matched_tmdb_id: number | null
+  matched_title: string | null
+  matched_original_title: string | null
+  matched_year: number | null
+  target_season: number | null
+  target_dir: string
+  note: string
+}
+
+export interface SplitPackPreviewResponse {
+  media_id: number
+  source_path: string
+  items: SplitPackPlanItem[]
+}
+
+export interface SplitPackExecuteResponse {
+  ok: boolean
+  media_id: number
+  moved_works: number
+  archived_extras: number
+  created_dirs: string[]
   message: string
 }
 

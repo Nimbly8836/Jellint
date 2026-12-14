@@ -377,6 +377,8 @@ pub struct MediaItem {
     #[serde(default)]
     pub naming_compliant: bool,
     pub suggested_path: Option<String>,
+    pub collection_id: Option<i64>,
+    pub collection_name: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
