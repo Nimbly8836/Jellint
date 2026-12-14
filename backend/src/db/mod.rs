@@ -809,3 +809,29 @@ pub struct SubtitleRejection {
     pub verifier_version: i64,
     pub created_at: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn activity_jobs_migration_allows_llm_kind_and_cancelled_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let db = Database::connect(&db_path).await.unwrap();
+
+        let job_id = db
+            .start_job("llm", "LLM 双语翻译：测试影片")
+            .await
+            .unwrap();
+        assert!(db.cancel_job(job_id).await.unwrap());
+
+        let job = db.get_job(job_id).await.unwrap().unwrap();
+        assert_eq!(job.kind, "llm");
+        assert_eq!(job.status, "cancelled");
+
+        assert!(db.reset_job_for_retry(job_id, "重试测试").await.unwrap());
+        let resumed = db.get_job(job_id).await.unwrap().unwrap();
+        assert_eq!(resumed.status, "running");
+    }
+}
