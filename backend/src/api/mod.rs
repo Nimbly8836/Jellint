@@ -5938,8 +5938,11 @@ async fn sync_jellyfin_library_with_job(
         .map(|m| ((m.tmdb_id, m.media_type.clone()), m))
         .collect();
 
+    let local_prefix = settings.jellyfin.local_path_prefix.trim();
+    let local_mount_healthy =
+        !local_prefix.is_empty() && std::path::Path::new(local_prefix).exists();
+
     for item in &items {
-        active_jf_ids.insert(item.jellyfin_id.clone());
         let jf_local_path = item.library_path.as_deref().map(|p| {
             map_jellyfin_path_to_local(
                 p,
@@ -5958,7 +5961,7 @@ async fn sync_jellyfin_library_with_job(
             jf_local_path.as_deref(),
         );
 
-        // Guard against stale Jellyfin cache after a rename:
+        // Guard against stale Jellyfin cache after a rename/rebind/delete:
         // If Jellyfin's reported path no longer exists on disk, prefer the real existing path
         // (either our suggested target path or previously recorded local library_path).
         let mut effective_path = jf_local_path;
@@ -5995,6 +5998,23 @@ async fn sync_jellyfin_library_with_job(
             }
         }
 
+        // If the NAS mount is healthy yet neither Jellyfin's path nor any fallback path exists on
+        // disk, skip this stale Jellyfin ghost entry so deleted/rebound items never resurrect.
+        if local_mount_healthy {
+            if let Some(eff_p) = effective_path.as_deref() {
+                if eff_p.starts_with(local_prefix) && !std::path::Path::new(eff_p).exists() {
+                    tracing::debug!(
+                        title = %item.title,
+                        path = %eff_p,
+                        "skipping stale Jellyfin ghost item whose path no longer exists on disk"
+                    );
+                    continue;
+                }
+            }
+        }
+
+        active_jf_ids.insert(item.jellyfin_id.clone());
+
         let mut effective_sub_status = item.subtitle_status.clone();
         let mut effective_sub_summary = item.subtitle_summary.clone();
         if effective_sub_status == "missing" {
@@ -6020,6 +6040,13 @@ async fn sync_jellyfin_library_with_job(
                             };
                             effective_sub_summary =
                                 format!("已覆盖 {covered}/{total} 集（本地磁盘校验）");
+                        } else {
+                            effective_sub_summary = format!(
+                                "缺中字 {}/{} 集（已覆盖 {} 集）",
+                                total - covered,
+                                total,
+                                covered
+                            );
                         }
                     }
                 } else if item.media_type == "movie" && mapped_local.is_file() {

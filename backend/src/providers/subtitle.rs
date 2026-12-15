@@ -3058,9 +3058,203 @@ fn select_best_embedded_text_stream(streams: &[FfprobeStream]) -> Option<&Ffprob
         })
 }
 
+fn select_fallback_unknown_text_stream(streams: &[FfprobeStream]) -> Option<(usize, &FfprobeStream)> {
+    streams
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let codec = s.codec_name.as_deref().unwrap_or("");
+            codec.is_empty() || codec.eq_ignore_ascii_case("unknown")
+        })
+        .filter(|(_, s)| !is_non_dialogue_subtitle_stream(s))
+        .filter(|(_, s)| {
+            let frames = stream_frame_count(s);
+            frames >= 40
+        })
+        .max_by_key(|(_, s)| {
+            let lang = s
+                .tags
+                .get("language")
+                .map(|v| v.to_lowercase())
+                .unwrap_or_default();
+            let lang_score = if lang == "eng" || lang == "en" {
+                30i64
+            } else if lang == "jpn" || lang == "ja" {
+                25
+            } else if lang.is_empty() || lang == "und" {
+                15
+            } else {
+                10
+            };
+            let frames = stream_frame_count(s);
+            (lang_score, frames.min(10_000), -(s.index as i64))
+        })
+}
+
+fn decode_ffprobe_packet_hex_dump(hex_dump: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in hex_dump.lines() {
+        let Some((_, rest)) = line.split_once(':') else {
+            continue;
+        };
+        // ffprobe prints 8 groups of 4 hex chars (`4461 6d6e ...`) followed by two spaces and ASCII preview
+        let hex_part = rest.split("  ").next().unwrap_or(rest).trim();
+        let hex_digits: String = hex_part
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        let bytes = hex_digits.as_bytes();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + 2]) {
+                if let Ok(b) = u8::from_str_radix(s, 16) {
+                    out.push(b);
+                }
+            }
+            i += 2;
+        }
+    }
+    out
+}
+
+fn format_secs_to_ass_ts(secs: f64) -> String {
+    let total_cs = (secs.max(0.0) * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let total_s = total_cs / 100;
+    let s = total_s % 60;
+    let total_m = total_s / 60;
+    let m = total_m % 60;
+    let h = total_m / 60;
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+fn clean_raw_vtt_packet_text(raw: &str) -> String {
+    static RE_TAGS: OnceLock<Regex> = OnceLock::new();
+    let re = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    let stripped = re.replace_all(raw, "");
+    stripped
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobePacket {
+    pts_time: Option<String>,
+    duration_time: Option<String>,
+    data: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobePacketsOutput {
+    #[serde(default)]
+    packets: Vec<FfprobePacket>,
+}
+
+/// Extracts UTF-8 text subtitle cues from `D_WEBVTT/SUBTITLES` / `codec_name=unknown` MKV streams
+/// (common on Disney+/Hulu WEB-DL releases) directly via `ffprobe -show_packets -show_data`.
+fn extract_unknown_text_packets_via_ffprobe(
+    video_path: &Path,
+    sub_stream_pos: usize,
+    pid_slot: Option<&std::sync::atomic::AtomicU32>,
+) -> AppResult<Vec<DialogueCue>> {
+    let sel = format!("s:{sub_stream_pos}");
+    let child = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            &sel,
+            "-show_entries",
+            "packet=pts_time,duration_time,data",
+            "-show_data",
+            "-of",
+            "json",
+        ])
+        .arg(video_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("failed to invoke ffprobe for raw subtitle packets: {e}")))?;
+
+    if let Some(slot) = pid_slot {
+        slot.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| AppError::Internal(format!("failed waiting for ffprobe packet extraction: {e}")));
+
+    if let Some(slot) = pid_slot {
+        slot.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let output = output?;
+    if !output.status.success() {
+        return Err(AppError::Internal(
+            "ffprobe failed to dump unknown embedded subtitle packets".to_string(),
+        ));
+    }
+
+    let parsed: FfprobePacketsOutput = serde_json::from_slice(&output.stdout)?;
+    let mut cues = Vec::new();
+    let mut idx = 1usize;
+    for pkt in parsed.packets {
+        let Some(pts) = pkt.pts_time.as_deref().and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
+        };
+        let dur = pkt
+            .duration_time
+            .as_deref()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|d| *d > 0.05 && *d < 60.0)
+            .unwrap_or(2.5);
+        let Some(hex_data) = pkt.data.as_deref() else {
+            continue;
+        };
+        let bytes = decode_ffprobe_packet_hex_dump(hex_data);
+        if bytes.is_empty() {
+            continue;
+        }
+        // Reject binary/graphical payloads (PGS/VobSub have high non-UTF8 or control byte ratio)
+        let Ok(utf8) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let text = clean_raw_vtt_packet_text(utf8);
+        if text.is_empty() {
+            continue;
+        }
+        cues.push(DialogueCue {
+            index: idx,
+            start: format_secs_to_ass_ts(pts),
+            end: format_secs_to_ass_ts(pts + dur),
+            style: "Default".to_string(),
+            original_text: text,
+            translated_text: None,
+            cultural_note: None,
+        });
+        idx += 1;
+    }
+
+    if cues.len() < 30 {
+        return Err(AppError::BadRequest(format!(
+            "提取出的内封未知文本字幕对白过少（仅 {} 条），已跳过",
+            cues.len()
+        )));
+    }
+    Ok(cues)
+}
+
 /// Extracts the best embedded text subtitle track (preferring English/Japanese) as ASS via ffmpeg,
-/// then cleans anime signs/karaoke/vector drawings ready for LLM translation.
-/// Optionally records the spawned `ffmpeg` PID in `pid_slot` so job cancellation can kill it immediately.
+/// with automatic fallback to `ffprobe` packet extraction for `D_WEBVTT/SUBTITLES` (`codec_name=unknown`)
+/// tracks commonly found in Disney+/Hulu MKVs.
 pub fn extract_embedded_text_cues_with_pid(
     video_path: &Path,
     pid_slot: Option<&std::sync::atomic::AtomicU32>,
@@ -3086,12 +3280,15 @@ pub fn extract_embedded_text_cues_with_pid(
     }
 
     let parsed: FfprobeOutput = serde_json::from_slice(&probe.stdout)?;
-    let text_stream = select_best_embedded_text_stream(&parsed.streams).ok_or_else(|| {
-        AppError::BadRequest(
+    let Some(text_stream) = select_best_embedded_text_stream(&parsed.streams) else {
+        if let Some((sub_pos, _)) = select_fallback_unknown_text_stream(&parsed.streams) {
+            return extract_unknown_text_packets_via_ffprobe(video_path, sub_pos, pid_slot);
+        }
+        return Err(AppError::BadRequest(
             "未在视频中找到可提取的完整文本内封字幕轨（已自动跳过 Forced/特效轨与 PGS 图形字幕）"
                 .to_string(),
-        )
-    })?;
+        ));
+    };
 
     let map_arg = format!("0:{}", text_stream.index);
     let child = Command::new("ffmpeg")
@@ -3607,6 +3804,15 @@ mod tests {
             ),
             (None, Some(13))
         );
+
+        // Regression test for ffprobe WebVTT-in-MKV (`codec_name=unknown`) packet hex decoding
+        let dump = "\n00000000: 3c69 3e44 616d 6e20 6974 213c 2f69 3e20  <i>Damn it!</i> \n00000010: 6f6b 6179 3f                             okay?\n";
+        let decoded = decode_ffprobe_packet_hex_dump(dump);
+        assert_eq!(
+            clean_raw_vtt_packet_text(std::str::from_utf8(&decoded).unwrap()),
+            "Damn it! okay?"
+        );
+        assert_eq!(format_secs_to_ass_ts(9.301), "0:00:09.30");
     }
 
     #[test]
