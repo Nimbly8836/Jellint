@@ -738,6 +738,20 @@ pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>)
         }
     }
 
+    // Try `#01` / `#12` style Japanese BD-Raws numbering (e.g. `[AI-Raws] 刀語 #01 (BD ...)`)
+    if episode.is_none() {
+        static RE_HASH_EP: OnceLock<Regex> = OnceLock::new();
+        let re = RE_HASH_EP.get_or_init(|| {
+            Regex::new(r"(?:^|[\s._\-\[\(])#(\d{1,3})(?:[\s._\-\]\)]|$)").unwrap()
+        });
+        if let Some(caps) = re.captures(&clean_base) {
+            let n: Option<i32> = caps[1].parse().ok();
+            if matches!(n, Some(v) if (1..=999).contains(&v)) {
+                episode = n;
+            }
+        }
+    }
+
     // Try leading episode number like `01.srt`, `02.chs.ass`, `03 - Title.srt`
     if episode.is_none() {
         let re = RE_LEADING_NUM
@@ -3583,6 +3597,16 @@ mod tests {
         let ep1_zh = score_subtitle_entry("Show.S01E01.chs.ass", Some(2)).unwrap().0;
         assert!(ep2_zh > ep1_zh);
         assert!(ep1_zh > ep1_en);
+        assert_eq!(
+            parse_episode_key_from_filename("[AI-Raws] 刀語 #05 (BD HEVC 1920x1080)[E0BF847F].mkv"),
+            (None, Some(5))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename(
+                "[AI-Raws] ベルセルク 黄金時代篇 MEMORIAL EDITION #13 (BD HEVC 2560x1088 FLAC)[E0CA6CBB].mkv"
+            ),
+            (None, Some(13))
+        );
     }
 
     #[test]

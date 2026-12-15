@@ -28,7 +28,7 @@ pub fn is_video_file(path: &Path) -> bool {
 fn re_extra_ep_tag() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:ncop|nced|op\d*|ed\d*|pv\d*|cm\d*|sp\d*|menu|preview|teaser|creditless|trailer|sample)(?:[\s._\-\]\)]|$)")
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:ncop\d*|nced\d*|op\d*|ed\d*|pv\d*|cm\d*|sp\d*|menu\d*|iv\d*|preview|teaser|creditless|trailer|sample)(?:[\s._\-\]\)]|$)")
             .unwrap()
     })
 }
@@ -50,6 +50,10 @@ pub fn is_sample_or_extra(path: &Path) -> bool {
         || lower.contains("ncop")
         || lower.contains("nced")
         || lower.contains("creditless")
+        || lower.contains("ノンクレジット")
+        || lower.contains("ノンテロップ")
+        || lower.contains("インタビュー")
+        || lower.contains("プロモーション")
         || lower.contains("特典")
         || lower.contains("花絮")
         || lower.contains("预告")
@@ -583,6 +587,21 @@ mod tests {
         )));
         assert!(is_sample_or_extra(Path::new("映像特典 - みにアニメ/01.mkv")));
         assert!(is_sample_or_extra(Path::new("Easter Egg/01.mp4")));
+        assert!(is_sample_or_extra(Path::new(
+            "Season_2/Durarara!!_-_S02E65_-_VCB_Studio_Durarara!!×2_Ten_Menu06_Ma10p_flac.mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "Season_2/Durarara!!_-_S02E65_-_VCB_Studio_Durarara!!_IV_Ma10p_aac.mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "[AI-Raws] ベルセルク 黄金時代篇 MEMORIAL EDITION ノンクレジットED #08 Ver. (BD HEVC 1920x1080 FLAC)[7EA59D15].mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "[AI-Raws] ベルセルク 黄金時代篇 MEMORIAL EDITION 『大ベルセルク展』内 三浦建太郎先生インタビュー映像 (BD HEVC 1920x1080 FLAC)[2AEBD11A].mkv"
+        )));
+        assert!(is_sample_or_extra(Path::new(
+            "[AI-Raws] 刀語 2013再放送版ノンクレジットOP (BD HEVC 1920x1080 yuv444p10le FLAC)[044169E9].mkv"
+        )));
 
         // Real episodes that MUST NOT be filtered
         assert!(!is_sample_or_extra(Path::new(
