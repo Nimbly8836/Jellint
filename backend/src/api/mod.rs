@@ -70,7 +70,9 @@ use crate::providers::tmdb::{
     TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbMultilingualTitles, TmdbPersonFilmography,
     TmdbPersonSummary, TmdbSummary,
 };
-use crate::providers::torznab::search_torznab;
+use crate::providers::torznab::{
+    search_torznab, search_torznab_with_scope, TorznabSearchScope,
+};
 
 struct RunningJobControl {
     abort_handle: tokio::task::AbortHandle,
@@ -4266,9 +4268,10 @@ async fn fulfill_request_in_background_with_job(
                 .await;
         }
 
+        let search_scope = TorznabSearchScope::from_media(&media.media_type, media.is_anime);
         for indexer in &indexers {
             let fetched = match indexer.kind.as_str() {
-                "torznab" => search_torznab(&state.http, indexer, q).await,
+                "torznab" => search_torznab_with_scope(&state.http, indexer, q, search_scope).await,
                 "rss" => fetch_rss(&state.http, indexer, Some(q)).await,
                 _ => continue,
             };
