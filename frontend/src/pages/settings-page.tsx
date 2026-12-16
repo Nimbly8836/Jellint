@@ -5,8 +5,10 @@ import {
   ArrowDown,
   ArrowUp,
   Bot,
+  Check,
   CheckCircle2,
   Download,
+  FolderTree,
   HelpCircle,
   Monitor,
   Plug,
@@ -15,13 +17,15 @@ import {
   RotateCcw,
   Rss,
   Save,
+  Server,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
 } from "lucide-react"
 
-import { BentoCardHeader, KpiStrip, PageHeader } from "@/components/page-chrome"
+import { BentoCardHeader, PageHeader } from "@/components/page-chrome"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -58,7 +62,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, type AppSettings, type QualitySettings } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -206,6 +209,7 @@ export function SettingsPage() {
   })
 
   const [form, setForm] = useState<AppSettings | null>(null)
+  const [savedSnapshot, setSavedSnapshot] = useState<string>("")
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
   const [idxName, setIdxName] = useState("")
@@ -215,7 +219,7 @@ export function SettingsPage() {
 
   useEffect(() => {
     if (settingsQuery.data && !form) {
-      setForm({
+      const normalized: AppSettings = {
         ...settingsQuery.data,
         quality: settingsQuery.data.quality ?? {
           resolution_priority: ["2160p", "1080p"],
@@ -225,7 +229,9 @@ export function SettingsPage() {
           prefer_hdr: true,
           min_seeders: 1,
         },
-      })
+      }
+      setForm(normalized)
+      setSavedSnapshot(JSON.stringify(normalized))
     }
   }, [settingsQuery.data, form])
 
@@ -233,9 +239,10 @@ export function SettingsPage() {
     mutationFn: (next: AppSettings) => api.saveSettings(next),
     onSuccess: (saved) => {
       setForm(saved)
+      setSavedSnapshot(JSON.stringify(saved))
       queryClient.setQueryData(["settings"], saved)
       queryClient.invalidateQueries({ queryKey: ["media"] })
-      setStatusMsg({ ok: true, text: "设置已保存，并已按新模板刷新媒体库建议路径" })
+      setStatusMsg({ ok: true, text: "全部设置已保存并立即生效" })
     },
     onError: (err) => setStatusMsg({ ok: false, text: err.message }),
   })
@@ -274,16 +281,102 @@ export function SettingsPage() {
     return <p className="text-sm text-muted-foreground">正在加载设置...</p>
   }
 
+  const isDirty = savedSnapshot !== "" && JSON.stringify(form) !== savedSnapshot
+  const enabledIndexers = (indexersQuery.data ?? []).filter((i) => i.enabled).length
+  const totalIndexers = (indexersQuery.data ?? []).length
+  const llmStatusText = (() => {
+    if (!form.subtitles.llm_enabled) return "未开启"
+    const extra = (form.subtitles.llm_fallback_models ?? []).filter(
+      (m) => m.enabled && m.model.trim()
+    ).length
+    const base = form.subtitles.llm_model || "已开启"
+    return extra > 0 ? `${base} +${extra}` : base
+  })()
+
+  const navItems = [
+    {
+      id: "autopilot",
+      label: "全自动托管",
+      meta: form.autopilot.enabled ? `每 ${form.autopilot.interval_minutes}m` : "已关闭",
+      icon: Bot,
+      tone: form.autopilot.enabled
+        ? "bg-success/15 text-success"
+        : "bg-muted text-muted-foreground",
+    },
+    {
+      id: "quality",
+      label: "画质偏好",
+      meta: formatQualityKpi(form.quality),
+      icon: Monitor,
+      tone: "bg-chart-2/15 text-chart-2",
+    },
+    {
+      id: "services",
+      label: "TMDB & Jellyfin",
+      meta:
+        form.tmdb.api_key && form.jellyfin.url
+          ? "已配置"
+          : form.tmdb.api_key || form.jellyfin.url
+            ? "部分配置"
+            : "待配置",
+      icon: Server,
+      tone: "bg-chart-3/15 text-chart-3",
+    },
+    {
+      id: "downloader",
+      label: "Transmission",
+      meta: form.transmission.url ? "已配置" : "待配置",
+      icon: Download,
+      tone: "bg-chart-5/15 text-chart-5",
+    },
+    {
+      id: "indexers",
+      label: "索引源",
+      meta: `${enabledIndexers} / ${totalIndexers}`,
+      icon: Rss,
+      tone: "bg-chart-1/15 text-chart-1",
+    },
+    {
+      id: "organizer",
+      label: "整理与模板",
+      meta: "命名与路径",
+      icon: FolderTree,
+      tone: "bg-chart-4/15 text-chart-4",
+    },
+    {
+      id: "subtitles",
+      label: "字幕 & LLM",
+      meta: llmStatusText,
+      icon: Sparkles,
+      tone: form.subtitles.llm_enabled
+        ? "bg-chart-6/15 text-chart-6"
+        : "bg-muted text-muted-foreground",
+    },
+  ] as const
+
+  const selectTab = (id: string) => {
+    const next = new URLSearchParams(searchParams)
+    next.set("tab", id)
+    setSearchParams(next, { replace: true })
+  }
+
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-4">
       <PageHeader
         icon={Settings}
         iconTone="bg-chart-3/15 text-chart-3 ring-chart-3/30"
         eyebrow="系统配置"
         title="系统设置"
-        description="统一配置 Autopilot 全自动托管、TMDB、Jellyfin、Transmission、Torznab/RSS 索引源、硬链接命名模板与内置字幕引擎。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {isDirty && (
+              <Badge
+                variant="outline"
+                className="border-warning/40 bg-warning/15 text-warning"
+              >
+                有未保存修改
+              </Badge>
+            )}
             <Button
               size="sm"
               variant="outline"
@@ -295,12 +388,21 @@ export function SettingsPage() {
             </Button>
             <Button
               size="sm"
-              className="w-full rounded-xl sm:w-auto"
-              disabled={saveMutation.isPending}
+              variant={isDirty ? "default" : "secondary"}
+              className="rounded-xl"
+              disabled={saveMutation.isPending || !isDirty}
               onClick={() => saveMutation.mutate(form)}
             >
-              <Save data-icon="inline-start" />
-              {saveMutation.isPending ? "保存中..." : "保存全部设置"}
+              {isDirty || saveMutation.isPending ? (
+                <Save data-icon="inline-start" />
+              ) : (
+                <Check data-icon="inline-start" />
+              )}
+              {saveMutation.isPending
+                ? "保存中..."
+                : isDirty
+                  ? "保存全部设置"
+                  : "已保存"}
             </Button>
           </div>
         }
@@ -314,225 +416,217 @@ export function SettingsPage() {
         </Alert>
       )}
 
-      <KpiStrip
-        items={[
-          {
-            label: "Autopilot 托管",
-            value: form.autopilot.enabled
-              ? `每 ${form.autopilot.interval_minutes}m`
-              : "已关闭",
-            icon: Bot,
-            tone: form.autopilot.enabled
-              ? "bg-success/15 text-success"
-              : "bg-muted text-muted-foreground",
-          },
-          {
-            label: "索引源数量",
-            value: `${(indexersQuery.data ?? []).filter((i) => i.enabled).length} / ${(indexersQuery.data ?? []).length}`,
-            icon: Rss,
-            tone: "bg-chart-1/15 text-chart-1",
-          },
-          {
-            label: "下载器 RPC",
-            value: form.transmission.url ? "已配置" : "未配置",
-            icon: Download,
-            tone: "bg-chart-5/15 text-chart-5",
-          },
-          {
-            label: "画质偏好",
-            value: formatQualityKpi(form.quality),
-            icon: Monitor,
-            tone: "bg-chart-2/15 text-chart-2",
-            active: activeTab === "quality",
-            onClick: () => {
-              const next = new URLSearchParams(searchParams)
-              next.set("tab", "quality")
-              setSearchParams(next, { replace: true })
-            },
-          },
-          {
-            label: "LLM 双语引擎",
-            value: (() => {
-              if (!form.subtitles.llm_enabled) return "已关闭"
-              const extra = (form.subtitles.llm_fallback_models ?? []).filter(
-                (m) => m.enabled && m.model.trim()
-              ).length
-              const base = form.subtitles.llm_model || "已启用"
-              return extra > 0 ? `${base} +${extra}` : base
-            })(),
-            icon: Sparkles,
-            tone: form.subtitles.llm_enabled
-              ? "bg-chart-6/15 text-chart-6"
-              : "bg-muted text-muted-foreground",
-          },
-        ]}
-      />
-
-      <Tabs
-        value={activeTab}
-        onValueChange={(v) => {
-          const next = new URLSearchParams(searchParams)
-          next.set("tab", String(v))
-          setSearchParams(next, { replace: true })
-        }}
-      >
-        <div className="w-full overflow-x-auto pb-1">
-          <TabsList className="w-max">
-            <TabsTrigger value="autopilot">全自动托管</TabsTrigger>
-            <TabsTrigger value="services">TMDB & Jellyfin</TabsTrigger>
-            <TabsTrigger value="downloader">Transmission</TabsTrigger>
-            <TabsTrigger value="indexers">索引源</TabsTrigger>
-            <TabsTrigger value="quality">画质偏好</TabsTrigger>
-            <TabsTrigger value="organizer">整理与模板</TabsTrigger>
-            <TabsTrigger value="subtitles">字幕 & LLM</TabsTrigger>
-          </TabsList>
-        </div>
-
-        <TabsContent value="autopilot" className="pt-2">
-          <Card className="max-w-2xl">
-            <CardHeader>
-              <CardTitle>全自动无人值守托管（Autopilot）</CardTitle>
-              <CardDescription>
-                开启后后台按设定周期自动完成：同步 Jellyfin → 重搜无种请求 → 清理重复编号字幕垃圾 → 抓缺失中字（三段分流 + 灰区 LLM）→ LLM 翻译兜底。
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <FieldGroup>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="ap-enabled">开启后台定时全自动巡检</FieldLabel>
-                  <Switch
-                    id="ap-enabled"
-                    checked={form.autopilot.enabled}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        autopilot: { ...form.autopilot, enabled: checked },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="ap-interval">巡检周期（分钟）</FieldLabel>
-                  <Input
-                    id="ap-interval"
-                    type="number"
-                    min={10}
-                    max={1440}
-                    value={form.autopilot.interval_minutes}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        autopilot: {
-                          ...form.autopilot,
-                          interval_minutes: Number(e.target.value) || 60,
-                        },
-                      })
-                    }
-                  />
-                  <FieldDescription>默认每 60 分钟自动跑一轮（最低 10 分钟）。</FieldDescription>
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="ap-sync">自动同步 Jellyfin 已有库</FieldLabel>
-                  <Switch
-                    id="ap-sync"
-                    checked={form.autopilot.auto_sync_jellyfin}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        autopilot: { ...form.autopilot, auto_sync_jellyfin: checked },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="ap-retry">自动重搜「无可用种子 / 待搜种」请求（含灰区 LLM 审核）</FieldLabel>
-                  <Switch
-                    id="ap-retry"
-                    checked={form.autopilot.auto_retry_requests}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        autopilot: { ...form.autopilot, auto_retry_requests: checked },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="ap-cleanup">自动清理重复编号字幕垃圾（≥5 个，如 .chi.0..114.ass）</FieldLabel>
-                  <Switch
-                    id="ap-cleanup"
-                    checked={form.autopilot.auto_cleanup_dup_subtitles}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        autopilot: {
-                          ...form.autopilot,
-                          auto_cleanup_dup_subtitles: checked,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="ap-sub">自动抓取缺失中文字幕（高分直过 / 灰区交 LLM）</FieldLabel>
-                  <Switch
-                    id="ap-sub"
-                    checked={form.autopilot.auto_grab_subtitles}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        autopilot: { ...form.autopilot, auto_grab_subtitles: checked },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="ap-llm">无外挂中字且含内封软字幕时，自动 LLM 双语翻译兜底（每轮 1 部）</FieldLabel>
-                  <Switch
-                    id="ap-llm"
-                    checked={form.autopilot.auto_llm_translate_fallback}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        autopilot: {
-                          ...form.autopilot,
-                          auto_llm_translate_fallback: checked,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="ap-organize">自动按模板整理未规范命名的已有媒体（含剧集内单集）</FieldLabel>
-                  <Switch
-                    id="ap-organize"
-                    checked={form.autopilot.auto_organize_library}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        autopilot: {
-                          ...form.autopilot,
-                          auto_organize_library: checked,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-              </FieldGroup>
-            </CardContent>
-            <CardFooter>
-              <Button
-                disabled={saveMutation.isPending}
-                onClick={() => saveMutation.mutate(form)}
+      <div className="grid items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]">
+        <nav
+          aria-label="设置分类"
+          className="flex gap-1.5 overflow-x-auto rounded-2xl border border-border/80 bg-card/85 p-1.5 backdrop-blur-sm lg:sticky lg:top-6 lg:flex-col lg:overflow-visible"
+        >
+          {navItems.map((item) => {
+            const Icon = item.icon
+            const active = activeTab === item.id
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => selectTab(item.id)}
+                className={cn(
+                  "flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors lg:w-full",
+                  active
+                    ? "bg-primary/15 text-foreground ring-1 ring-primary/35"
+                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                )}
               >
-                <Save data-icon="inline-start" />
-                保存托管设置
-              </Button>
-            </CardFooter>
-          </Card>
-        </TabsContent>
+                <span
+                  className={cn(
+                    "flex size-7 shrink-0 items-center justify-center rounded-lg",
+                    item.tone
+                  )}
+                >
+                  <Icon className="size-3.5" />
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-sm font-medium">{item.label}</span>
+                  <span className="hidden truncate text-[11px] text-muted-foreground tabular-nums lg:block">
+                    {item.meta}
+                  </span>
+                </span>
+              </button>
+            )
+          })}
+        </nav>
 
-        <TabsContent value="services" className="grid gap-4 pt-2 md:grid-cols-2">
+        <div className="min-w-0 flex-1">
+        {activeTab === "autopilot" && (
+          <Card>
+            <CardHeader>
+              <BentoCardHeader
+                icon={Bot}
+                iconTone="bg-success/15 text-success"
+                title="全自动无人值守托管（Autopilot）"
+                description="开启后后台按设定周期自动完成：同步 Jellyfin → 清理死种并换源重搜 → 清理重复编号字幕垃圾 → 抓缺失中字 → LLM 双语翻译兜底。"
+              />
+            </CardHeader>
+            <CardContent className="flex flex-col gap-5">
+              <div className="flex items-start gap-3 rounded-xl border border-success/30 bg-success/10 px-4 py-3">
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-success" />
+                <div className="flex flex-col gap-0.5 text-xs">
+                  <span className="font-medium text-foreground">
+                    死种自动清理与换源重试（默认开启，无需配置）
+                  </span>
+                  <span className="text-muted-foreground">
+                    后台每 30 秒巡检 Jellint 管理的下载任务：磁力无元数据超 30 分钟、0% 卡死超 45 分钟、中途断种超 3 小时或下载器持续报错时，自动清理并拉黑该死种哈希、顺延重搜健康种源（最多自动换源 3 次，绝不触碰已完成/做种/暂停任务）。
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field orientation="horizontal">
+                    <FieldLabel htmlFor="ap-enabled">开启后台定时全自动巡检</FieldLabel>
+                    <Switch
+                      id="ap-enabled"
+                      checked={form.autopilot.enabled}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          autopilot: { ...form.autopilot, enabled: checked },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field>
+                    <FieldLabel htmlFor="ap-interval">巡检周期（分钟）</FieldLabel>
+                    <Input
+                      id="ap-interval"
+                      type="number"
+                      min={10}
+                      max={1440}
+                      value={form.autopilot.interval_minutes}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          autopilot: {
+                            ...form.autopilot,
+                            interval_minutes: Number(e.target.value) || 60,
+                          },
+                        })
+                      }
+                    />
+                    <FieldDescription>默认每 60 分钟自动跑一轮（最低 10 分钟）。</FieldDescription>
+                  </Field>
+                </div>
+              </div>
+
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field orientation="horizontal">
+                    <FieldLabel htmlFor="ap-sync">自动同步 Jellyfin 已有库</FieldLabel>
+                    <Switch
+                      id="ap-sync"
+                      checked={form.autopilot.auto_sync_jellyfin}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          autopilot: { ...form.autopilot, auto_sync_jellyfin: checked },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field orientation="horizontal">
+                    <FieldLabel htmlFor="ap-retry">自动重搜「无可用种子 / 待搜种」请求</FieldLabel>
+                    <Switch
+                      id="ap-retry"
+                      checked={form.autopilot.auto_retry_requests}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          autopilot: { ...form.autopilot, auto_retry_requests: checked },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field orientation="horizontal">
+                    <FieldLabel htmlFor="ap-cleanup">自动清理重复编号字幕垃圾（≥5 个）</FieldLabel>
+                    <Switch
+                      id="ap-cleanup"
+                      checked={form.autopilot.auto_cleanup_dup_subtitles}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          autopilot: {
+                            ...form.autopilot,
+                            auto_cleanup_dup_subtitles: checked,
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field orientation="horizontal">
+                    <FieldLabel htmlFor="ap-sub">自动抓取缺失中文字幕（高分直过 / 灰区交 LLM）</FieldLabel>
+                    <Switch
+                      id="ap-sub"
+                      checked={form.autopilot.auto_grab_subtitles}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          autopilot: { ...form.autopilot, auto_grab_subtitles: checked },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field orientation="horizontal">
+                    <FieldLabel htmlFor="ap-llm">无中字时自动 LLM 双语翻译兜底（每轮 1 部）</FieldLabel>
+                    <Switch
+                      id="ap-llm"
+                      checked={form.autopilot.auto_llm_translate_fallback}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          autopilot: {
+                            ...form.autopilot,
+                            auto_llm_translate_fallback: checked,
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="rounded-xl border border-border/70 bg-background/45 p-4">
+                  <Field orientation="horizontal">
+                    <FieldLabel htmlFor="ap-organize">自动按模板整理未规范命名的已有媒体</FieldLabel>
+                    <Switch
+                      id="ap-organize"
+                      checked={form.autopilot.auto_organize_library}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          autopilot: {
+                            ...form.autopilot,
+                            auto_organize_library: checked,
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {activeTab === "services" && (
+        <div className="grid gap-4 md:grid-cols-2">
           <Card>
             <CardHeader>
               <CardTitle>TMDB 元数据</CardTitle>
@@ -758,18 +852,21 @@ export function SettingsPage() {
               )}
             </CardContent>
           </Card>
-        </TabsContent>
+        </div>
+        )}
 
-        <TabsContent value="downloader" className="pt-2">
-          <Card className="max-w-2xl">
+        {activeTab === "downloader" && (
+          <Card>
             <CardHeader>
-              <CardTitle>Transmission RPC</CardTitle>
-              <CardDescription>
-                默认下载器（后端已抽象 DownloadClient Trait，后续可扩展 qBittorrent / Aria2）。
-              </CardDescription>
+              <BentoCardHeader
+                icon={Download}
+                iconTone="bg-chart-5/15 text-chart-5"
+                title="Transmission RPC"
+                description="配置下载器连接与 Docker / 远程挂载路径映射，完成后自动硬链接入库，死种自动清理重搜。"
+              />
             </CardHeader>
             <CardContent>
-              <FieldGroup>
+              <div className="grid gap-4 md:grid-cols-2">
                 <Field>
                   <FieldLabel htmlFor="tr-url">RPC 地址</FieldLabel>
                   <Input
@@ -782,6 +879,26 @@ export function SettingsPage() {
                       })
                     }
                   />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-dir">默认下载目录（Transmission 容器内路径）</FieldLabel>
+                  <Input
+                    id="tr-dir"
+                    placeholder="/downloads/complete/jellint"
+                    value={form.transmission.download_dir}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          download_dir: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    填写 Transmission 视角下的保存目录（如 Docker 容器内的 /downloads/complete/jellint）。
+                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="tr-user">用户名（可选）</FieldLabel>
@@ -809,26 +926,6 @@ export function SettingsPage() {
                       })
                     }
                   />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="tr-dir">默认下载目录（Transmission 容器内路径）</FieldLabel>
-                  <Input
-                    id="tr-dir"
-                    placeholder="/downloads/complete/jellint"
-                    value={form.transmission.download_dir}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: {
-                          ...form.transmission,
-                          download_dir: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                  <FieldDescription>
-                    填写 Transmission 视角下的保存目录（如 Docker 容器内的 /downloads/complete/jellint）。
-                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="tr-remote-prefix">Transmission 路径前缀（容器内）</FieldLabel>
@@ -864,10 +961,10 @@ export function SettingsPage() {
                     }
                   />
                   <FieldDescription>
-                    当 Transmission 运行在 Docker 或远程主机时，用于把 Transmission 报告的下载目录自动映射为本机挂载路径，以便完成后自动硬链接或复制入库。
+                    用于把 Transmission 报告的下载目录映射为本机挂载路径，完成后自动硬链接或复制入库。
                   </FieldDescription>
                 </Field>
-              </FieldGroup>
+              </div>
             </CardContent>
             <CardFooter>
               <Button
@@ -879,9 +976,10 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
-        </TabsContent>
+        )}
 
-        <TabsContent value="indexers" className="flex flex-col gap-4 pt-2">
+        {activeTab === "indexers" && (
+        <div className="flex flex-col gap-4">
           <Card>
             <CardHeader>
               <CardTitle>添加索引源</CardTitle>
@@ -990,9 +1088,11 @@ export function SettingsPage() {
               </Table>
             </CardContent>
           </Card>
-        </TabsContent>
+        </div>
+        )}
 
-        <TabsContent value="organizer" className="grid gap-4 pt-2 lg:grid-cols-2">
+        {activeTab === "organizer" && (
+        <div className="grid gap-4 lg:grid-cols-2">
           <Card>
             <CardHeader>
               <CardTitle>媒体库目录与硬链接整理</CardTitle>
@@ -1223,9 +1323,11 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
-        </TabsContent>
+        </div>
+        )}
 
-        <TabsContent value="subtitles" className="grid gap-4 pt-2 md:grid-cols-2">
+        {activeTab === "subtitles" && (
+        <div className="grid gap-4 md:grid-cols-2">
           <Card>
             <CardHeader>
               <CardTitle>内置字幕源（替代 Bazarr）</CardTitle>
@@ -1805,18 +1907,13 @@ export function SettingsPage() {
                 <Plug data-icon="inline-start" />
                 测试 LLM 接口
               </Button>
-              <Button
-                disabled={saveMutation.isPending}
-                onClick={() => saveMutation.mutate(form)}
-              >
-                <Save data-icon="inline-start" />
-                保存设置
-              </Button>
             </CardFooter>
           </Card>
-        </TabsContent>
+        </div>
+        )}
 
-        <TabsContent value="quality" className="pt-2">
+        {activeTab === "quality" && (
+        <div>
           {(() => {
             const quality = form.quality
             const updateQuality = (patch: Partial<QualitySettings>) =>
@@ -2014,15 +2111,6 @@ export function SettingsPage() {
                       {renderPriorityEditor("resolution_priority")}
                     </div>
                   </CardContent>
-                  <CardFooter className="flex flex-wrap gap-2">
-                    <Button
-                      disabled={saveMutation.isPending}
-                      onClick={() => saveMutation.mutate(form)}
-                    >
-                      <Save data-icon="inline-start" />
-                      {saveMutation.isPending ? "保存中..." : "保存画质设置"}
-                    </Button>
-                  </CardFooter>
                 </Card>
 
                 <div className="flex flex-col gap-5 lg:col-span-5">
@@ -2142,8 +2230,10 @@ export function SettingsPage() {
               </div>
             )
           })()}
-        </TabsContent>
-      </Tabs>
+        </div>
+        )}
+        </div>
+      </div>
     </div>
   )
 }

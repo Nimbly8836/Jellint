@@ -50,7 +50,7 @@ use crate::engine::parser::parse_release_title;
 use crate::engine::reviewer::{classify_score_zone, LlmReviewVerdict, LlmReviewer, ScoreZone};
 use crate::engine::scorer::{
     apply_quality_settings_to_rules, compare_candidates_by_quality_and_score,
-    resolution_priority_rank, score_candidate,
+    extract_candidate_info_hash, resolution_priority_rank, score_candidate,
 };
 use crate::engine::timing::{
     extract_or_load_reference, validate_and_align_subtitle, TimingSegment, TimingVerdict,
@@ -4275,6 +4275,13 @@ async fn fulfill_request_in_background_with_job(
             .await;
     }
 
+    let dead_hashes = state
+        .db
+        .list_dead_torrent_hashes()
+        .await
+        .unwrap_or_default();
+    let mut dead_skipped_count = 0usize;
+
     let mut all_candidates = Vec::new();
     let mut gray_candidates = Vec::new();
     let mut tried_queries = Vec::new();
@@ -4307,6 +4314,13 @@ async fn fulfill_request_in_background_with_job(
                 Ok(mut items) => {
                     raw_fetched_count += items.len();
                     for item in &mut items {
+                        if let Some(h) = extract_candidate_info_hash(item) {
+                            if dead_hashes.contains_key(&h) {
+                                dead_skipped_count += 1;
+                                item.score = -900;
+                                continue;
+                            }
+                        }
                         let rel = queries
                             .iter()
                             .map(|qt| score_title_relevance(&item.title, qt))
@@ -4357,6 +4371,20 @@ async fn fulfill_request_in_background_with_job(
 
     all_candidates.sort_by(|a, b| compare_candidates_by_quality_and_score(a, b, &rules));
     gray_candidates.sort_by(|a, b| compare_candidates_by_quality_and_score(a, b, &rules));
+
+    if dead_skipped_count > 0 {
+        if let Some(jid) = job_id {
+            let _ = state
+                .db
+                .update_job_step(
+                    jid,
+                    0.55,
+                    &format!("已自动屏蔽 {dead_skipped_count} 个历史死种候选"),
+                    &format!("已自动过滤 {dead_skipped_count} 个此前判定为死种的候选哈希"),
+                )
+                .await;
+        }
+    }
 
     let total_found = all_candidates.len() + gray_candidates.len();
     let backup_candidates: Vec<ReleaseCandidate> =

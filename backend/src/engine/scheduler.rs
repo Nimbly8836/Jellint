@@ -478,6 +478,199 @@ pub async fn organize_download_task(
     }
 }
 
+const DEAD_METADATA_SECS: i64 = 30 * 60;
+const DEAD_ERROR_SECS: i64 = 30 * 60;
+const DEAD_ZERO_PROGRESS_SECS: i64 = 45 * 60;
+const DEAD_MID_STALL_SECS: i64 = 3 * 3600;
+const MAX_AUTO_DEAD_RETRIES_PER_MEDIA: usize = 3;
+
+/// Evaluates whether an active Jellint-managed torrent in Transmission is dead/stalled.
+/// Strictly protects completed/seeding, paused/stopped, checking/queued, and actively transferring torrents.
+pub fn detect_dead_torrent_reason(torrent: &TorrentInfo, now_unix: i64) -> Option<String> {
+    if torrent.is_finished || torrent.percent_done >= 1.0 {
+        return None;
+    }
+    if torrent.status != "downloading" {
+        return None;
+    }
+    if torrent.rate_download > 0 || torrent.peers_sending_to_us > 0 {
+        return None;
+    }
+    if torrent.added_at <= 0 || now_unix <= torrent.added_at {
+        return None;
+    }
+
+    let age_secs = now_unix.saturating_sub(torrent.added_at);
+    let idle_secs = if torrent.last_activity_at > 0 && torrent.last_activity_at <= now_unix {
+        now_unix.saturating_sub(torrent.last_activity_at)
+    } else {
+        age_secs
+    };
+
+    if torrent.metadata_percent_complete < 1.0 && age_secs >= DEAD_METADATA_SECS {
+        return Some(format!(
+            "磁力链超过 {} 分钟无法获取元数据（死种）",
+            age_secs / 60
+        ));
+    }
+
+    if torrent.error_code >= 2 && age_secs >= DEAD_ERROR_SECS {
+        let detail = if torrent.error_string.trim().is_empty() {
+            "Tracker/本地报错"
+        } else {
+            torrent.error_string.trim()
+        };
+        return Some(format!(
+            "下载器报错超过 {} 分钟且无速度（{detail}）",
+            age_secs / 60
+        ));
+    }
+
+    if torrent.percent_done < 0.01 && age_secs >= DEAD_ZERO_PROGRESS_SECS {
+        return Some(format!(
+            "进度 0% 超过 {} 分钟且无做种传输（死种）",
+            age_secs / 60
+        ));
+    }
+
+    if idle_secs >= DEAD_MID_STALL_SECS {
+        return Some(format!(
+            "卡在 {:.1}% 超过 {} 小时无任何传输（断种/死种）",
+            torrent.percent_done * 100.0,
+            idle_secs / 3600
+        ));
+    }
+
+    None
+}
+
+async fn cleanup_dead_torrent_and_retry(
+    db: &Database,
+    config: &AppConfig,
+    http: &Client,
+    client: &TransmissionClient,
+    task: &DownloadTask,
+    reason: &str,
+) {
+    let media_title = if let Some(mid) = task.media_id {
+        db.get_media(mid)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| m.title)
+            .unwrap_or_else(|| task.raw_title.clone())
+    } else {
+        task.raw_title.clone()
+    };
+
+    tracing::warn!(
+        task_id = task.id,
+        hash = %task.torrent_hash,
+        title = %media_title,
+        reason = %reason,
+        "detected dead torrent; blacklisting, cleaning from Transmission, and retrying"
+    );
+
+    // 1. Blacklist hash so the retry picks a different healthy torrent
+    let dead_count = db
+        .record_dead_torrent_hash(&task.torrent_hash, task.media_id, &task.raw_title, reason)
+        .await
+        .unwrap_or(1);
+
+    // 2. Remove incomplete dead torrent & partial data from Transmission
+    if let Err(err) = client.remove_torrent(&task.torrent_hash, true).await {
+        tracing::warn!(
+            hash = %task.torrent_hash,
+            error = %err,
+            "failed to remove dead torrent from Transmission (continuing cleanup)"
+        );
+    }
+
+    // 3. Mark old download_tasks row as failed with plain-language reason
+    let task_msg = format!("已自动清理死种：{reason}");
+    let _ = db
+        .update_download_progress(&task.torrent_hash, "failed", task.progress, Some(&task_msg))
+        .await;
+
+    // 4. Record an audit entry in activity_jobs & auto-retry linked request if within retry budget
+    let job_id = db
+        .start_job("download", &format!("自动清理死种并换源：{media_title}"))
+        .await
+        .ok();
+    if let Some(jid) = job_id {
+        let _ = db
+            .update_job_step(
+                jid,
+                0.5,
+                &format!("已从 Transmission 清理死种：{reason}"),
+                &format!(
+                    "已拉黑并清理死种「{}」（{}），当前 7 天内已跳过 {} 个死种",
+                    task.raw_title, reason, dead_count
+                ),
+            )
+            .await;
+    }
+
+    let linked_req = if let Some(mid) = task.media_id {
+        db.list_requests()
+            .await
+            .ok()
+            .and_then(|reqs| reqs.into_iter().find(|r| r.media_id == mid))
+    } else {
+        None
+    };
+
+    if let Some(req) = linked_req {
+        if dead_count <= MAX_AUTO_DEAD_RETRIES_PER_MEDIA {
+            let note = format!(
+                "已自动清理死种（{reason}），正在换源重搜第 {dead_count}/{MAX_AUTO_DEAD_RETRIES_PER_MEDIA} 次..."
+            );
+            let _ = db
+                .update_request_status(req.id, "searching", Some(&note))
+                .await;
+            let _ = http
+                .post(format!(
+                    "http://127.0.0.1:{}/api/requests/{}/search",
+                    config.bind.port(),
+                    req.id
+                ))
+                .send()
+                .await;
+            if let Some(jid) = job_id {
+                let _ = db
+                    .finish_job(
+                        jid,
+                        "completed",
+                        Some(&format!(
+                            "已清理死种并自动触发换源重搜（{dead_count}/{MAX_AUTO_DEAD_RETRIES_PER_MEDIA}）"
+                        )),
+                        None,
+                    )
+                    .await;
+            }
+        } else {
+            let note = format!(
+                "连续自动清理 {dead_count} 个死种均无法下载（最近一次：{reason}），已停止自动重试，可点「手动挑种」换源。"
+            );
+            let _ = db
+                .update_request_status(req.id, "no_results", Some(&note))
+                .await;
+            if let Some(jid) = job_id {
+                let _ = db.finish_job(jid, "completed", Some(&note), None).await;
+            }
+        }
+    } else if let Some(jid) = job_id {
+        let _ = db
+            .finish_job(
+                jid,
+                "completed",
+                Some(&format!("已清理死种并拉黑哈希：{reason}（无关联请求）")),
+                None,
+            )
+            .await;
+    }
+}
+
 pub async fn poll_downloads_once(
     db: &Database,
     config: &AppConfig,
@@ -499,6 +692,10 @@ pub async fn poll_downloads_once(
 
     let client = TransmissionClient::new(http.clone(), settings.transmission.clone());
     let torrents = client.list_torrents().await?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
 
     let mut organized_any = false;
 
@@ -506,6 +703,13 @@ pub async fn poll_downloads_once(
         let Some(torrent) = torrents.iter().find(|t| t.hash == task.torrent_hash) else {
             continue;
         };
+
+        // Zero-config dead-torrent self-healing: automatically remove stalled/dead downloads,
+        // blacklist their hash, and trigger a fresh search for the next healthy release.
+        if let Some(dead_reason) = detect_dead_torrent_reason(torrent, now_unix) {
+            cleanup_dead_torrent_and_retry(db, config, http, &client, &task, &dead_reason).await;
+            continue;
+        }
 
         let outcome =
             organize_download_task(db, config, http, &settings, &task, torrent).await?;
@@ -522,4 +726,82 @@ pub async fn poll_downloads_once(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_torrent(now: i64) -> TorrentInfo {
+        TorrentInfo {
+            hash: "abcdef1234567890".into(),
+            name: "Test.Movie.2024.2160p.mkv".into(),
+            download_dir: "/downloads".into(),
+            percent_done: 0.0,
+            is_finished: false,
+            status: "downloading".into(),
+            total_size: 10_000_000_000,
+            rate_download: 0,
+            rate_upload: 0,
+            added_at: now - 50 * 60,
+            last_activity_at: 0,
+            peers_connected: 0,
+            peers_sending_to_us: 0,
+            error_code: 0,
+            error_string: String::new(),
+            metadata_percent_complete: 1.0,
+            files: vec![],
+        }
+    }
+
+    #[test]
+    fn dead_torrent_detector_catches_stalled_and_protects_seeding_paused_active() {
+        let now = 1_760_000_000i64;
+
+        // 0% for 50 min -> dead
+        let dead_zero = sample_torrent(now);
+        assert!(detect_dead_torrent_reason(&dead_zero, now).is_some());
+
+        // Magnet metadata stuck for 35 min -> dead
+        let mut dead_meta = sample_torrent(now);
+        dead_meta.added_at = now - 35 * 60;
+        dead_meta.metadata_percent_complete = 0.0;
+        assert!(detect_dead_torrent_reason(&dead_meta, now).is_some());
+
+        // Mid-download stalled 4 hours -> dead
+        let mut dead_mid = sample_torrent(now);
+        dead_mid.percent_done = 0.42;
+        dead_mid.added_at = now - 5 * 3600;
+        dead_mid.last_activity_at = now - 4 * 3600;
+        assert!(detect_dead_torrent_reason(&dead_mid, now).is_some());
+
+        // Tracker/local error >= 30 min -> dead
+        let mut dead_err = sample_torrent(now);
+        dead_err.added_at = now - 35 * 60;
+        dead_err.error_code = 2;
+        dead_err.error_string = "Tracker gave HTTP 404".into();
+        assert!(detect_dead_torrent_reason(&dead_err, now).is_some());
+
+        // Protected: freshly added (10 min) -> alive
+        let mut fresh = sample_torrent(now);
+        fresh.added_at = now - 10 * 60;
+        assert!(detect_dead_torrent_reason(&fresh, now).is_none());
+
+        // Protected: actively downloading -> alive
+        let mut active = sample_torrent(now);
+        active.rate_download = 512_000;
+        assert!(detect_dead_torrent_reason(&active, now).is_none());
+
+        // Protected: paused/stopped by user -> never delete!
+        let mut paused = sample_torrent(now);
+        paused.status = "stopped".into();
+        assert!(detect_dead_torrent_reason(&paused, now).is_none());
+
+        // Protected: seeding / finished -> never delete!
+        let mut seeding = sample_torrent(now);
+        seeding.percent_done = 1.0;
+        seeding.is_finished = true;
+        seeding.status = "seeding".into();
+        assert!(detect_dead_torrent_reason(&seeding, now).is_none());
+    }
 }

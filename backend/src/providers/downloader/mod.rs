@@ -24,7 +24,25 @@ pub struct TorrentInfo {
     pub total_size: u64,
     pub rate_download: u64,
     pub rate_upload: u64,
+    #[serde(default)]
+    pub added_at: i64,
+    #[serde(default)]
+    pub last_activity_at: i64,
+    #[serde(default)]
+    pub peers_connected: u32,
+    #[serde(default)]
+    pub peers_sending_to_us: u32,
+    #[serde(default)]
+    pub error_code: i32,
+    #[serde(default)]
+    pub error_string: String,
+    #[serde(default = "default_metadata_complete")]
+    pub metadata_percent_complete: f64,
     pub files: Vec<TorrentFile>,
+}
+
+fn default_metadata_complete() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone)]

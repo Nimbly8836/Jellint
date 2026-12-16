@@ -152,6 +152,65 @@ impl Database {
     }
 
     // -----------------------------------------------------------------------
+    // Dead-torrent blacklist (auto-cleanup & retry without re-pushing dead hashes)
+    // -----------------------------------------------------------------------
+
+    pub async fn list_dead_torrent_hashes(
+        &self,
+    ) -> AppResult<std::collections::HashMap<String, DeadTorrentRecord>> {
+        let mut map = self
+            .get_setting_json::<std::collections::HashMap<String, DeadTorrentRecord>>(
+                "dead_torrent_hashes",
+            )
+            .await?
+            .unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        // Auto-expire entries older than 30 days
+        map.retain(|_, rec| now.saturating_sub(rec.recorded_at) <= 30 * 86_400);
+        Ok(map)
+    }
+
+    pub async fn record_dead_torrent_hash(
+        &self,
+        hash: &str,
+        media_id: Option<i64>,
+        title: &str,
+        reason: &str,
+    ) -> AppResult<usize> {
+        let key = hash.trim().to_lowercase();
+        let mut map = self.list_dead_torrent_hashes().await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if !key.is_empty() {
+            map.insert(
+                key,
+                DeadTorrentRecord {
+                    media_id,
+                    title: title.to_string(),
+                    reason: reason.to_string(),
+                    recorded_at: now,
+                },
+            );
+            self.set_setting_json("dead_torrent_hashes", &map).await?;
+        }
+        let recent_for_media = media_id
+            .map(|mid| {
+                map.values()
+                    .filter(|r| {
+                        r.media_id == Some(mid) && now.saturating_sub(r.recorded_at) <= 7 * 86_400
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        Ok(recent_for_media)
+    }
+
+    // -----------------------------------------------------------------------
     // Profiles
     // -----------------------------------------------------------------------
 
@@ -878,6 +937,14 @@ pub struct LlmUsageEvent {
     pub status: String,
     pub error_message: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeadTorrentRecord {
+    pub media_id: Option<i64>,
+    pub title: String,
+    pub reason: String,
+    pub recorded_at: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow, utoipa::ToSchema)]

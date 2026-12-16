@@ -2,6 +2,64 @@ use std::cmp::Ordering;
 
 use crate::domain::{normalize_resolution_token, ProfileRules, QualitySettings, ReleaseCandidate};
 
+/// Extracts a normalized lowercase 40-char hex info_hash from a candidate's `info_hash` field
+/// or from a `magnet:?xt=urn:btih:...` download URL (converting 32-char base32 hashes to hex).
+pub fn extract_candidate_info_hash(candidate: &ReleaseCandidate) -> Option<String> {
+    if let Some(h) = candidate
+        .info_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(h.to_lowercase());
+    }
+    let url = candidate.download_url.as_str();
+    let lower = url.to_lowercase();
+    let marker = "urn:btih:";
+    let pos = lower.find(marker)?;
+    let rest = &url[pos + marker.len()..];
+    let raw: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if raw.len() == 40 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(raw.to_lowercase());
+    }
+    if raw.len() == 32 {
+        return decode_base32_btih_to_hex(&raw);
+    }
+    None
+}
+
+fn decode_base32_btih_to_hex(input: &str) -> Option<String> {
+    let mut bits = 0u64;
+    let mut bit_count = 0u32;
+    let mut bytes = Vec::with_capacity(20);
+    for ch in input.bytes() {
+        let val = match ch {
+            b'A'..=b'Z' => (ch - b'A') as u64,
+            b'a'..=b'z' => (ch - b'a') as u64,
+            b'2'..=b'7' => (ch - b'2' + 26) as u64,
+            _ => return None,
+        };
+        bits = (bits << 5) | val;
+        bit_count += 5;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            bytes.push(((bits >> bit_count) & 0xFF) as u8);
+        }
+    }
+    if bytes.len() != 20 {
+        return None;
+    }
+    let mut hex = String::with_capacity(40);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
 /// Merges user-configured `QualitySettings` (resolution priority & fallback chain, HDR, min seeders)
 /// into a `ProfileRules` instance while preserving profile-specific preferred groups/languages/exclusions.
 pub fn apply_quality_settings_to_rules(
@@ -246,5 +304,30 @@ mod tests {
         let anime_4k = make_candidate("[LoliHouse] Frieren 2160p HEVC", 30, 100);
         assert_eq!(resolution_priority_rank(&anime_1080, &anime_rules), Some(0));
         assert_eq!(resolution_priority_rank(&anime_4k, &anime_rules), Some(1));
+    }
+
+    #[test]
+    fn extracts_info_hash_from_explicit_field_and_magnet_btih() {
+        let mut c = make_candidate("Movie 2024 2160p", 10, 100);
+        c.info_hash = Some("ABCDEF0123456789ABCDEF0123456789ABCDEF01".into());
+        assert_eq!(
+            extract_candidate_info_hash(&c).as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef01")
+        );
+
+        c.info_hash = None;
+        c.download_url =
+            "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Movie".into();
+        assert_eq!(
+            extract_candidate_info_hash(&c).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        // 32-char base32 of 20 zero bytes -> 40 hex zeros
+        c.download_url = "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=Zero".into();
+        assert_eq!(
+            extract_candidate_info_hash(&c).as_deref(),
+            Some("0000000000000000000000000000000000000000")
+        );
     }
 }

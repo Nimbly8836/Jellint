@@ -114,7 +114,25 @@ struct RawTorrent {
     #[serde(default)]
     rate_upload: u64,
     #[serde(default)]
+    added_date: i64,
+    #[serde(default)]
+    activity_date: i64,
+    #[serde(default)]
+    peers_connected: u32,
+    #[serde(default)]
+    peers_sending_to_us: u32,
+    #[serde(default)]
+    error: i32,
+    #[serde(default)]
+    error_string: String,
+    #[serde(default = "default_raw_metadata_complete")]
+    metadata_percent_complete: f64,
+    #[serde(default)]
     files: Vec<RawTorrentFile>,
+}
+
+fn default_raw_metadata_complete() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,6 +384,13 @@ impl DownloadClient for TransmissionClient {
                         "totalSize",
                         "rateDownload",
                         "rateUpload",
+                        "addedDate",
+                        "activityDate",
+                        "peersConnected",
+                        "peersSendingToUs",
+                        "error",
+                        "errorString",
+                        "metadataPercentComplete",
                         "files"
                     ]
                 }),
@@ -390,6 +415,13 @@ impl DownloadClient for TransmissionClient {
                 total_size: t.total_size,
                 rate_download: t.rate_download,
                 rate_upload: t.rate_upload,
+                added_at: t.added_date,
+                last_activity_at: t.activity_date,
+                peers_connected: t.peers_connected,
+                peers_sending_to_us: t.peers_sending_to_us,
+                error_code: t.error,
+                error_string: t.error_string,
+                metadata_percent_complete: t.metadata_percent_complete,
                 files: t
                     .files
                     .into_iter()
