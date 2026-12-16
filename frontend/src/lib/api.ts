@@ -883,6 +883,32 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  createBatchRequests: (payload: {
+    items: Array<{
+      tmdb_id: number
+      media_type: string
+      title: string
+      original_title?: string | null
+      year?: number | null
+      overview?: string | null
+      poster_path?: string | null
+      backdrop_path?: string | null
+      is_anime?: boolean
+      scope?: string
+    }>
+    skip_existing?: boolean
+    series_name?: string
+  }) =>
+    request<BatchCreateRequestsResponse>("/api/requests/batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  discoverMediaSeries: (mediaType: string, tmdbId: number) =>
+    request<MediaSeriesResponse>(
+      `/api/discover/${encodeURIComponent(mediaType)}/${tmdbId}/series`
+    ),
+  discoverCollection: (collectionId: number) =>
+    request<MediaSeriesResponse>(`/api/discover/collection/${collectionId}`),
   retryRequestSearch: (id: number) =>
     request<MediaRequest>(`/api/requests/${id}/search`, {
       method: "POST",
@@ -1188,6 +1214,34 @@ export interface CollectionPlanResponse {
   total_media_scanned: number
   tmdb_enriched: number
   collections: PlannedCollection[]
+}
+
+export interface SeriesEntry extends TmdbSummary {
+  group: "collection" | "franchise" | string
+  request_status: string | null
+  is_unreleased: boolean
+  media_id: number | null
+}
+
+export interface MediaSeriesResponse {
+  series_name: string
+  tmdb_collection_id: number | null
+  overview: string | null
+  poster_path: string | null
+  backdrop_path: string | null
+  franchise_stem: string | null
+  collection_items: SeriesEntry[]
+  franchise_items: SeriesEntry[]
+  total_count: number
+  in_library_count: number
+  missing_released_count: number
+}
+
+export interface BatchCreateRequestsResponse {
+  created_count: number
+  skipped_in_library: number
+  skipped_requested: number
+  requests: MediaRequest[]
 }
 
 export interface SyncCollectionsResponse {

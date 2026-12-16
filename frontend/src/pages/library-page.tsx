@@ -87,6 +87,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
+import { SeriesCompletionDialog } from "@/components/series-completion"
 import {
   api,
   formatBytes,
@@ -587,6 +588,12 @@ export function LibraryPage() {
   const [fixingIdentityId, setFixingIdentityId] = useState<number | null>(null)
   const [collectionsPlan, setCollectionsPlan] = useState<CollectionPlanResponse | null>(null)
   const [syncingCollectionKey, setSyncingCollectionKey] = useState<string | null>(null)
+  const [seriesCompleteTarget, setSeriesCompleteTarget] = useState<{
+    name: string
+    tmdbCollectionId?: number | null
+    mediaType?: string
+    tmdbId?: number
+  } | null>(null)
   const [splitPackPreview, setSplitPackPreview] = useState<SplitPackPreviewResponse | null>(null)
   const [selectedSplitSubdirs, setSelectedSplitSubdirs] = useState<string[]>([])
   const [foldSeries, setFoldSeries] = useState<boolean>(() => {
@@ -1679,18 +1686,41 @@ export function LibraryPage() {
                       共 {filteredMedia.length} 部（按年份排序）
                     </Badge>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="rounded-lg"
-                    onClick={() => {
-                      setActiveCollection(null)
-                      setPage(1)
-                    }}
-                  >
-                    <ChevronLeft data-icon="inline-start" />
-                    返回全部媒体
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    {filteredMedia.length > 0 && (
+                      <Button
+                        size="sm"
+                        className="rounded-lg"
+                        onClick={() => {
+                          const first = filteredMedia[0]
+                          const colId =
+                            filteredMedia.find((m) => m.collection_id && m.collection_id > 0)
+                              ?.collection_id ?? null
+                          setSeriesCompleteTarget({
+                            name: activeCollection,
+                            tmdbCollectionId: colId,
+                            mediaType: first.media_type,
+                            tmdbId: first.tmdb_id,
+                          })
+                        }}
+                      >
+                        <Sparkles data-icon="inline-start" />
+                        补全缺失系列
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="rounded-lg"
+                      onClick={() => {
+                        setActiveCollection(null)
+                        setPage(1)
+                      }}
+                    >
+                      <ChevronLeft data-icon="inline-start" />
+                      返回全部媒体
+                    </Button>
+                  </div>
                 </div>
               )}
               {pageItems.length > 0 ? (
@@ -3901,6 +3931,22 @@ export function LibraryPage() {
                             <div className="flex items-center gap-1.5">
                               <Button
                                 size="sm"
+                                variant="secondary"
+                                onClick={() => {
+                                  const lead = col.members[0]
+                                  setSeriesCompleteTarget({
+                                    name: col.name,
+                                    tmdbCollectionId: col.tmdb_collection_id,
+                                    mediaType: lead?.media_type,
+                                    tmdbId: lead?.tmdb_id,
+                                  })
+                                }}
+                              >
+                                <Sparkles data-icon="inline-start" />
+                                查漏补缺
+                              </Button>
+                              <Button
+                                size="sm"
                                 variant="ghost"
                                 onClick={() => {
                                   setCollectionsPlan(null)
@@ -3964,6 +4010,12 @@ export function LibraryPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Series / Franchise Completion Modal */}
+      <SeriesCompletionDialog
+        target={seriesCompleteTarget}
+        onClose={() => setSeriesCompleteTarget(null)}
+      />
 
       {/* Franchise Collection Pack Split Preview Dialog */}
       <Dialog

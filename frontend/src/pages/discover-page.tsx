@@ -74,6 +74,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { SeriesCompletionSection } from "@/components/series-completion"
 import {
   api,
   jellyfinPlayUrl,
@@ -2092,6 +2093,13 @@ export function DiscoverPage() {
                     ))}
                   </div>
                 )}
+
+                {/* Same-Series / Franchise Completion */}
+                <SeriesCompletionSection
+                  mediaType={selected.media_type}
+                  tmdbId={selected.tmdb_id}
+                  onSelectItem={(item) => setSelected(item)}
+                />
 
                 {/* Related Recommendations Mini Strip */}
                 {relatedQuery.data && relatedQuery.data.length > 0 && (

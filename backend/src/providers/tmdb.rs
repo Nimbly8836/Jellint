@@ -118,6 +118,16 @@ pub struct TmdbCollectionRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TmdbCollectionDetail {
+    pub id: i64,
+    pub name: String,
+    pub overview: String,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub parts: Vec<TmdbSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TmdbDetail {
     pub summary: TmdbSummary,
     pub genres: Vec<String>,
@@ -620,6 +630,68 @@ impl TmdbClient {
                 })
                 .collect(),
             belongs_to_collection: raw.belongs_to_collection,
+        })
+    }
+
+    /// Fetches a TMDB official movie collection (`GET /collection/{collection_id}`),
+    /// returning all parts sorted chronologically by release date.
+    pub async fn collection(&self, collection_id: i64) -> AppResult<TmdbCollectionDetail> {
+        let key = self.require_key()?;
+        if collection_id <= 0 {
+            return Err(AppError::BadRequest(format!(
+                "invalid collection_id: {collection_id}"
+            )));
+        }
+
+        let resp = self
+            .http
+            .get(format!("{TMDB_BASE_URL}/collection/{collection_id}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .query(&[
+                ("api_key", key),
+                ("language", self.settings.language.as_str()),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "TMDB collection #{collection_id} failed with HTTP {}",
+                resp.status()
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct RawCollection {
+            id: i64,
+            name: String,
+            overview: Option<String>,
+            poster_path: Option<String>,
+            backdrop_path: Option<String>,
+            #[serde(default)]
+            parts: Vec<RawItem>,
+        }
+
+        let raw: RawCollection = resp.json().await?;
+        let mut parts: Vec<TmdbSummary> = raw
+            .parts
+            .into_iter()
+            .filter_map(|item| map_raw_item(item, Some("movie")))
+            .collect();
+
+        parts.sort_by(|a, b| {
+            let da = a.release_date.as_deref().filter(|s| !s.is_empty()).unwrap_or("9999-99-99");
+            let db = b.release_date.as_deref().filter(|s| !s.is_empty()).unwrap_or("9999-99-99");
+            da.cmp(db).then_with(|| a.title.cmp(&b.title))
+        });
+
+        Ok(TmdbCollectionDetail {
+            id: raw.id,
+            name: raw.name,
+            overview: raw.overview.unwrap_or_default(),
+            poster_path: raw.poster_path,
+            backdrop_path: raw.backdrop_path,
+            parts,
         })
     }
 

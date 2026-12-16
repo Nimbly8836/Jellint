@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::domain::MediaItem;
+use crate::providers::tmdb::TmdbSummary;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CollectionMemberSummary {
@@ -350,6 +351,150 @@ pub fn build_franchise_collections(items: &[MediaItem]) -> Vec<PlannedCollection
     out
 }
 
+fn re_theatrical_chapter_recut() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:剧场上映版|劇場上映版|第[一二三四五六七八九十\d]+章|Chapter\s*\d+|総集編|总集篇)")
+            .unwrap()
+    })
+}
+
+/// Returns true if a TMDB movie candidate looks like an episodic theatrical chapter cut
+/// (e.g. Yamato 2199/2202 "第一章", "第二章 剧场上映版") that duplicates a full TV series.
+pub fn is_theatrical_chapter_recut(item: &TmdbSummary) -> bool {
+    if item.media_type != "movie" {
+        return false;
+    }
+    re_theatrical_chapter_recut().is_match(&item.title)
+        || item
+            .original_title
+            .as_deref()
+            .is_some_and(|ot| re_theatrical_chapter_recut().is_match(ot))
+}
+
+/// Filters and deduplicates TMDB `search_multi` candidates belonging to the same IP franchise
+/// (for cross-format TV/movie/reboot series completion), excluding items already present in the
+/// official TMDB collection and noisy theatrical chapter re-cuts.
+pub fn filter_franchise_candidates(
+    candidates: Vec<TmdbSummary>,
+    stem_keys: &[String],
+    exclude_keys: &HashSet<(String, i64)>,
+) -> Vec<TmdbSummary> {
+    if stem_keys.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_ids: HashSet<(String, i64)> = exclude_keys.clone();
+    let mut filtered: Vec<TmdbSummary> = Vec::new();
+
+    for cand in candidates {
+        if !seen_ids.insert((cand.media_type.clone(), cand.tmdb_id)) {
+            continue;
+        }
+        if is_theatrical_chapter_recut(&cand) {
+            continue;
+        }
+
+        let title_norm = normalize_stem_key(&cand.title);
+        let orig_norm = cand
+            .original_title
+            .as_deref()
+            .map(normalize_stem_key)
+            .unwrap_or_default();
+        let extracted_norm = extract_franchise_stem(&cand.title).map(|s| normalize_stem_key(&s));
+        let extracted_orig = cand
+            .original_title
+            .as_deref()
+            .and_then(extract_franchise_stem)
+            .map(|s| normalize_stem_key(&s));
+
+        let matches = stem_keys.iter().any(|sk| {
+            sk.chars().count() >= 3
+                && (title_norm.starts_with(sk)
+                    || orig_norm.starts_with(sk)
+                    || extracted_norm.as_deref() == Some(sk.as_str())
+                    || extracted_orig.as_deref() == Some(sk.as_str()))
+        });
+        if !matches {
+            continue;
+        }
+
+        filtered.push(cand);
+    }
+
+    // Deduplicate entries where TMDB has both a TV and Movie duplicate with identical normalized
+    // title and release year (e.g. `宇宙战舰大和号2205 前章 -TAKE OFF-` listed as both TV & Movie).
+    // Prefer the entry with richer metadata (overview / vote_average / movie for specials).
+    let mut best_by_title_year: HashMap<(String, String), usize> = HashMap::new();
+    let mut keep = vec![true; filtered.len()];
+    for (idx, item) in filtered.iter().enumerate() {
+        let tkey = normalize_stem_key(&item.title);
+        let ykey = item
+            .release_date
+            .as_deref()
+            .and_then(|d| d.get(..4))
+            .unwrap_or("")
+            .to_string();
+        if tkey.is_empty() || ykey.is_empty() {
+            continue;
+        }
+        let key = (tkey, ykey);
+        if let Some(&prev_idx) = best_by_title_year.get(&key) {
+            let prev = &filtered[prev_idx];
+            // Only collapse cross-type duplicates (tv vs movie with exact same title + year)
+            if prev.media_type != item.media_type {
+                let item_score = (if !item.overview.is_empty() { 2 } else { 0 })
+                    + (if item.vote_average > 0.0 { 1 } else { 0 })
+                    + (if item.media_type == "movie" { 1 } else { 0 });
+                let prev_score = (if !prev.overview.is_empty() { 2 } else { 0 })
+                    + (if prev.vote_average > 0.0 { 1 } else { 0 })
+                    + (if prev.media_type == "movie" { 1 } else { 0 });
+                if item_score > prev_score {
+                    keep[prev_idx] = false;
+                    best_by_title_year.insert(key, idx);
+                } else {
+                    keep[idx] = false;
+                }
+            }
+        } else {
+            best_by_title_year.insert(key, idx);
+        }
+    }
+
+    let mut out: Vec<TmdbSummary> = filtered
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| keep[i].then_some(item))
+        .collect();
+
+    out.sort_by(|a, b| {
+        let da = a
+            .release_date
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("9999-99-99");
+        let db = b
+            .release_date
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("9999-99-99");
+        da.cmp(db)
+            .then_with(|| a.media_type.cmp(&b.media_type))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    out
+}
+
+pub fn canonical_franchise_stem_key(s: &str) -> Option<String> {
+    extract_franchise_stem(s)
+        .map(|st| normalize_stem_key(&st))
+        .filter(|k| k.chars().count() >= 3)
+}
+
+pub fn format_collection_display_name(raw: &str) -> String {
+    clean_collection_display_name(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +566,54 @@ mod tests {
         assert_eq!(
             extract_franchise_stem("福音战士新剧场版：序").as_deref(),
             Some("福音战士")
+        );
+    }
+
+    #[test]
+    fn filters_yamato_franchise_candidates_cleanly() {
+        let mk = |mt: &str, id: i64, title: &str, date: &str| TmdbSummary {
+            tmdb_id: id,
+            media_type: mt.into(),
+            title: title.into(),
+            original_title: None,
+            overview: "desc".into(),
+            poster_path: None,
+            backdrop_path: None,
+            release_date: Some(date.into()),
+            vote_average: 7.5,
+            is_anime: true,
+            in_library: false,
+            library_status: None,
+        };
+
+        let candidates = vec![
+            mk("tv", 13339, "宇宙战舰大和号", "1974-10-06"),
+            mk("movie", 49734, "宇宙战舰大和号 完结篇", "1983-03-19"), // already in collection
+            mk("tv", 45844, "宇宙战舰大和号2199", "2013-04-07"),
+            mk("movie", 1274258, "宇宙战舰大和号2199 第二章 “死战太阳系” 剧场上映版", "2012-06-30"), // chapter recut
+            mk("movie", 267963, "宇宙战舰大和号2199 星巡的方舟", "2014-12-06"),
+            mk("tv", 304669, "宇宙战舰大和号2202 爱的战士们", "2018-10-05"),
+            mk("movie", 1372264, "宇宙战舰大和号2202 爱的战士们 第一章「嚆矢篇」", "2017-02-06"), // chapter recut
+            mk("tv", 240319, "宇宙战舰大和号2205 新的旅程 前章 -TAKE OFF-", "2021-10-08"), // duplicate of movie
+            mk("movie", 860104, "宇宙战舰大和号2205 新的旅程 前章 -TAKE OFF-", "2021-10-08"),
+            mk("movie", 99999, "银河铁道999", "1979-08-04"), // unrelated IP
+        ];
+
+        let stems = vec![canonical_franchise_stem_key("宇宙战舰大和号 完结篇").unwrap()];
+        let mut exclude = HashSet::new();
+        exclude.insert(("movie".to_string(), 49734));
+
+        let out = filter_franchise_candidates(candidates, &stems, &exclude);
+        let ids: Vec<(String, i64)> = out.into_iter().map(|x| (x.media_type, x.tmdb_id)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("tv".into(), 13339),
+                ("tv".into(), 45844),
+                ("movie".into(), 267963),
+                ("tv".into(), 304669),
+                ("movie".into(), 860104),
+            ]
         );
     }
 }

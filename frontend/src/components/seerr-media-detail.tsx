@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
+import { SeriesCompletionSection } from "@/components/series-completion"
 import {
   api,
   jellyfinPlayUrl,
@@ -525,6 +526,18 @@ export function SeerrMediaDetailDialog({
                         })}
                       </div>
                     </div>
+                  )}
+
+                  {/* Same-Series / Franchise Completion */}
+                  {media.tmdb_id > 0 && (
+                    <SeriesCompletionSection
+                      mediaType={media.media_type}
+                      tmdbId={media.tmdb_id}
+                      onSelectItem={(sim) => {
+                        onClose()
+                        navigate(`/discover?q=${encodeURIComponent(sim.title)}`)
+                      }}
+                    />
                   )}
 
                   {/* Similar / Recommended */}

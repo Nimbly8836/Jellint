@@ -27,7 +27,9 @@ use crate::engine::ass_cleaner::{
     parse_subtitle_preview, render_bilingual_ass, DialogueCue, SubtitlePreviewCue,
 };
 use crate::engine::collection::{
-    build_franchise_collections, CollectionPlanResponse, PlannedCollection,
+    build_franchise_collections, canonical_franchise_stem_key, extract_franchise_stem,
+    filter_franchise_candidates, format_collection_display_name, CollectionPlanResponse,
+    PlannedCollection,
 };
 use crate::engine::identity::{
     archive_abnormal_season_dirs, detect_episode_title_language,
@@ -934,8 +936,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/discover/person/{person_id}", get(discover_person))
         .route("/discover/recommendations", get(discover_recommendations))
         .route(
+            "/discover/collection/{collection_id}",
+            get(discover_collection),
+        )
+        .route(
             "/discover/{media_type}/{tmdb_id}/recommendations",
             get(discover_item_recommendations),
+        )
+        .route(
+            "/discover/{media_type}/{tmdb_id}/series",
+            get(discover_media_series),
         )
         .route("/discover/{media_type}/{tmdb_id}", get(discover_detail))
         .route("/indexers", get(list_indexers).post(create_indexer))
@@ -975,6 +985,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jellyfin/libraries", get(list_jellyfin_libraries))
         .route("/jellyfin/sync", post(sync_jellyfin_library))
         .route("/requests", get(list_requests).post(create_request))
+        .route("/requests/batch", post(create_batch_requests))
         .route("/requests/{id}", delete(delete_request))
         .route("/requests/{id}/search", post(retry_request_search))
         .route("/downloads", get(list_downloads))
@@ -1977,6 +1988,273 @@ pub struct DiscoverRecommendationsResponse {
     pub seed: u32,
     pub seed_titles: Vec<String>,
     pub shelves: Vec<RecommendationShelf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SeriesEntry {
+    #[serde(flatten)]
+    pub summary: TmdbSummary,
+    /// "collection" (official TMDB collection part) | "franchise" (same-IP TV/movie/reboot)
+    pub group: String,
+    /// Active request status if already queued (e.g. "searching", "downloading", "completed")
+    pub request_status: Option<String>,
+    /// True if release_date is strictly in the future or unknown (while not yet in library)
+    pub is_unreleased: bool,
+    /// Local media ID if already tracked in Jellint DB
+    pub media_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MediaSeriesResponse {
+    pub series_name: String,
+    pub tmdb_collection_id: Option<i64>,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub franchise_stem: Option<String>,
+    /// Official TMDB movie collection entries
+    pub collection_items: Vec<SeriesEntry>,
+    /// Cross-format same-IP TV/movie/reboot entries (deduplicated against collection_items)
+    pub franchise_items: Vec<SeriesEntry>,
+    pub total_count: usize,
+    pub in_library_count: usize,
+    pub missing_released_count: usize,
+}
+
+fn is_release_date_unreleased(release_date: Option<&str>, in_library: bool) -> bool {
+    if in_library {
+        return false;
+    }
+    let Some(raw) = release_date.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if let Ok(parsed) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let today = chrono::Utc::now().date_naive();
+        return parsed > today;
+    }
+    false
+}
+
+async fn build_series_response(
+    db: &Database,
+    series_name: String,
+    tmdb_collection_id: Option<i64>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    franchise_stem: Option<String>,
+    raw_collection: Vec<TmdbSummary>,
+    raw_franchise: Vec<TmdbSummary>,
+) -> MediaSeriesResponse {
+    let media_rows = db.list_media().await.unwrap_or_default();
+    let request_rows = db.list_requests().await.unwrap_or_default();
+
+    let media_by_key: HashMap<(i64, String), &MediaItem> = media_rows
+        .iter()
+        .map(|m| ((m.tmdb_id, m.media_type.clone()), m))
+        .collect();
+
+    // Most recent active request status per media_id
+    let mut req_by_media: HashMap<i64, String> = HashMap::new();
+    for r in &request_rows {
+        if matches!(
+            r.status.as_str(),
+            "searching" | "downloading" | "pending" | "completed" | "submitted"
+        ) {
+            req_by_media
+                .entry(r.media_id)
+                .or_insert_with(|| r.status.clone());
+        }
+    }
+
+    let enrich_entry = |mut summary: TmdbSummary, group: &str| -> SeriesEntry {
+        let matched = media_by_key.get(&(summary.tmdb_id, summary.media_type.clone()));
+        let mut media_id = None;
+        let mut request_status = None;
+        if let Some(m) = matched {
+            summary.in_library = m.status == "available" || m.status == "partial";
+            summary.library_status = Some(m.status.clone());
+            media_id = Some(m.id);
+            if !summary.in_library {
+                request_status = req_by_media.get(&m.id).cloned();
+            }
+        }
+        let is_unreleased =
+            is_release_date_unreleased(summary.release_date.as_deref(), summary.in_library);
+        SeriesEntry {
+            summary,
+            group: group.to_string(),
+            request_status,
+            is_unreleased,
+            media_id,
+        }
+    };
+
+    let collection_items: Vec<SeriesEntry> = raw_collection
+        .into_iter()
+        .map(|s| enrich_entry(s, "collection"))
+        .collect();
+    let franchise_items: Vec<SeriesEntry> = raw_franchise
+        .into_iter()
+        .map(|s| enrich_entry(s, "franchise"))
+        .collect();
+
+    let all_iter = collection_items.iter().chain(franchise_items.iter());
+    let total_count = collection_items.len() + franchise_items.len();
+    let in_library_count = all_iter.clone().filter(|e| e.summary.in_library).count();
+    let missing_released_count = all_iter
+        .filter(|e| !e.summary.in_library && !e.is_unreleased && e.request_status.is_none())
+        .count();
+
+    MediaSeriesResponse {
+        series_name,
+        tmdb_collection_id,
+        overview: overview.filter(|s| !s.trim().is_empty()),
+        poster_path,
+        backdrop_path,
+        franchise_stem,
+        collection_items,
+        franchise_items,
+        total_count,
+        in_library_count,
+        missing_released_count,
+    }
+}
+
+async fn discover_media_series(
+    State(state): State<AppState>,
+    Path((media_type, tmdb_id)): Path<(String, i64)>,
+) -> AppResult<Json<MediaSeriesResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let client = TmdbClient::new(state.http.clone(), settings.tmdb);
+    let detail = client.detail(&media_type, tmdb_id).await?;
+
+    let mut tmdb_collection_id = None;
+    let mut series_name = detail.summary.title.clone();
+    let mut overview = None;
+    let mut poster_path = detail.summary.poster_path.clone();
+    let mut backdrop_path = detail.summary.backdrop_path.clone();
+    let mut collection_parts: Vec<TmdbSummary> = Vec::new();
+    let mut exclude_keys: HashSet<(String, i64)> = HashSet::new();
+
+    if let Some(col_ref) = &detail.belongs_to_collection {
+        tmdb_collection_id = Some(col_ref.id);
+        series_name = format_collection_display_name(&col_ref.name);
+        if let Ok(col) = client.collection(col_ref.id).await {
+            series_name = format_collection_display_name(&col.name);
+            overview = Some(col.overview);
+            if col.poster_path.is_some() {
+                poster_path = col.poster_path;
+            }
+            if col.backdrop_path.is_some() {
+                backdrop_path = col.backdrop_path;
+            }
+            for p in &col.parts {
+                exclude_keys.insert((p.media_type.clone(), p.tmdb_id));
+            }
+            collection_parts = col.parts;
+        }
+    }
+
+    // Build canonical franchise search query & matching stem keys
+    let raw_stem = detail
+        .belongs_to_collection
+        .as_ref()
+        .and_then(|c| extract_franchise_stem(&c.name))
+        .or_else(|| extract_franchise_stem(&detail.summary.title));
+
+    let mut stem_keys: Vec<String> = Vec::new();
+    if let Some(ref st) = raw_stem {
+        if let Some(k) = canonical_franchise_stem_key(st) {
+            stem_keys.push(k);
+        }
+    }
+    if let Some(orig) = detail.summary.original_title.as_deref() {
+        if let Some(k) = canonical_franchise_stem_key(orig) {
+            if !stem_keys.contains(&k) {
+                stem_keys.push(k);
+            }
+        }
+    }
+
+    let mut franchise_parts: Vec<TmdbSummary> = Vec::new();
+    if let Some(ref query_stem) = raw_stem {
+        if let Ok(mut found) = client.search_multi(query_stem, 1).await {
+            // Ensure current item is represented when there's no official TMDB collection
+            if collection_parts.is_empty()
+                && !found
+                    .iter()
+                    .any(|x| x.media_type == detail.summary.media_type && x.tmdb_id == detail.summary.tmdb_id)
+            {
+                found.push(detail.summary.clone());
+            }
+            franchise_parts = filter_franchise_candidates(found, &stem_keys, &exclude_keys);
+            franchise_parts.truncate(24);
+        }
+    }
+
+    // If there is no official collection and franchise search found <= 1 item (only self),
+    // treat as standalone title with no series.
+    if collection_parts.is_empty() && franchise_parts.len() <= 1 {
+        franchise_parts.clear();
+    } else if collection_parts.is_empty() {
+        if let Some(ref st) = raw_stem {
+            series_name = format_collection_display_name(st);
+        }
+    }
+
+    let resp = build_series_response(
+        &state.db,
+        series_name,
+        tmdb_collection_id,
+        overview,
+        poster_path,
+        backdrop_path,
+        raw_stem,
+        collection_parts,
+        franchise_parts,
+    )
+    .await;
+    Ok(Json(resp))
+}
+
+async fn discover_collection(
+    State(state): State<AppState>,
+    Path(collection_id): Path<i64>,
+) -> AppResult<Json<MediaSeriesResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let client = TmdbClient::new(state.http.clone(), settings.tmdb);
+    let col = client.collection(collection_id).await?;
+
+    let mut exclude_keys: HashSet<(String, i64)> = HashSet::new();
+    for p in &col.parts {
+        exclude_keys.insert((p.media_type.clone(), p.tmdb_id));
+    }
+
+    let raw_stem = extract_franchise_stem(&col.name);
+    let mut franchise_parts = Vec::new();
+    if let Some(ref st) = raw_stem {
+        if let Some(sk) = canonical_franchise_stem_key(st) {
+            if let Ok(found) = client.search_multi(st, 1).await {
+                franchise_parts = filter_franchise_candidates(found, &[sk], &exclude_keys);
+                franchise_parts.truncate(24);
+            }
+        }
+    }
+
+    let resp = build_series_response(
+        &state.db,
+        format_collection_display_name(&col.name),
+        Some(col.id),
+        Some(col.overview),
+        col.poster_path,
+        col.backdrop_path,
+        raw_stem,
+        col.parts,
+        franchise_parts,
+    )
+    .await;
+    Ok(Json(resp))
 }
 
 async fn discover_item_recommendations(
@@ -4137,6 +4415,147 @@ async fn create_request(
     });
 
     Ok(Json(req))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BatchCreateRequestsInput {
+    pub items: Vec<CreateMediaRequestInput>,
+    #[serde(default = "default_true")]
+    pub skip_existing: bool,
+    pub series_name: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BatchCreateRequestsResponse {
+    pub created_count: usize,
+    pub skipped_in_library: usize,
+    pub skipped_requested: usize,
+    pub requests: Vec<MediaRequest>,
+}
+
+async fn create_batch_requests(
+    State(state): State<AppState>,
+    Json(input): Json<BatchCreateRequestsInput>,
+) -> AppResult<Json<BatchCreateRequestsResponse>> {
+    if input.items.is_empty() {
+        return Err(AppError::BadRequest("请至少选择一部待补全的影片".to_string()));
+    }
+
+    let existing_media = state.db.list_media().await.unwrap_or_default();
+    let existing_requests = state.db.list_requests().await.unwrap_or_default();
+
+    let media_by_key: HashMap<(i64, String), &MediaItem> = existing_media
+        .iter()
+        .map(|m| ((m.tmdb_id, m.media_type.clone()), m))
+        .collect();
+    let active_req_media_ids: HashSet<i64> = existing_requests
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status.as_str(),
+                "searching" | "downloading" | "pending" | "completed" | "submitted"
+            )
+        })
+        .map(|r| r.media_id)
+        .collect();
+
+    let mut seen_input: HashSet<(i64, String)> = HashSet::new();
+    let mut skipped_in_library = 0usize;
+    let mut skipped_requested = 0usize;
+    let mut created_requests: Vec<MediaRequest> = Vec::new();
+    let mut queued: Vec<(i64, MediaItem)> = Vec::new();
+
+    let note_prefix = input
+        .series_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|name| format!("系列补全「{name}」：排队自动搜种中..."))
+        .unwrap_or_else(|| "系列补全：排队自动搜种中...".to_string());
+
+    for item in input.items {
+        if item.tmdb_id <= 0 || (item.media_type != "movie" && item.media_type != "tv") {
+            continue;
+        }
+        if !seen_input.insert((item.tmdb_id, item.media_type.clone())) {
+            continue;
+        }
+
+        if input.skip_existing {
+            if let Some(m) = media_by_key.get(&(item.tmdb_id, item.media_type.clone())) {
+                if m.status == "available" || m.status == "partial" {
+                    skipped_in_library += 1;
+                    continue;
+                }
+                if active_req_media_ids.contains(&m.id) {
+                    skipped_requested += 1;
+                    continue;
+                }
+            }
+        }
+
+        let media = state
+            .db
+            .upsert_media(
+                item.tmdb_id,
+                &item.media_type,
+                &item.title,
+                item.original_title.as_deref(),
+                item.year,
+                item.overview.as_deref(),
+                item.poster_path.as_deref(),
+                item.backdrop_path.as_deref(),
+                item.is_anime,
+            )
+            .await?;
+
+        let req = state
+            .db
+            .create_request(
+                media.id,
+                &item.requested_by,
+                &item.scope,
+                Some(&note_prefix),
+            )
+            .await?;
+
+        queued.push((req.id, media));
+        created_requests.push(req);
+    }
+
+    if !queued.is_empty() {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            // Pace batch series searches at concurrency 2 so indexers/Prowlarr never get flooded
+            let sem = Arc::new(tokio::sync::Semaphore::new(2));
+            let mut handles = Vec::with_capacity(queued.len());
+            for (req_id, media) in queued {
+                let permit = match sem.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let st = state_bg.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    fulfill_request_in_background(st, req_id, media).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+    }
+
+    Ok(Json(BatchCreateRequestsResponse {
+        created_count: created_requests.len(),
+        skipped_in_library,
+        skipped_requested,
+        requests: created_requests,
+    }))
 }
 
 #[utoipa::path(delete, path = "/api/requests/{id}", responses((status = 200, body = serde_json::Value)))]
