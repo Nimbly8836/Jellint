@@ -1,4 +1,87 @@
-use crate::domain::{ProfileRules, ReleaseCandidate};
+use std::cmp::Ordering;
+
+use crate::domain::{normalize_resolution_token, ProfileRules, QualitySettings, ReleaseCandidate};
+
+/// Merges user-configured `QualitySettings` (resolution priority & fallback chain, HDR, min seeders)
+/// into a `ProfileRules` instance while preserving profile-specific preferred groups/languages/exclusions.
+pub fn apply_quality_settings_to_rules(
+    rules: &mut ProfileRules,
+    quality: &QualitySettings,
+    is_anime: bool,
+) {
+    rules.preferred_resolutions = quality.effective_resolutions(is_anime);
+    rules.strict_resolution = quality.strict_resolution;
+    rules.allow_unknown_resolution = quality.allow_unknown_resolution;
+    rules.prefer_hdr = quality.prefer_hdr;
+    rules.min_seeders = quality.min_seeders;
+}
+
+/// Returns the resolution priority rank of a candidate (0 = top preferred, 1 = first fallback, ...),
+/// or `None` when the release violates `strict_resolution` and must be rejected.
+pub fn resolution_priority_rank(
+    candidate: &ReleaseCandidate,
+    rules: &ProfileRules,
+) -> Option<usize> {
+    if rules.preferred_resolutions.is_empty() {
+        return Some(0);
+    }
+
+    if let Some(res) = candidate.parsed.resolution.as_deref() {
+        let norm = normalize_resolution_token(res);
+        if let Some(pos) = rules.preferred_resolutions.iter().position(|r| {
+            let rn = normalize_resolution_token(r);
+            !rn.is_empty() && rn == norm
+        }) {
+            return Some(pos);
+        }
+        // Explicit resolution is NOT in the preferred chain
+        if rules.strict_resolution {
+            None
+        } else {
+            Some(rules.preferred_resolutions.len() + 1)
+        }
+    } else if rules.allow_unknown_resolution {
+        // Unknown resolution in title: place after all explicitly listed resolutions
+        Some(rules.preferred_resolutions.len())
+    } else if rules.strict_resolution {
+        None
+    } else {
+        Some(rules.preferred_resolutions.len())
+    }
+}
+
+/// Ranks two accepted candidates so resolution priority (e.g. 4K → 1080p) wins cleanly among
+/// equally confident title matches, rather than getting drowned out by high-seeder 1080p rips.
+pub fn compare_candidates_by_quality_and_score(
+    a: &ReleaseCandidate,
+    b: &ReleaseCandidate,
+    rules: &ProfileRules,
+) -> Ordering {
+    // 1. Confidence band (15-point buckets so exact matches 90..100 compete on resolution tier first,
+    //    while a 100-score exact match still beats a weak 80-score match).
+    let band_a = a.score / 15;
+    let band_b = b.score / 15;
+    band_b
+        .cmp(&band_a)
+        // 2. Resolution priority rank (lower rank = higher priority, e.g. 2160p=0 < 1080p=1)
+        .then_with(|| {
+            let ra = resolution_priority_rank(a, rules).unwrap_or(usize::MAX);
+            let rb = resolution_priority_rank(b, rules).unwrap_or(usize::MAX);
+            ra.cmp(&rb)
+        })
+        // 3. HDR preference within the same resolution tier
+        .then_with(|| {
+            if rules.prefer_hdr {
+                b.parsed.hdr.cmp(&a.parsed.hdr)
+            } else {
+                Ordering::Equal
+            }
+        })
+        // 4. Exact combined score
+        .then_with(|| b.score.cmp(&a.score))
+        // 5. Seeder count tie-breaker
+        .then_with(|| b.seeders.cmp(&a.seeders))
+}
 
 /// Computes a weighted score for a release candidate based on a scoring profile.
 /// Negative scores indicate excluded/undesired releases.
@@ -19,17 +102,16 @@ pub fn score_candidate(candidate: &ReleaseCandidate, rules: &ProfileRules) -> i3
         }
     }
 
+    // Hard penalty when resolution is disallowed by strict resolution chain
+    let Some(res_rank) = resolution_priority_rank(candidate, rules) else {
+        return -800;
+    };
+
     let mut score: i32 = 0;
 
     // Resolution preference (earlier in list = higher priority)
-    if let Some(res) = candidate.parsed.resolution.as_deref() {
-        if let Some(pos) = rules
-            .preferred_resolutions
-            .iter()
-            .position(|r| r.eq_ignore_ascii_case(res))
-        {
-            score += 40 - (pos as i32 * 10).min(30);
-        }
+    if !rules.preferred_resolutions.is_empty() && res_rank < rules.preferred_resolutions.len() {
+        score += 60 - (res_rank as i32 * 15).min(45);
     }
 
     // Preferred fansub / release groups
@@ -73,6 +155,22 @@ mod tests {
     use super::*;
     use crate::engine::parser::parse_release_title;
 
+    fn make_candidate(title: &str, seeders: u32, score: i32) -> ReleaseCandidate {
+        ReleaseCandidate {
+            indexer_id: 1,
+            indexer_name: "Prowlarr".into(),
+            title: title.into(),
+            download_url: "magnet:?xt=urn:btih:abc".into(),
+            info_hash: None,
+            size_bytes: None,
+            seeders: Some(seeders),
+            peers: None,
+            published_at: None,
+            parsed: parse_release_title(title),
+            score,
+        }
+    }
+
     #[test]
     fn prefers_matching_anime_fansub() {
         let rules = ProfileRules {
@@ -82,31 +180,71 @@ mod tests {
             excluded_terms: vec!["raw".into()],
             min_seeders: 1,
             prefer_hdr: false,
+            strict_resolution: false,
+            allow_unknown_resolution: true,
         };
 
-        let good_title = "[LoliHouse] Frieren - 01 [1080p HEVC][简繁内封]";
-        let good = ReleaseCandidate {
-            indexer_id: 1,
-            indexer_name: "Mikan".into(),
-            title: good_title.into(),
-            download_url: "magnet:?xt=urn:btih:abc".into(),
-            info_hash: None,
-            size_bytes: None,
-            seeders: Some(25),
-            peers: None,
-            published_at: None,
-            parsed: parse_release_title(good_title),
-            score: 0,
-        };
-
-        let raw_title = "[SubsPlease] Frieren - 01 [1080p RAW]";
-        let excluded = ReleaseCandidate {
-            title: raw_title.into(),
-            parsed: parse_release_title(raw_title),
-            ..good.clone()
-        };
+        let good = make_candidate("[LoliHouse] Frieren - 01 [1080p HEVC][简繁内封]", 25, 0);
+        let excluded = make_candidate("[SubsPlease] Frieren - 01 [1080p RAW]", 25, 0);
 
         assert!(score_candidate(&good, &rules) > 100);
         assert!(score_candidate(&excluded, &rules) < 0);
+    }
+
+    #[test]
+    fn prefers_4k_over_high_seeder_1080p_and_falls_back_cleanly() {
+        let quality = QualitySettings {
+            resolution_priority: vec!["2160p".into(), "1080p".into()],
+            anime_resolution_priority: vec![],
+            strict_resolution: true,
+            allow_unknown_resolution: true,
+            prefer_hdr: true,
+            min_seeders: 1,
+        };
+        let mut rules = ProfileRules::default();
+        apply_quality_settings_to_rules(&mut rules, &quality, false);
+
+        let uhd_ok = make_candidate("The Pianist 2002 2160p UHD BluRay HDR x265-GROUP", 12, 100);
+        let uhd_dead = make_candidate("The Pianist 2002 4K UHD BluRay x265-DEAD", 0, 100);
+        let fhd_popular = make_candidate("The Pianist (2002) 1080p BrRip x264 -YIFY", 250, 100);
+        let hd_720 = make_candidate("The Pianist (2002) 720p BluRay x264-OLD", 80, 100);
+
+        // Dead 4K & 720p rejected
+        assert!(score_candidate(&uhd_dead, &rules) < 0);
+        assert!(score_candidate(&hd_720, &rules) < 0);
+        assert!(score_candidate(&uhd_ok, &rules) > score_candidate(&fhd_popular, &rules));
+
+        // Healthy 4K beats popular 1080p despite fewer seeders
+        let mut list = vec![fhd_popular.clone(), uhd_ok.clone()];
+        list.sort_by(|a, b| compare_candidates_by_quality_and_score(a, b, &rules));
+        assert_eq!(list[0].parsed.resolution.as_deref(), Some("2160p"));
+
+        // When no healthy 4K exists, 1080p is accepted as fallback
+        assert!(score_candidate(&fhd_popular, &rules) > 0);
+        assert_eq!(resolution_priority_rank(&fhd_popular, &rules), Some(1));
+    }
+
+    #[test]
+    fn strict_4k_only_rejects_1080p_and_anime_override_works() {
+        let quality = QualitySettings {
+            resolution_priority: vec!["2160p".into()],
+            anime_resolution_priority: vec!["1080p".into(), "2160p".into()],
+            strict_resolution: true,
+            allow_unknown_resolution: false,
+            prefer_hdr: false,
+            min_seeders: 1,
+        };
+
+        let mut movie_rules = ProfileRules::default();
+        apply_quality_settings_to_rules(&mut movie_rules, &quality, false);
+        let movie_1080 = make_candidate("Inception 2010 1080p BluRay x264", 100, 0);
+        assert!(score_candidate(&movie_1080, &movie_rules) < 0);
+
+        let mut anime_rules = ProfileRules::default();
+        apply_quality_settings_to_rules(&mut anime_rules, &quality, true);
+        let anime_1080 = make_candidate("[LoliHouse] Frieren 1080p HEVC", 30, 100);
+        let anime_4k = make_candidate("[LoliHouse] Frieren 2160p HEVC", 30, 100);
+        assert_eq!(resolution_priority_rank(&anime_1080, &anime_rules), Some(0));
+        assert_eq!(resolution_priority_rank(&anime_4k, &anime_rules), Some(1));
     }
 }

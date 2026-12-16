@@ -38,7 +38,10 @@ fn re_anime_ep_bracket() -> &'static Regex {
 
 fn re_resolution() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(2160p|4k|1080p|720p|480p)\b").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b|[\[\(._\-])(2160p|4k|uhd|3840x2160|1080p|1080i|1920x1080|720p|1280x720|480p|576p)(?:\b|[\]\)._\-])")
+            .unwrap()
+    })
 }
 
 fn re_year() -> &'static Regex {
@@ -67,14 +70,12 @@ pub fn parse_release_title(raw: &str) -> ParsedRelease {
         parsed.release_group = Some(caps[1].trim().to_string());
     }
 
-    // Resolution
+    // Resolution (normalize 4K/UHD/3840x2160 → 2160p, 1920x1080/1080i → 1080p, etc.)
     if let Some(caps) = re_resolution().captures(raw) {
-        let res = caps[1].to_lowercase();
-        parsed.resolution = Some(if res == "4k" {
-            "2160p".to_string()
-        } else {
-            res
-        });
+        let res = crate::domain::normalize_resolution_token(&caps[1]);
+        if !res.is_empty() {
+            parsed.resolution = Some(res);
+        }
     }
 
     // Video codec

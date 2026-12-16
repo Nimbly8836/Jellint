@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Download,
   HelpCircle,
+  Monitor,
   Plug,
   Plus,
   RefreshCw,
@@ -15,11 +16,12 @@ import {
   Rss,
   Save,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
 } from "lucide-react"
 
-import { KpiStrip, PageHeader } from "@/components/page-chrome"
+import { BentoCardHeader, KpiStrip, PageHeader } from "@/components/page-chrome"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -57,7 +59,93 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { api, type AppSettings } from "@/lib/api"
+import { api, type AppSettings, type QualitySettings } from "@/lib/api"
+import { cn } from "@/lib/utils"
+
+const ALL_RESOLUTIONS = [
+  { id: "2160p", label: "4K (2160p)", hint: "超高清 / UHD / Remux" },
+  { id: "1080p", label: "1080p", hint: "全高清 / 蓝光主流" },
+  { id: "720p", label: "720p", hint: "高清 / 冷门老片回落" },
+  { id: "480p", label: "480p", hint: "标清 / 极老片源" },
+] as const
+
+const QUALITY_PRESETS: Array<{
+  id: string
+  title: string
+  badge?: string
+  description: string
+  resolution_priority: string[]
+  strict_resolution: boolean
+}> = [
+  {
+    id: "4k_to_1080p",
+    title: "4K 优先 → 回落 1080p",
+    badge: "推荐",
+    description: "有合格 4K 直接下 4K，没有则自动回落 1080p，屏蔽 720p/480p",
+    resolution_priority: ["2160p", "1080p"],
+    strict_resolution: true,
+  },
+  {
+    id: "4k_1080p_720p",
+    title: "4K → 1080p → 720p",
+    description: "优先高画质，遇到冷门老片时允许继续回落至 720p",
+    resolution_priority: ["2160p", "1080p", "720p"],
+    strict_resolution: true,
+  },
+  {
+    id: "1080p_only",
+    title: "仅 1080p（省空间）",
+    description: "不拉占空间的 4K，也不降级到 720p",
+    resolution_priority: ["1080p"],
+    strict_resolution: true,
+  },
+  {
+    id: "1080p_to_720p",
+    title: "1080p 优先 → 回落 720p",
+    description: "日常下载 1080p，无 1080p 时自动回落 720p",
+    resolution_priority: ["1080p", "720p"],
+    strict_resolution: true,
+  },
+  {
+    id: "4k_only",
+    title: "仅 4K（不回落）",
+    description: "宁缺毋滥，没有合格 4K 种源时暂不降级下载",
+    resolution_priority: ["2160p"],
+    strict_resolution: true,
+  },
+  {
+    id: "any_highest",
+    title: "不限清晰度（从高到低择优）",
+    description: "按 4K → 1080p → 720p → 480p 择优，接受任意可用画质",
+    resolution_priority: ["2160p", "1080p", "720p", "480p"],
+    strict_resolution: false,
+  },
+]
+
+function resolutionShortLabel(res: string): string {
+  switch (res.toLowerCase()) {
+    case "2160p":
+      return "4K"
+    case "1080p":
+      return "1080p"
+    case "720p":
+      return "720p"
+    case "480p":
+      return "480p"
+    default:
+      return res
+  }
+}
+
+function formatQualityKpi(q?: QualitySettings): string {
+  const list = q?.resolution_priority?.length ? q.resolution_priority : ["2160p", "1080p"]
+  const chain = list.map(resolutionShortLabel).join(" → ")
+  return list.length === 1 && q?.strict_resolution ? `仅 ${chain}` : chain
+}
+
+function sameResolutionList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, idx) => v === b[idx])
+}
 
 const DEFAULT_TEMPLATES = {
   movie_folder_template: "{title}({year})[tmdbid-{tmdb_id}]",
@@ -97,6 +185,7 @@ export function SettingsPage() {
     "services",
     "downloader",
     "indexers",
+    "quality",
     "organizer",
     "subtitles",
   ])
@@ -126,7 +215,17 @@ export function SettingsPage() {
 
   useEffect(() => {
     if (settingsQuery.data && !form) {
-      setForm(settingsQuery.data)
+      setForm({
+        ...settingsQuery.data,
+        quality: settingsQuery.data.quality ?? {
+          resolution_priority: ["2160p", "1080p"],
+          anime_resolution_priority: [],
+          strict_resolution: true,
+          allow_unknown_resolution: true,
+          prefer_hdr: true,
+          min_seeders: 1,
+        },
+      })
     }
   }, [settingsQuery.data, form])
 
@@ -240,6 +339,18 @@ export function SettingsPage() {
             tone: "bg-chart-5/15 text-chart-5",
           },
           {
+            label: "画质偏好",
+            value: formatQualityKpi(form.quality),
+            icon: Monitor,
+            tone: "bg-chart-2/15 text-chart-2",
+            active: activeTab === "quality",
+            onClick: () => {
+              const next = new URLSearchParams(searchParams)
+              next.set("tab", "quality")
+              setSearchParams(next, { replace: true })
+            },
+          },
+          {
             label: "LLM 双语引擎",
             value: (() => {
               if (!form.subtitles.llm_enabled) return "已关闭"
@@ -271,6 +382,7 @@ export function SettingsPage() {
             <TabsTrigger value="services">TMDB & Jellyfin</TabsTrigger>
             <TabsTrigger value="downloader">Transmission</TabsTrigger>
             <TabsTrigger value="indexers">索引源</TabsTrigger>
+            <TabsTrigger value="quality">画质偏好</TabsTrigger>
             <TabsTrigger value="organizer">整理与模板</TabsTrigger>
             <TabsTrigger value="subtitles">字幕 & LLM</TabsTrigger>
           </TabsList>
@@ -1702,6 +1814,334 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
+        </TabsContent>
+
+        <TabsContent value="quality" className="pt-2">
+          {(() => {
+            const quality = form.quality
+            const updateQuality = (patch: Partial<QualitySettings>) =>
+              setForm({
+                ...form,
+                quality: { ...quality, ...patch },
+              })
+
+            const toggleRes = (
+              field: "resolution_priority" | "anime_resolution_priority",
+              resId: string,
+              enabled: boolean
+            ) => {
+              const curr = quality[field]
+              if (enabled) {
+                if (curr.includes(resId)) return
+                updateQuality({ [field]: [...curr, resId] })
+              } else {
+                const next = curr.filter((r) => r !== resId)
+                // Main list must keep at least 1 resolution
+                if (field === "resolution_priority" && next.length === 0) return
+                updateQuality({ [field]: next })
+              }
+            }
+
+            const moveRes = (
+              field: "resolution_priority" | "anime_resolution_priority",
+              resId: string,
+              dir: -1 | 1
+            ) => {
+              const curr = [...quality[field]]
+              const idx = curr.indexOf(resId)
+              if (idx < 0) return
+              const target = idx + dir
+              if (target < 0 || target >= curr.length) return
+              const tmp = curr[idx]
+              curr[idx] = curr[target]
+              curr[target] = tmp
+              updateQuality({ [field]: curr })
+            }
+
+            const animeCustomEnabled = quality.anime_resolution_priority.length > 0
+
+            const renderPriorityEditor = (
+              field: "resolution_priority" | "anime_resolution_priority"
+            ) => {
+              const activeList = quality[field]
+              const ordered = [
+                ...activeList
+                  .map((id) => ALL_RESOLUTIONS.find((r) => r.id === id))
+                  .filter((x): x is (typeof ALL_RESOLUTIONS)[number] => Boolean(x)),
+                ...ALL_RESOLUTIONS.filter((r) => !activeList.includes(r.id)),
+              ]
+
+              return (
+                <div className="flex flex-col gap-2">
+                  {ordered.map((res) => {
+                    const rank = activeList.indexOf(res.id)
+                    const isEnabled = rank >= 0
+                    return (
+                      <div
+                        key={res.id}
+                        className={cn(
+                          "flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors",
+                          isEnabled
+                            ? "border-border/80 bg-background/55"
+                            : "border-border/45 bg-muted/20 opacity-70"
+                        )}
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <Badge
+                            variant={isEnabled ? "default" : "outline"}
+                            className="w-12 justify-center tabular-nums"
+                          >
+                            {isEnabled ? `#${rank + 1}` : "禁用"}
+                          </Badge>
+                          <div className="flex min-w-0 flex-col">
+                            <span className="text-sm font-medium">{res.label}</span>
+                            <span className="truncate text-xs text-muted-foreground">
+                              {res.hint}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={!isEnabled || rank === 0}
+                            aria-label={`提高 ${res.label} 优先级`}
+                            onClick={() => moveRes(field, res.id, -1)}
+                          >
+                            <ArrowUp />
+                          </Button>
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={!isEnabled || rank === activeList.length - 1}
+                            aria-label={`降低 ${res.label} 优先级`}
+                            onClick={() => moveRes(field, res.id, 1)}
+                          >
+                            <ArrowDown />
+                          </Button>
+                          <Switch
+                            checked={isEnabled}
+                            disabled={
+                              field === "resolution_priority" &&
+                              isEnabled &&
+                              activeList.length <= 1
+                            }
+                            onCheckedChange={(checked) =>
+                              toggleRes(field, res.id, checked)
+                            }
+                          />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )
+            }
+
+            return (
+              <div className="grid gap-5 lg:grid-cols-12">
+                <Card className="lg:col-span-7">
+                  <CardHeader>
+                    <BentoCardHeader
+                      icon={Monitor}
+                      iconTone="bg-chart-2/15 text-chart-2"
+                      title="清晰度优先级与自动回落"
+                      description="搜种与自动推种按优先级择优：首选清晰度不存在或死种时，自动顺延到下一档位。"
+                      action={
+                        <Badge variant="secondary" className="tabular-nums">
+                          {formatQualityKpi(quality)}
+                        </Badge>
+                      }
+                    />
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-5">
+                    <div className="flex flex-col gap-2">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        快捷方案（点击即切换）
+                      </span>
+                      <div className="grid gap-2.5 sm:grid-cols-2">
+                        {QUALITY_PRESETS.map((preset) => {
+                          const isSelected =
+                            sameResolutionList(
+                              quality.resolution_priority,
+                              preset.resolution_priority
+                            ) && quality.strict_resolution === preset.strict_resolution
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() =>
+                                updateQuality({
+                                  resolution_priority: [...preset.resolution_priority],
+                                  strict_resolution: preset.strict_resolution,
+                                })
+                              }
+                              className={cn(
+                                "flex flex-col gap-1 rounded-xl border p-3 text-left transition-colors",
+                                isSelected
+                                  ? "border-primary/60 bg-primary/10 ring-1 ring-primary/30"
+                                  : "border-border/70 bg-background/45 hover:border-border hover:bg-accent/40"
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-sm font-medium">{preset.title}</span>
+                                {preset.badge && (
+                                  <Badge variant="secondary" className="text-[10px]">
+                                    {preset.badge}
+                                  </Badge>
+                                )}
+                              </div>
+                              <span className="text-xs text-muted-foreground">
+                                {preset.description}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          自定义清晰度顺延顺序（上方优先，没有则依次向下回落）
+                        </span>
+                        <span className="text-xs text-muted-foreground tabular-nums">
+                          已选 {quality.resolution_priority.length} 档
+                        </span>
+                      </div>
+                      {renderPriorityEditor("resolution_priority")}
+                    </div>
+                  </CardContent>
+                  <CardFooter className="flex flex-wrap gap-2">
+                    <Button
+                      disabled={saveMutation.isPending}
+                      onClick={() => saveMutation.mutate(form)}
+                    >
+                      <Save data-icon="inline-start" />
+                      {saveMutation.isPending ? "保存中..." : "保存画质设置"}
+                    </Button>
+                  </CardFooter>
+                </Card>
+
+                <div className="flex flex-col gap-5 lg:col-span-5">
+                  <Card>
+                    <CardHeader>
+                      <BentoCardHeader
+                        icon={SlidersHorizontal}
+                        iconTone="bg-chart-4/15 text-chart-4"
+                        title="筛选与健康度细则"
+                        description="控制是否拒绝列表外低画质、HDR 偏好与死种自动回落阈值。"
+                      />
+                    </CardHeader>
+                    <CardContent>
+                      <FieldGroup>
+                        <Field orientation="horizontal">
+                          <div className="flex flex-col gap-0.5">
+                            <FieldLabel htmlFor="q-strict">严格拒绝列表外清晰度</FieldLabel>
+                            <FieldDescription>
+                              开启后只接受左侧启用的清晰度（例如选 4K → 1080p 时自动过滤 720p/480p）
+                            </FieldDescription>
+                          </div>
+                          <Switch
+                            id="q-strict"
+                            checked={quality.strict_resolution}
+                            onCheckedChange={(checked) =>
+                              updateQuality({ strict_resolution: checked })
+                            }
+                          />
+                        </Field>
+
+                        <Field orientation="horizontal">
+                          <div className="flex flex-col gap-0.5">
+                            <FieldLabel htmlFor="q-unknown">允许未标注清晰度的老片保底</FieldLabel>
+                            <FieldDescription>
+                              部分老电影/全季蓝光合集标题未写 1080p，开启后排在已选清晰度之后作为保底
+                            </FieldDescription>
+                          </div>
+                          <Switch
+                            id="q-unknown"
+                            checked={quality.allow_unknown_resolution}
+                            onCheckedChange={(checked) =>
+                              updateQuality({ allow_unknown_resolution: checked })
+                            }
+                          />
+                        </Field>
+
+                        <Field orientation="horizontal">
+                          <div className="flex flex-col gap-0.5">
+                            <FieldLabel htmlFor="q-hdr">同清晰度优先 HDR / 杜比视界</FieldLabel>
+                            <FieldDescription>
+                              同为 4K 时优先挑带 HDR / DV 的片源
+                            </FieldDescription>
+                          </div>
+                          <Switch
+                            id="q-hdr"
+                            checked={quality.prefer_hdr}
+                            onCheckedChange={(checked) =>
+                              updateQuality({ prefer_hdr: checked })
+                            }
+                          />
+                        </Field>
+
+                        <Field>
+                          <FieldLabel htmlFor="q-seeders">最低做种人数</FieldLabel>
+                          <Input
+                            id="q-seeders"
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={quality.min_seeders}
+                            onChange={(e) =>
+                              updateQuality({
+                                min_seeders: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                          />
+                          <FieldDescription>
+                            默认 1：若 4K 种源做种数为 0（死种），自动跳过并回落至健康的 1080p
+                          </FieldDescription>
+                        </Field>
+                      </FieldGroup>
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <BentoCardHeader
+                        icon={Sparkles}
+                        iconTone="bg-chart-6/15 text-chart-6"
+                        title="日漫独立清晰度（可选）"
+                        description="大多数番剧原生为 1080p，可单独设置日漫优先级而不影响电影/剧集。"
+                      />
+                    </CardHeader>
+                    <CardContent className="flex flex-col gap-4">
+                      <Field orientation="horizontal">
+                        <div className="flex flex-col gap-0.5">
+                          <FieldLabel htmlFor="q-anime-override">为日漫单独设置清晰度</FieldLabel>
+                          <FieldDescription>
+                            关闭时跟随左侧通用清晰度（{formatQualityKpi(quality)}）
+                          </FieldDescription>
+                        </div>
+                        <Switch
+                          id="q-anime-override"
+                          checked={animeCustomEnabled}
+                          onCheckedChange={(checked) =>
+                            updateQuality({
+                              anime_resolution_priority: checked ? ["1080p", "2160p"] : [],
+                            })
+                          }
+                        />
+                      </Field>
+
+                      {animeCustomEnabled && renderPriorityEditor("anime_resolution_priority")}
+                    </CardContent>
+                  </Card>
+                </div>
+              </div>
+            )
+          })()}
         </TabsContent>
       </Tabs>
     </div>

@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 use crate::config::AppConfig;
 use crate::domain::{
     ActivityJob, AppSettings, AutopilotSettings, CreateIndexerInput, DownloadTask, Indexer,
-    JellyfinSettings, MediaItem, MediaRequest, OrganizerSettings, Profile, Season,
+    JellyfinSettings, MediaItem, MediaRequest, OrganizerSettings, Profile, QualitySettings, Season,
     SubtitleSettings, TmdbSettings, TransmissionSettings, UnmatchedFile,
 };
 use crate::error::AppResult;
@@ -120,6 +120,10 @@ impl Database {
             .get_setting_json::<AutopilotSettings>("autopilot")
             .await?
             .unwrap_or_default();
+        let quality = self
+            .get_setting_json::<QualitySettings>("quality")
+            .await?
+            .unwrap_or_default();
 
         Ok(AppSettings {
             tmdb,
@@ -128,6 +132,7 @@ impl Database {
             organizer,
             subtitles,
             autopilot,
+            quality,
         })
     }
 
@@ -142,6 +147,7 @@ impl Database {
             .await?;
         self.set_setting_json("autopilot", &settings.autopilot)
             .await?;
+        self.set_setting_json("quality", &settings.quality).await?;
         Ok(())
     }
 

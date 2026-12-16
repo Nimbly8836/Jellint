@@ -20,7 +20,7 @@ use crate::config::AppConfig;
 use crate::db::Database;
 use crate::domain::{
     ActivityJob, AppSettings, CreateIndexerInput, DownloadTask, Indexer, MediaItem, MediaRequest,
-    Profile, ProfileRules, ReleaseCandidate, Season, UnmatchedFile,
+    Profile, ProfileRules, QualitySettings, ReleaseCandidate, Season, UnmatchedFile,
 };
 use crate::engine::ass_cleaner::{
     decode_subtitle_bytes, llm_subtitle_filename, parse_subtitle_bytes_to_cues,
@@ -48,7 +48,10 @@ use crate::engine::organizer::{
 };
 use crate::engine::parser::parse_release_title;
 use crate::engine::reviewer::{classify_score_zone, LlmReviewVerdict, LlmReviewer, ScoreZone};
-use crate::engine::scorer::score_candidate;
+use crate::engine::scorer::{
+    apply_quality_settings_to_rules, compare_candidates_by_quality_and_score,
+    resolution_priority_rank, score_candidate,
+};
 use crate::engine::timing::{
     extract_or_load_reference, validate_and_align_subtitle, TimingSegment, TimingVerdict,
 };
@@ -847,6 +850,7 @@ pub struct TasksOverview {
         HealthResponse,
         ConnectionTestResponse,
         AppSettings,
+        QualitySettings,
         Indexer,
         CreateIndexerInput,
         Profile,
@@ -2294,12 +2298,15 @@ async fn search_releases(
         .collect();
 
     let profiles = state.db.list_profiles().await?;
-    let rules = query
+    let mut rules = query
         .profile_id
         .and_then(|pid| profiles.iter().find(|p| p.id == pid))
         .or_else(|| profiles.first())
         .and_then(|p| serde_json::from_str::<ProfileRules>(&p.rules_json).ok())
         .unwrap_or_default();
+    if let Ok(app_settings) = state.db.get_app_settings(&state.config).await {
+        apply_quality_settings_to_rules(&mut rules, &app_settings.quality, false);
+    }
 
     let mut all = Vec::new();
     for indexer in &indexers {
@@ -2322,7 +2329,7 @@ async fn search_releases(
         }
     }
 
-    all.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
+    all.sort_by(|a, b| compare_candidates_by_quality_and_score(a, b, &rules));
     Ok(Json(all))
 }
 
@@ -4227,11 +4234,11 @@ async fn fulfill_request_in_background_with_job(
         profiles.iter().find(|p| !p.is_anime_default)
     }
     .or_else(|| profiles.first());
-    let rules = profile
+    let mut rules = profile
         .and_then(|p| serde_json::from_str::<ProfileRules>(&p.rules_json).ok())
         .unwrap_or_default();
 
-    // Try title first; if no candidates, also try original_title (and title + year)
+    // Try title first; if no top-tier candidates, also try original_title
     let mut queries = vec![media.title.clone()];
     if let Some(orig) = media.original_title.as_deref().map(str::trim) {
         if !orig.is_empty() && !queries.iter().any(|q| q.eq_ignore_ascii_case(orig)) {
@@ -4240,6 +4247,13 @@ async fn fulfill_request_in_background_with_job(
     }
 
     let settings_for_review = state.db.get_app_settings(&state.config).await.ok();
+    let quality_settings = settings_for_review
+        .as_ref()
+        .map(|s| s.quality.clone())
+        .unwrap_or_default();
+    apply_quality_settings_to_rules(&mut rules, &quality_settings, media.is_anime);
+    let quality_summary = quality_settings.human_summary(media.is_anime);
+    let top_preferred_res = rules.preferred_resolutions.first().cloned();
     let min_review_score = settings_for_review
         .as_ref()
         .map(|s| s.subtitles.llm_review_min_score)
@@ -4249,10 +4263,24 @@ async fn fulfill_request_in_background_with_job(
         .map(|s| s.subtitles.llm_auto_accept_score)
         .unwrap_or(85);
 
+    if let Some(jid) = job_id {
+        let _ = state
+            .db
+            .update_job_step(
+                jid,
+                0.22,
+                &format!("清晰度策略：{quality_summary}"),
+                &format!("清晰度策略：{quality_summary}"),
+            )
+            .await;
+    }
+
     let mut all_candidates = Vec::new();
     let mut gray_candidates = Vec::new();
     let mut tried_queries = Vec::new();
     let mut indexer_errors = Vec::new();
+    let mut raw_fetched_count = 0usize;
+    let mut resolution_rejected_count = 0usize;
 
     for q in &queries {
         tried_queries.push(q.clone());
@@ -4277,6 +4305,7 @@ async fn fulfill_request_in_background_with_job(
             };
             match fetched {
                 Ok(mut items) => {
+                    raw_fetched_count += items.len();
                     for item in &mut items {
                         let rel = queries
                             .iter()
@@ -4284,6 +4313,9 @@ async fn fulfill_request_in_background_with_job(
                             .max()
                             .unwrap_or(0);
                         let quality = score_candidate(item, &rules);
+                        if quality == -800 && rel >= 45 {
+                            resolution_rejected_count += 1;
+                        }
                         // Combine title relevance + quality + year check into a 0..100 confidence score
                         if quality < 0 || rel < 45 {
                             item.score = -1;
@@ -4312,13 +4344,19 @@ async fn fulfill_request_in_background_with_job(
             }
         }
 
-        if !all_candidates.is_empty() {
+        // Only short-circuit remaining title aliases if we already hit the #1 preferred resolution
+        // (e.g. 2160p). If we only found a fallback resolution (e.g. 1080p) on the Chinese title,
+        // keep checking the original English title in case a 4K release exists there!
+        if all_candidates
+            .iter()
+            .any(|c| resolution_priority_rank(c, &rules) == Some(0))
+        {
             break;
         }
     }
 
-    all_candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
-    gray_candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
+    all_candidates.sort_by(|a, b| compare_candidates_by_quality_and_score(a, b, &rules));
+    gray_candidates.sort_by(|a, b| compare_candidates_by_quality_and_score(a, b, &rules));
 
     let total_found = all_candidates.len() + gray_candidates.len();
     let backup_candidates: Vec<ReleaseCandidate> =
@@ -4327,13 +4365,29 @@ async fn fulfill_request_in_background_with_job(
 
     let best = if let Some(high_conf) = all_candidates.into_iter().next() {
         if let Some(jid) = job_id {
+            let picked_res = high_conf.parsed.resolution.as_deref().unwrap_or("未标注");
+            let fallback_note = match (
+                top_preferred_res.as_deref(),
+                resolution_priority_rank(&high_conf, &rules),
+            ) {
+                (Some(top), Some(rank)) if rank > 0 => {
+                    format!("（未找到合格 {top}，已自动回落至 {picked_res}）")
+                }
+                _ => format!("（命中清晰度：{picked_res}）"),
+            };
             let _ = state
                 .db
                 .update_job_step(
                     jid,
                     0.65,
-                    &format!("代码高置信放行（{}分 ≥ {auto_accept_score}），免 LLM 审核", high_conf.score),
-                    &format!("高置信命中（{}分 ≥ {auto_accept_score}），直接放行：{}", high_conf.score, high_conf.title),
+                    &format!(
+                        "代码高置信放行（{}分 ≥ {auto_accept_score}）{fallback_note}",
+                        high_conf.score
+                    ),
+                    &format!(
+                        "高置信命中（{}分 ≥ {auto_accept_score}）{fallback_note}：{}",
+                        high_conf.score, high_conf.title
+                    ),
                 )
                 .await;
         }
@@ -4404,6 +4458,10 @@ async fn fulfill_request_in_background_with_job(
             format!("未自动推种（{llm_msg}）。可点「手动挑种」自行确认。")
         } else if total_found == 0 && !indexer_errors.is_empty() {
             format!("索引源查询失败：{}", indexer_errors.join("；"))
+        } else if total_found == 0 && resolution_rejected_count > 0 {
+            format!(
+                "共搜到 {raw_fetched_count} 条结果（其中 {resolution_rejected_count} 条片名匹配），但均不符合当前清晰度偏好（{quality_summary}）。可在「系统设置 → 画质偏好」放宽回落规则，或点「手动挑种」。"
+            )
         } else if total_found == 0 {
             format!(
                 "未搜到任何种子（已查 {}，关键词：{}）。可点「手动挑种」换关键词试试。",

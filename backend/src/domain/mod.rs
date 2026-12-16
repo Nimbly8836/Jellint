@@ -390,6 +390,115 @@ impl Default for AutopilotSettings {
     }
 }
 
+fn default_resolution_priority() -> Vec<String> {
+    vec!["2160p".to_string(), "1080p".to_string()]
+}
+
+fn default_min_seeders() -> u32 {
+    1
+}
+
+/// Download resolution & quality preference settings (priority + automatic fallback chain).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct QualitySettings {
+    /// Ordered list of accepted resolutions from highest to lowest priority,
+    /// e.g. `["2160p", "1080p"]` means prefer 4K and automatically fall back to 1080p.
+    #[serde(default = "default_resolution_priority")]
+    pub resolution_priority: Vec<String>,
+    /// Optional separate resolution chain for anime; empty means follow `resolution_priority`.
+    #[serde(default)]
+    pub anime_resolution_priority: Vec<String>,
+    /// Reject releases whose explicit resolution is outside the priority list
+    /// (e.g. reject 720p/480p when only 2160p → 1080p is accepted).
+    #[serde(default = "default_true")]
+    pub strict_resolution: bool,
+    /// Allow releases that omit a resolution tag in their title as lowest-priority fallback.
+    #[serde(default = "default_true")]
+    pub allow_unknown_resolution: bool,
+    /// Prefer HDR / Dolby Vision within the same resolution tier.
+    #[serde(default = "default_true")]
+    pub prefer_hdr: bool,
+    /// Minimum seeders required for a release to qualify; dead higher-res torrents fall back cleanly.
+    #[serde(default = "default_min_seeders")]
+    pub min_seeders: u32,
+}
+
+impl QualitySettings {
+    pub fn effective_resolutions(&self, is_anime: bool) -> Vec<String> {
+        let raw = if is_anime && !self.anime_resolution_priority.is_empty() {
+            &self.anime_resolution_priority
+        } else {
+            &self.resolution_priority
+        };
+        let mut out = Vec::new();
+        for item in raw {
+            let norm = normalize_resolution_token(item);
+            if !norm.is_empty() && !out.iter().any(|x: &String| x == &norm) {
+                out.push(norm);
+            }
+        }
+        if out.is_empty() {
+            default_resolution_priority()
+        } else {
+            out
+        }
+    }
+
+    pub fn human_summary(&self, is_anime: bool) -> String {
+        let chain = self.effective_resolutions(is_anime);
+        let labels: Vec<&str> = chain
+            .iter()
+            .map(|r| match r.as_str() {
+                "2160p" => "4K(2160p)",
+                "1080p" => "1080p",
+                "720p" => "720p",
+                "480p" => "480p",
+                other => other,
+            })
+            .collect();
+        if labels.len() == 1 {
+            if self.strict_resolution {
+                format!("仅 {}", labels[0])
+            } else {
+                format!("优先 {}（允许回落）", labels[0])
+            }
+        } else {
+            format!(
+                "优先 {}（{}）",
+                labels.join(" → "),
+                if self.strict_resolution {
+                    "不接受列表外清晰度"
+                } else {
+                    "必要时可继续回落"
+                }
+            )
+        }
+    }
+}
+
+pub fn normalize_resolution_token(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "4k" | "uhd" | "2160" | "2160p" | "3840x2160" => "2160p".to_string(),
+        "1080" | "1080p" | "1080i" | "fhd" | "1920x1080" => "1080p".to_string(),
+        "720" | "720p" | "hd" | "1280x720" => "720p".to_string(),
+        "480" | "480p" | "sd" | "576p" => "480p".to_string(),
+        _ => String::new(),
+    }
+}
+
+impl Default for QualitySettings {
+    fn default() -> Self {
+        Self {
+            resolution_priority: default_resolution_priority(),
+            anime_resolution_priority: Vec::new(),
+            strict_resolution: true,
+            allow_unknown_resolution: true,
+            prefer_hdr: true,
+            min_seeders: default_min_seeders(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct AppSettings {
     pub tmdb: TmdbSettings,
@@ -400,6 +509,8 @@ pub struct AppSettings {
     pub subtitles: SubtitleSettings,
     #[serde(default)]
     pub autopilot: AutopilotSettings,
+    #[serde(default)]
+    pub quality: QualitySettings,
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +531,10 @@ pub struct ProfileRules {
     pub min_seeders: u32,
     #[serde(default)]
     pub prefer_hdr: bool,
+    #[serde(default)]
+    pub strict_resolution: bool,
+    #[serde(default = "default_true")]
+    pub allow_unknown_resolution: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]

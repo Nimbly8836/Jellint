@@ -97,6 +97,15 @@ export interface AutopilotSettings {
   auto_organize_library: boolean
 }
 
+export interface QualitySettings {
+  resolution_priority: string[]
+  anime_resolution_priority: string[]
+  strict_resolution: boolean
+  allow_unknown_resolution: boolean
+  prefer_hdr: boolean
+  min_seeders: number
+}
+
 export interface AppSettings {
   tmdb: TmdbSettings
   jellyfin: JellyfinSettings
@@ -104,6 +113,7 @@ export interface AppSettings {
   organizer: OrganizerSettings
   subtitles: SubtitleSettings
   autopilot: AutopilotSettings
+  quality: QualitySettings
 }
 
 export interface TmdbSummary {
