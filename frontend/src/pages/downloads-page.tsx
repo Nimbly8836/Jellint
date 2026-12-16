@@ -12,7 +12,12 @@ import {
 } from "lucide-react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 
-import { BentoCardHeader, PageHeader } from "@/components/page-chrome"
+import {
+  BentoCardHeader,
+  PageHeader,
+  SegmentedFilterBar,
+  UnderlineTabsBar,
+} from "@/components/page-chrome"
 import { MediaPosterImage } from "@/components/seerr-media-detail"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -35,7 +40,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { api, formatBytes, type ReleaseCandidate } from "@/lib/api"
 
 type HubTab = "requests" | "active" | "search"
@@ -84,6 +89,7 @@ export function DownloadsPage() {
   const [grabMessage, setGrabMessage] = useState<{ ok: boolean; text: string } | null>(
     null
   )
+  const [reqFilter, setReqFilter] = useState<"all" | "active" | "done" | "issue">("all")
   const [organizingId, setOrganizingId] = useState<number | null>(null)
   const queryClient = useQueryClient()
 
@@ -254,25 +260,44 @@ export function DownloadsPage() {
     [liveTorrents]
   )
 
+  const reqCounts = useMemo(() => {
+    let active = 0
+    let done = 0
+    let issue = 0
+    for (const r of requests) {
+      if (r.status === "available" || r.status === "completed") done += 1
+      else if (r.status === "no_results" || r.status === "failed") issue += 1
+      else active += 1
+    }
+    return { active, done, issue }
+  }, [requests])
+
+  const filteredRequests = useMemo(() => {
+    if (reqFilter === "all") return requests
+    if (reqFilter === "done")
+      return requests.filter(
+        (r) => r.status === "available" || r.status === "completed"
+      )
+    if (reqFilter === "issue")
+      return requests.filter(
+        (r) => r.status === "no_results" || r.status === "failed"
+      )
+    return requests.filter(
+      (r) =>
+        r.status !== "available" &&
+        r.status !== "completed" &&
+        r.status !== "no_results" &&
+        r.status !== "failed"
+    )
+  }, [requests, reqFilter])
+
   return (
     <Tabs value={tab} onValueChange={handleTabChange} className="flex flex-col gap-4">
       <PageHeader
         icon={Download}
         iconTone="bg-chart-5/15 text-chart-5 ring-chart-5/30"
-        eyebrow="追剧与获取"
         title="请求与下载"
-        description="一站管理求片追剧请求、自动/手动聚合搜种，并实时追踪 Transmission 下载与零空间硬链接入库。"
-        inlineSlot={
-          <TabsList>
-            <TabsTrigger value="requests">
-              请求队列 ({requests.length})
-            </TabsTrigger>
-            <TabsTrigger value="active">
-              下载任务 ({jellintTasks.length})
-            </TabsTrigger>
-            <TabsTrigger value="search">聚合搜种</TabsTrigger>
-          </TabsList>
-        }
+        description="求片追剧请求、聚合搜种与 Transmission 硬链接入库追踪"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {totalDownRate > 0 && (
@@ -294,6 +319,16 @@ export function DownloadsPage() {
             </Button>
           </div>
         }
+      />
+
+      <UnderlineTabsBar
+        value={tab}
+        onValueChange={handleTabChange}
+        items={[
+          { value: "requests", label: "请求队列", count: requests.length },
+          { value: "active", label: "下载任务", count: jellintTasks.length },
+          { value: "search", label: "聚合搜种" },
+        ]}
       />
 
       {grabMessage && (
@@ -319,20 +354,42 @@ export function DownloadsPage() {
       )}
 
       {/* Tab 1: Requests Queue */}
-      <TabsContent value="requests" className="mt-0 flex flex-col gap-4">
+      <TabsContent value="requests" className="mt-0 flex flex-col gap-3.5">
+        <SegmentedFilterBar
+          value={reqFilter}
+          onValueChange={(v) =>
+            setReqFilter(v as "all" | "active" | "done" | "issue")
+          }
+          items={[
+            { value: "all", label: "全部", count: requests.length },
+            { value: "active", label: "进行中", count: reqCounts.active },
+            {
+              value: "done",
+              label: "已入库",
+              count: reqCounts.done,
+              tone: "success",
+            },
+            {
+              value: "issue",
+              label: "缺种/异常",
+              count: reqCounts.issue,
+              tone: "warning",
+            },
+          ]}
+        />
         <Card>
           <BentoCardHeader
             icon={Inbox}
             iconTone="bg-chart-4/15 text-chart-4"
-            title={`求片与追剧队列 (${requests.length})`}
+            title={`求片与追剧队列 (${filteredRequests.length})`}
             description="在「发现影视」求片后自动搜种推种；缺种时可直接点「手动挑种」切换至聚合搜种。"
           />
           <CardContent>
-            {requests.length > 0 ? (
+            {filteredRequests.length > 0 ? (
               <>
                 {/* Mobile Cards (< md) */}
                 <div className="flex flex-col gap-3 md:hidden">
-                  {requests.map((req) => {
+                  {filteredRequests.map((req) => {
                     const media = mediaById.get(req.media_id)
                     const title = media?.title ?? `Media #${req.media_id}`
                     const linkedTask = taskByMediaId.get(req.media_id)
@@ -448,7 +505,7 @@ export function DownloadsPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {requests.map((req) => {
+                      {filteredRequests.map((req) => {
                         const media = mediaById.get(req.media_id)
                         const title = media?.title ?? `Media #${req.media_id}`
                         const linkedTask = taskByMediaId.get(req.media_id)

@@ -5,6 +5,7 @@ import {
   Activity,
   BarChart3,
   Bot,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -21,7 +22,12 @@ import {
   Zap,
 } from "lucide-react"
 
-import { BentoCardHeader, PageHeader } from "@/components/page-chrome"
+import {
+  BentoCardHeader,
+  PageHeader,
+  SegmentedFilterBar,
+  UnderlineTabsBar,
+} from "@/components/page-chrome"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -34,6 +40,14 @@ import {
 } from "@/components/ui/empty"
 import { Progress } from "@/components/ui/progress"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import {
   Table,
@@ -43,7 +57,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tabs, TabsContent } from "@/components/ui/tabs"
 import {
   api,
   formatBytes,
@@ -643,6 +657,7 @@ export function TasksPage() {
   const [params, setParams] = useSearchParams()
   const urlTab = params.get("tab")
   const [activeTab, setActiveTab] = useState<TasksTab>(() => parseTasksTab(urlTab))
+  const [statusFilter, setStatusFilter] = useState<"running" | "failed" | "history">("history")
   const [kindFilter, setKindFilter] = useState<JobKindFilter>("all")
   const [showExternalTorrents, setShowExternalTorrents] = useState(false)
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({})
@@ -792,12 +807,29 @@ export function TasksPage() {
     [jobs]
   )
   const runningJobs = useMemo(() => jobs.filter((j) => j.status === "running"), [jobs])
+  const failedJobs = useMemo(() => jobs.filter((j) => j.status === "failed"), [jobs])
   const filteredJobs = useMemo(() => {
-    if (kindFilter === "all") return jobs
-    if (kindFilter === "llm") return llmJobs
-    if (kindFilter === "subtitle") return subtitleJobs
-    return jobs.filter((j) => j.kind === kindFilter)
-  }, [jobs, kindFilter, llmJobs, subtitleJobs])
+    const byKind =
+      kindFilter === "all"
+        ? jobs
+        : kindFilter === "llm"
+          ? llmJobs
+          : kindFilter === "subtitle"
+            ? subtitleJobs
+            : jobs.filter((j) => j.kind === kindFilter)
+    if (statusFilter === "running") return byKind.filter((j) => j.status === "running")
+    if (statusFilter === "failed") return byKind.filter((j) => j.status === "failed")
+    return byKind
+  }, [jobs, kindFilter, statusFilter, llmJobs, subtitleJobs])
+
+  const KIND_LABELS: Record<JobKindFilter, string> = {
+    all: "全部类型",
+    llm: "LLM 翻译",
+    subtitle: "字幕抓取",
+    download: "下载",
+    organize: "整理",
+    sync: "同步",
+  }
 
   function isJobExpanded(job: ActivityJob) {
     return Boolean(expandedIds[job.id])
@@ -812,31 +844,10 @@ export function TasksPage() {
       <PageHeader
         icon={Activity}
         iconTone="bg-primary/15 text-primary ring-primary/30"
-        eyebrow="后台作业"
         title="任务中心"
-        description="实时追踪后台运行中的任务流、LLM 双语翻译进度、逐行执行日志与下载硬链接入库状态。"
-        inlineSlot={
-          <TabsList>
-            <TabsTrigger value="all">全部任务 ({jobs.length})</TabsTrigger>
-            <TabsTrigger value="llm">LLM 翻译 ({llmJobs.length})</TabsTrigger>
-            <TabsTrigger value="subtitles">
-              字幕抓取 ({subtitleJobs.length})
-            </TabsTrigger>
-            <TabsTrigger value="downloads">
-              下载 ({downloadTasks.length})
-            </TabsTrigger>
-          </TabsList>
-        }
+        description="实时追踪后台运行任务、LLM 双语翻译进度与执行日志"
         actions={
           <>
-            {runningJobs.length > 0 && (
-              <Badge
-                variant="outline"
-                className="rounded-xl border-primary/40 bg-primary/15 px-2.5 py-1 text-primary tabular-nums"
-              >
-                运行中 {runningJobs.length}
-              </Badge>
-            )}
             <Button
               size="sm"
               className="rounded-xl"
@@ -888,6 +899,17 @@ export function TasksPage() {
         }
       />
 
+      <UnderlineTabsBar
+        value={activeTab}
+        onValueChange={handleTabChange}
+        items={[
+          { value: "all", label: "活动队列", count: jobs.length },
+          { value: "llm", label: "LLM 翻译", count: llmJobs.length },
+          { value: "subtitles", label: "字幕抓取", count: subtitleJobs.length },
+          { value: "downloads", label: "下载任务", count: downloadTasks.length },
+        ]}
+      />
+
       {notice && (
         <Alert variant={notice.ok ? "default" : "destructive"} className="rounded-2xl">
           <Activity className="size-4" />
@@ -905,40 +927,48 @@ export function TasksPage() {
         </Alert>
       )}
 
-      <TabsContent value="all" className="mt-0 flex flex-col gap-4">
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              ["all", `全部 (${jobs.length})`],
-              ["llm", `LLM 翻译 (${llmJobs.length})`],
-              ["subtitle", `字幕抓取 (${subtitleJobs.length})`],
-              ["download", "下载"],
-              ["organize", "整理"],
-              ["sync", "同步"],
-            ] as const
-          ).map(([k, label]) => (
-            <Button
-              key={k}
-              size="sm"
-              className="rounded-xl"
-              variant={kindFilter === k ? "default" : "outline"}
-              onClick={() => setKindFilter(k)}
+      <TabsContent value="all" className="mt-0 flex flex-col gap-3.5">
+        <SegmentedFilterBar
+          value={statusFilter}
+          onValueChange={(v) =>
+            setStatusFilter(v as "running" | "failed" | "history")
+          }
+          items={[
+            { value: "running", label: "运行中", count: runningJobs.length },
+            {
+              value: "failed",
+              label: "失败",
+              count: failedJobs.length,
+              tone: "destructive",
+            },
+            { value: "history", label: "全部历史", count: jobs.length },
+          ]}
+          rightSlot={
+            <Select
+              value={kindFilter}
+              onValueChange={(v) => setKindFilter((v ?? "all") as JobKindFilter)}
             >
-              {label}
-            </Button>
-          ))}
-        </div>
+              <SelectTrigger className="h-8 w-32 rounded-xl bg-card/75 text-xs backdrop-blur-sm">
+                <SelectValue>{KIND_LABELS[kindFilter]}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem value="all">全部类型</SelectItem>
+                  <SelectItem value="llm">LLM 翻译</SelectItem>
+                  <SelectItem value="subtitle">字幕抓取</SelectItem>
+                  <SelectItem value="download">下载</SelectItem>
+                  <SelectItem value="organize">整理</SelectItem>
+                  <SelectItem value="sync">同步</SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          }
+        />
 
-        <Card>
-          <BentoCardHeader
-            icon={Activity}
-            iconTone="bg-primary/15 text-primary"
-            title="实时任务进度与执行日志"
-            description="默认收起详情以保持页面整洁，点击任意任务卡片可展开查看完整逐行日志（运行中每 2 秒自动刷新）。"
-          />
-          <CardContent className="flex flex-col gap-2.5">
-            {filteredJobs.length > 0 ? (
-              filteredJobs.map((job) => {
+        {filteredJobs.length > 0 ? (
+          <Card>
+            <CardContent className="flex flex-col gap-2.5 pt-4">
+              {filteredJobs.map((job) => {
                 const exp = isJobExpanded(job)
                 return (
                   <JobLogCard
@@ -952,19 +982,28 @@ export function TasksPage() {
                     onDelete={() => deleteJobMutation.mutate(job.id)}
                   />
                 )
-              })
-            ) : (
-              <Empty>
-                <EmptyHeader>
-                  <EmptyTitle>暂无任务记录</EmptyTitle>
-                  <EmptyDescription>
-                    点击右上角「全自动巡检」或「抓缺失字幕」，即可实时查看每一步在干什么。
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            )}
-          </CardContent>
-        </Card>
+              })}
+            </CardContent>
+          </Card>
+        ) : (
+          <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-border/75 bg-card/65 px-6 py-16 text-center backdrop-blur-sm">
+            <div className="flex size-11 items-center justify-center rounded-full bg-primary/15 text-primary ring-1 ring-primary/25">
+              <CheckCircle2 className="size-5" />
+            </div>
+            <div className="flex flex-col gap-1">
+              <p className="text-sm font-medium text-foreground">
+                {statusFilter === "running"
+                  ? "当前没有运行中或排队中的任务"
+                  : statusFilter === "failed"
+                    ? "当前没有失败的任务"
+                    : "暂无任务记录"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                点击右上角「全自动巡检」或「补全缺失字幕」，后台任务与实时日志会展示在这里。
+              </p>
+            </div>
+          </div>
+        )}
       </TabsContent>
 
       <TabsContent value="llm" className="mt-0 flex flex-col gap-4">

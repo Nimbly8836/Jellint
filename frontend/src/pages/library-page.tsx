@@ -33,7 +33,11 @@ import {
 
 import { cn } from "@/lib/utils"
 
-import { PageHeader } from "@/components/page-chrome"
+import {
+  PageHeader,
+  SegmentedFilterBar,
+  UnderlineTabsBar,
+} from "@/components/page-chrome"
 import {
   MediaPosterImage,
   SeerrMediaDetailDialog,
@@ -82,7 +86,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tabs, TabsContent } from "@/components/ui/tabs"
 import {
   api,
   formatBytes,
@@ -1327,22 +1331,12 @@ export function LibraryPage() {
   }
 
   return (
-    <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col gap-5">
+    <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col gap-4">
       <PageHeader
         icon={Library}
         iconTone="bg-chart-6/15 text-chart-6 ring-chart-6/30"
-        eyebrow="本地媒体库"
         title="媒体库整理与字幕"
-        description="同步 Jellyfin 媒体库，支持多维度筛选、批量安全硬链/重命名、文件检查、离线字幕验轴与 LLM 双语翻译。"
-        inlineSlot={
-          <TabsList>
-            <TabsTrigger value="media">已有媒体库 ({allMedia.length})</TabsTrigger>
-            <TabsTrigger value="unmatched">
-              待确认 ({unmatchedQuery.data?.length ?? 0})
-            </TabsTrigger>
-            <TabsTrigger value="subtitles">字幕搜索</TabsTrigger>
-          </TabsList>
-        }
+        description="Jellyfin 媒体体检、批量硬链命名、离线字幕验轴与 LLM 双语翻译"
         actions={
           <>
             <Button
@@ -1407,6 +1401,20 @@ export function LibraryPage() {
         }
       />
 
+      <UnderlineTabsBar
+        value={activeTab}
+        onValueChange={setActiveTab}
+        items={[
+          { value: "media", label: "已有媒体库", count: allMedia.length },
+          {
+            value: "unmatched",
+            label: "待确认",
+            count: unmatchedQuery.data?.length ?? 0,
+          },
+          { value: "subtitles", label: "字幕搜索" },
+        ]}
+      />
+
       {banner && (
         <Alert variant={banner.ok ? "default" : "destructive"} className="rounded-2xl">
           <CheckCircle2 className="size-4" />
@@ -1415,44 +1423,41 @@ export function LibraryPage() {
         </Alert>
       )}
 
-        <TabsContent value="media" className="mt-0 flex flex-col gap-4">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  ["all", `全部 (${allMedia.length})`],
-                  ["missing_sub", `缺中字 (${missingSubCount})`],
-                  ["needs_rename", `待整理 (${needsRenameCount})`],
-                  ["movie", "电影"],
-                  ["anime_movie", "动画电影"],
-                  ["tv", "剧集"],
-                  ["anime_tv", "日漫番剧"],
-                ] as const
-              ).map(([key, label]) => (
-                <Button
-                  key={key}
-                  size="sm"
-                  className="rounded-xl"
-                  variant={filter === key ? "default" : "outline"}
-                  onClick={() => handleFilterChange(key)}
-                >
-                  {label}
-                </Button>
-              ))}
-            </div>
-
-            <div className="flex w-full items-center gap-2 lg:w-80">
+        <TabsContent value="media" className="mt-0 flex flex-col gap-3.5">
+          <SegmentedFilterBar
+            value={filter}
+            onValueChange={(v) => handleFilterChange(v as LibraryFilter)}
+            items={[
+              { value: "all", label: "全部", count: allMedia.length },
+              {
+                value: "missing_sub",
+                label: "缺中字",
+                count: missingSubCount,
+                tone: "warning",
+              },
+              {
+                value: "needs_rename",
+                label: "待整理",
+                count: needsRenameCount,
+                tone: "warning",
+              },
+              { value: "movie", label: "电影" },
+              { value: "anime_movie", label: "动画电影" },
+              { value: "tv", label: "剧集" },
+              { value: "anime_tv", label: "日漫番剧" },
+            ]}
+            rightSlot={
               <Input
                 placeholder="筛选片名、原名或路径..."
                 value={keyword}
-                className="rounded-xl bg-card/85"
+                className="h-8 w-full rounded-xl bg-card/75 text-xs backdrop-blur-sm sm:w-64"
                 onChange={(e) => {
                   setKeyword(e.target.value)
                   setPage(1)
                 }}
               />
-            </div>
-          </div>
+            }
+          />
 
           <Card className="bg-card/70">
             <CardContent className="flex flex-wrap items-center justify-between gap-3 py-1">

@@ -25,7 +25,11 @@ import {
   Trash2,
 } from "lucide-react"
 
-import { BentoCardHeader, PageHeader } from "@/components/page-chrome"
+import {
+  BentoCardHeader,
+  PageHeader,
+  UnderlineTabsBar,
+} from "@/components/page-chrome"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -62,7 +66,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { api, type AppSettings, type QualitySettings } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -366,8 +370,8 @@ export function SettingsPage() {
       <PageHeader
         icon={Settings}
         iconTone="bg-chart-3/15 text-chart-3 ring-chart-3/30"
-        eyebrow="系统配置"
         title="系统设置"
+        description="统一管理全自动托管、清晰度回落、服务连接与字幕翻译引擎"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {isDirty && (
@@ -422,22 +426,16 @@ export function SettingsPage() {
         onValueChange={(v) => selectTab(String(v))}
         className="flex flex-col gap-4"
       >
-        <div className="w-full overflow-x-auto pb-0.5">
-          <TabsList className="w-max">
-            {navItems.map((item) => {
-              const Icon = item.icon
-              return (
-                <TabsTrigger key={item.id} value={item.id} className="gap-1.5">
-                  <Icon className="size-3.5" />
-                  <span>{item.label}</span>
-                  <span className="hidden text-[11px] text-muted-foreground tabular-nums xl:inline">
-                    · {item.meta}
-                  </span>
-                </TabsTrigger>
-              )
-            })}
-          </TabsList>
-        </div>
+        <UnderlineTabsBar
+          value={activeTab}
+          onValueChange={selectTab}
+          items={navItems.map((item) => ({
+            value: item.id,
+            label: item.label,
+            meta: item.meta,
+            icon: item.icon,
+          }))}
+        />
 
         <TabsContent value="autopilot" className="mt-0">
           <Card>
