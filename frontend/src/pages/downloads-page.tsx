@@ -311,7 +311,7 @@ export function DownloadsPage() {
             <Button
               size="sm"
               variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
               onClick={handleRefreshAll}
             >
               <RefreshCw data-icon="inline-start" />

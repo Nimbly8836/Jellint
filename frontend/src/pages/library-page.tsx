@@ -1349,7 +1349,7 @@ export function LibraryPage() {
             <Button
               size="sm"
               variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
               disabled={auditIdentityMutation.isPending}
               onClick={() => auditIdentityMutation.mutate()}
             >
@@ -1359,7 +1359,7 @@ export function LibraryPage() {
             <Button
               size="sm"
               variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
               disabled={planCollectionsMutation.isPending}
               onClick={() => planCollectionsMutation.mutate()}
             >
@@ -1369,7 +1369,7 @@ export function LibraryPage() {
             <Button
               size="sm"
               variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
               disabled={dedupeAllSubsMutation.isPending}
               onClick={() => dedupeAllSubsMutation.mutate(true)}
             >
@@ -1457,7 +1457,7 @@ export function LibraryPage() {
               <Input
                 placeholder="筛选片名、原名或路径..."
                 value={keyword}
-                className="h-8 w-full rounded-xl bg-card/75 text-xs backdrop-blur-sm sm:w-64"
+                className="h-8 w-full rounded-xl bg-card/75 text-xs sm:w-64"
                 onChange={(e) => {
                   setKeyword(e.target.value)
                   setPage(1)
@@ -1786,7 +1786,7 @@ export function LibraryPage() {
                                     </Badge>
                                   </div>
                                   {yearSpan && (
-                                    <div className="absolute right-2 bottom-2 rounded-full border border-border/60 bg-background/85 px-2 py-0.5 text-[11px] font-medium tabular-nums backdrop-blur-sm">
+                                    <div className="absolute right-2 bottom-2 rounded-full border border-border/60 bg-background/85 px-2 py-0.5 text-[11px] font-medium tabular-nums">
                                       {yearSpan}
                                     </div>
                                   )}
@@ -1841,7 +1841,7 @@ export function LibraryPage() {
                                   className="absolute top-2 left-2 flex items-center gap-1.5"
                                   onClick={(e) => e.stopPropagation()}
                                 >
-                                  <div className="flex size-6 items-center justify-center rounded-md bg-background/85 backdrop-blur-sm">
+                                  <div className="flex size-6 items-center justify-center rounded-md bg-background/85">
                                     <Checkbox
                                       checked={isSelected}
                                       onCheckedChange={(checked) =>
@@ -1852,7 +1852,7 @@ export function LibraryPage() {
                                   </div>
                                   <Badge
                                     variant="secondary"
-                                    className="bg-background/80 backdrop-blur-sm"
+                                    className="bg-background/80"
                                   >
                                     {m.media_type === "movie" ? "电影" : "剧集"}
                                   </Badge>
@@ -1866,14 +1866,14 @@ export function LibraryPage() {
                                 <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
                                   {subtitleBadge(m.subtitle_status)}
                                   {m.library_path && !m.naming_compliant && (
-                                    <Badge className="bg-warning/20 text-[10px] text-warning backdrop-blur-sm">
+                                    <Badge className="bg-warning/20 text-[10px] text-warning">
                                       待整理
                                     </Badge>
                                   )}
                                 </div>
 
                                 {m.year && (
-                                  <div className="absolute right-2 bottom-2 rounded-full border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] font-medium tabular-nums backdrop-blur-sm">
+                                  <div className="absolute right-2 bottom-2 rounded-full border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] font-medium tabular-nums">
                                     {m.year}
                                   </div>
                                 )}
@@ -3934,6 +3934,7 @@ export function LibraryPage() {
                                 variant="secondary"
                                 onClick={() => {
                                   const lead = col.members[0]
+                                  setCollectionsPlan(null)
                                   setSeriesCompleteTarget({
                                     name: col.name,
                                     tmdbCollectionId: col.tmdb_collection_id,
@@ -4170,7 +4171,7 @@ export function LibraryPage() {
         <div className="fixed right-4 bottom-20 z-50 w-[min(26rem,calc(100vw-2rem))] md:bottom-4">
           <Alert
             variant={banner.ok ? "default" : "destructive"}
-            className="rounded-2xl bg-popover/95 shadow-lg ring-1 ring-border/80 backdrop-blur-md"
+            className="rounded-2xl bg-popover/95 shadow-lg ring-1 ring-border/80"
           >
             <CheckCircle2 className="size-4" />
             <AlertTitle className="flex items-center justify-between gap-2">

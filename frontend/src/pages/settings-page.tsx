@@ -383,7 +383,7 @@ export function SettingsPage() {
                 有未保存修改
               </Badge>
             )}
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-border/75 bg-card/75 px-3 py-1.5 text-xs font-medium text-muted-foreground backdrop-blur-sm transition-colors hover:text-foreground">
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-border/75 bg-card/75 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
               <SlidersHorizontal className="size-3.5" />
               <span>高级配置</span>
               <Switch

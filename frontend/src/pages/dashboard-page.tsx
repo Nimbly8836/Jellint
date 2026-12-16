@@ -817,7 +817,7 @@ export function DashboardPage() {
               value={scope}
               onValueChange={(v) => setScope((v ?? "all") as DashboardScope)}
             >
-              <SelectTrigger className="w-32 rounded-xl bg-card/85 backdrop-blur-sm">
+              <SelectTrigger className="w-32 rounded-xl bg-card/85">
                 <SelectValue>{SCOPE_LABELS[scope]}</SelectValue>
               </SelectTrigger>
               <SelectContent>
@@ -837,7 +837,7 @@ export function DashboardPage() {
               size="sm"
               disabled={refreshDiskMutation.isPending}
               onClick={() => refreshDiskMutation.mutate()}
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
             >
               <RefreshCw
                 data-icon="inline-start"

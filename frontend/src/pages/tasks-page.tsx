@@ -860,7 +860,7 @@ export function TasksPage() {
             <Button
               size="sm"
               variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
               disabled={autoGrabMutation.isPending}
               onClick={() => autoGrabMutation.mutate()}
             >
@@ -870,7 +870,7 @@ export function TasksPage() {
             <Button
               size="sm"
               variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
               render={<Link to="/guide#tasks" />}
             >
               <HelpCircle data-icon="inline-start" />
@@ -879,7 +879,7 @@ export function TasksPage() {
             <Button
               size="sm"
               variant="outline"
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
               disabled={clearMutation.isPending || jobs.length === 0}
               onClick={() => clearMutation.mutate()}
             >
@@ -948,7 +948,7 @@ export function TasksPage() {
               value={kindFilter}
               onValueChange={(v) => setKindFilter((v ?? "all") as JobKindFilter)}
             >
-              <SelectTrigger className="h-8 w-32 rounded-xl bg-card/75 text-xs backdrop-blur-sm">
+              <SelectTrigger className="h-8 w-32 rounded-xl bg-card/75 text-xs">
                 <SelectValue>{KIND_LABELS[kindFilter]}</SelectValue>
               </SelectTrigger>
               <SelectContent>
@@ -986,7 +986,7 @@ export function TasksPage() {
             </CardContent>
           </Card>
         ) : (
-          <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-border/75 bg-card/65 px-6 py-16 text-center backdrop-blur-sm">
+          <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-border/75 bg-card/65 px-6 py-16 text-center">
             <div className="flex size-11 items-center justify-center rounded-full bg-primary/15 text-primary ring-1 ring-primary/25">
               <CheckCircle2 className="size-5" />
             </div>

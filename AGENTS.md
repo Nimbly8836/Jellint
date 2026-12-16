@@ -37,9 +37,10 @@ Every feature, default, API, and UI control MUST prioritize **effortless usabili
 - Never store duplicate theme state inside individual pages; appearance controls belong in `AppShell`.
 
 ### 1.3 Atmospheric Depth & Surface Hierarchy
-- `AppShell` renders the subtle top atmospheric glow (`.jellint-atmosphere` + `.jellint-starfield`) behind every page header. Do not stack extra competing hero backgrounds inside pages.
-- **Card surface**: Use shadcn `Card` (`rounded-2xl bg-card/90 shadow-xs ring-1 ring-border/80`). Inner sub-items inside cards use `rounded-xl border border-border/70 bg-background/45`.
-- **Tabs**: Use shadcn `TabsList` / `TabsTrigger` (frosted pill bar `rounded-xl border border-border/75 bg-card/80 p-1 backdrop-blur-sm`). When a page has 2–3 primary tabs, place `TabsList` inline inside `PageHeader`'s `inlineSlot`; when a page has 4+ tabs (e.g., Settings), place it cleanly in a scrollable row right below `PageHeader` / `KpiStrip`.
+- `AppShell` renders the subtle static top atmospheric glow (`.jellint-atmosphere` + `.jellint-starfield`, `contain: strict`, **never** infinite CSS animations) behind the floating sidebar and content. Do not stack extra competing hero backgrounds inside pages.
+- **GPU compositor discipline (No `backdrop-blur` spam)**: Never attach `backdrop-blur-*` to `<Card>`, `<DialogOverlay>`, poster badges, or repeated grid items—combining nested `backdrop-filter` layers with fixed backgrounds causes severe Chromium compositor flickering and frame drops. Use crisp translucent OKLch surfaces (`bg-card/90`, `bg-sidebar/95`, `bg-background/88`) + hairline `ring-1 ring-border/80` + subtle shadows instead.
+- **Card surface**: Use shadcn `Card` (`rounded-2xl bg-card/90 shadow-sm ring-1 ring-border/80`). Inner sub-items inside cards use `rounded-xl border border-border/70 bg-background/45`.
+- **Tabs**: Use shadcn `TabsList` / `TabsTrigger` (`rounded-xl border border-border/75 bg-card/90 p-1`). When a page has 2–3 primary tabs, place `TabsList` inline inside `PageHeader`'s `inlineSlot`; when a page has 4+ tabs (e.g., Settings), place it cleanly in a scrollable row right below `PageHeader` / `KpiStrip`.
 
 ---
 

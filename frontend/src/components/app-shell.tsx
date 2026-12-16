@@ -127,8 +127,8 @@ export function AppShell() {
         className="jellint-starfield pointer-events-none fixed inset-x-0 top-0 h-52 opacity-65"
       />
 
-      {/* Desktop Floating Glass Sidebar */}
-      <aside className="sticky top-3 my-3 ml-3 z-20 hidden h-[calc(100dvh-1.5rem)] w-60 shrink-0 flex-col overflow-hidden rounded-2xl border border-sidebar-border/80 bg-sidebar/78 text-sidebar-foreground shadow-lg backdrop-blur-xl md:flex">
+      {/* Desktop Floating Sidebar */}
+      <aside className="sticky top-3 my-3 ml-3 z-20 hidden h-[calc(100dvh-1.5rem)] w-60 shrink-0 flex-col overflow-hidden rounded-2xl border border-sidebar-border/80 bg-sidebar/95 text-sidebar-foreground shadow-lg md:flex">
         {/* Brand Row */}
         <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-3">
           <button
@@ -502,7 +502,7 @@ export function AppShell() {
       </aside>
 
       {/* Mobile Top Bar */}
-      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-background/90 px-4 py-2.5 backdrop-blur-md md:hidden">
+      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-background/95 px-4 py-2.5 md:hidden">
         <button
           type="button"
           onClick={() => navigate("/")}
@@ -570,7 +570,7 @@ export function AppShell() {
       </main>
 
       {/* Mobile Bottom Navigation (clean 5-tab bar) */}
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-border bg-background/95 px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-md md:hidden">
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-border bg-background/98 px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:hidden">
         {MOBILE_NAV.map(({ to, shortLabel, icon: Icon, end }) => (
           <NavLink
             key={to}

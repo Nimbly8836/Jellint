@@ -27,7 +27,7 @@ export function PageHeader({
         <div className="flex min-w-0 items-center gap-2.5">
           <div
             className={cn(
-              "flex size-8 shrink-0 items-center justify-center rounded-xl ring-1 backdrop-blur-sm",
+              "flex size-8 shrink-0 items-center justify-center rounded-xl ring-1",
               iconTone
             )}
           >
@@ -142,7 +142,7 @@ export function SegmentedFilterBar({
 }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2.5">
-      <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-border/75 bg-card/75 p-1 backdrop-blur-sm">
+      <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-border/75 bg-card/90 p-1">
         {items.map((item) => {
           const active = item.value === value
           const badgeTone = active
@@ -210,7 +210,7 @@ export function KpiStrip({
         : "grid-cols-2 sm:grid-cols-3 md:grid-cols-5 xl:grid-cols-10"
 
   return (
-    <div className="rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+    <div className="rounded-2xl border border-border/80 bg-card/90 px-4 py-3 shadow-xs">
       <div className={cn("grid gap-x-4 gap-y-3", columnsClass ?? defaultCols)}>
         {items.map(({ label, value, icon: Icon, tone, onClick, active }) => {
           const Comp = onClick ? "button" : "div"

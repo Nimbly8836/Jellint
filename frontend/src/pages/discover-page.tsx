@@ -314,7 +314,7 @@ function PosterCard({
         )}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-background/85 via-background/30 to-transparent" />
         <div className="absolute top-2 left-2 flex flex-wrap gap-1">
-          <Badge variant="secondary" className="bg-background/80 backdrop-blur-sm">
+          <Badge variant="secondary" className="bg-background/80">
             {item.media_type === "movie" ? "电影" : "剧集"}
           </Badge>
           {item.is_anime && (
@@ -328,7 +328,7 @@ function PosterCard({
           <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
             <Badge
               variant="secondary"
-              className="gap-1 bg-background/85 text-success backdrop-blur-sm"
+              className="gap-1 bg-background/85 text-success"
             >
               <CheckCircle2 className="size-3" />
               已在库
@@ -343,14 +343,14 @@ function PosterCard({
           <div className="absolute top-2 right-2">
             <Badge
               variant="secondary"
-              className="gap-1 bg-background/85 text-info backdrop-blur-sm"
+              className="gap-1 bg-background/85 text-info"
             >
               <Clock className="size-3" />
               {requestStatus === "downloading" ? "下载中" : "请求中"}
             </Badge>
           </div>
         ) : null}
-        <div className="absolute right-2 bottom-2 flex items-center gap-1 rounded-full border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] font-semibold tabular-nums backdrop-blur-sm">
+        <div className="absolute right-2 bottom-2 flex items-center gap-1 rounded-full border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] font-semibold tabular-nums">
           <Star className="size-3 text-warning" />
           <span>{item.vote_average.toFixed(1)}</span>
         </div>
@@ -949,7 +949,7 @@ export function DiscoverPage() {
               placeholder="搜片名、番剧、导演或演员..."
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              className="rounded-xl bg-card/80"
             />
             <Button type="submit" size="sm" className="rounded-xl px-3.5">
               <Search data-icon="inline-start" />
@@ -1067,7 +1067,7 @@ export function DiscoverPage() {
               </Card>
 
               {/* Filmography Filter Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     size="sm"
@@ -1200,7 +1200,7 @@ export function DiscoverPage() {
       ) : isLibraryView ? (
         /* Seerr-style Existing Local Library Poster Wall */
         <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs">
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 value={libSearch}
@@ -1319,7 +1319,7 @@ export function DiscoverPage() {
                       <div className="absolute top-2 left-2 flex flex-wrap gap-1">
                         <Badge
                           variant="secondary"
-                          className="bg-background/80 backdrop-blur-sm"
+                          className="bg-background/80"
                         >
                           {m.media_type === "movie" ? "电影" : "剧集"}
                         </Badge>
@@ -1336,14 +1336,14 @@ export function DiscoverPage() {
                         ) : m.subtitle_status === "ignored" ? (
                           <Badge
                             variant="secondary"
-                            className="bg-background/85 text-muted-foreground backdrop-blur-sm"
+                            className="bg-background/85 text-muted-foreground"
                           >
                             无需字幕
                           </Badge>
                         ) : (
                           <Badge
                             variant="secondary"
-                            className="gap-1 bg-background/85 text-success backdrop-blur-sm"
+                            className="gap-1 bg-background/85 text-success"
                           >
                             <CheckCircle2 className="size-3" />
                             {m.subtitle_status === "llm" ? "LLM 双语" : "已覆盖"}
@@ -1412,7 +1412,7 @@ export function DiscoverPage() {
       ) : isRecommendedView ? (
         /* Personalized Recommendations View */
         <div className="flex flex-col gap-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs">
             <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
               <span className="flex items-center gap-1.5 font-medium text-foreground">
                 <Sparkles className="size-3.5 text-primary" />
@@ -1563,7 +1563,7 @@ export function DiscoverPage() {
           {isSearching &&
             peopleSearchQuery.data &&
             peopleSearchQuery.data.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs">
                 <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <Users className="size-3.5 text-primary" />
                   相关影人（点击查作品）：
@@ -1615,7 +1615,7 @@ export function DiscoverPage() {
               </div>
             )}
 
-          <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs backdrop-blur-sm">
+          <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 shadow-xs">
             <div className="flex flex-wrap items-center gap-2">
               <span className="mr-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <SlidersHorizontal className="size-3.5 text-primary" />

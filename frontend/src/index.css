@@ -317,8 +317,7 @@
       color-mix(in oklch, var(--chart-2) 11%, transparent) 0%,
       transparent 72%
     );
-  animation: jellint-nebula-breathe 14s ease-in-out infinite;
-  will-change: transform, opacity;
+  contain: strict;
 }
 
 .jellint-starfield {
@@ -330,7 +329,7 @@
     radial-gradient(1px 1px at 69% 28%, color-mix(in oklch, var(--foreground) 30%, transparent) 50%, transparent 100%),
     radial-gradient(1.2px 1.2px at 82% 54%, color-mix(in oklch, var(--foreground) 25%, transparent) 50%, transparent 100%),
     radial-gradient(1px 1px at 91% 22%, color-mix(in oklch, var(--foreground) 32%, transparent) 50%, transparent 100%);
-  animation: jellint-star-twinkle 8s ease-in-out infinite;
+  contain: strict;
 }
 
 .jellint-fade-up {

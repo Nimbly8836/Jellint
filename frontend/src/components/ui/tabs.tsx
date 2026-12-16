@@ -25,7 +25,7 @@ const tabsListVariants = cva(
   {
     variants: {
       variant: {
-        default: "border border-border/75 bg-card/80 backdrop-blur-sm",
+        default: "border border-border/75 bg-card/90",
         line: "gap-1 bg-transparent",
       },
     },

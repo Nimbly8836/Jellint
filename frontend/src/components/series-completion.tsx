@@ -146,7 +146,7 @@ function SeriesEntryCard({
 
         {/* Top-left media type + current pill */}
         <div className="pointer-events-none absolute top-1.5 left-1.5 flex items-center gap-1">
-          <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground backdrop-blur-sm">
+          <span className="rounded-md bg-background/88 px-1.5 py-0.5 text-[10px] font-medium text-foreground">
             {entry.media_type === "tv" ? "剧集" : "电影"}
           </span>
           {isCurrent && (
@@ -177,7 +177,7 @@ function SeriesEntryCard({
               type="button"
               onClick={() => onToggleSelect(entry)}
               className={cn(
-                "flex size-6 items-center justify-center rounded-full border backdrop-blur-sm transition-colors",
+                "flex size-6 items-center justify-center rounded-full border transition-colors",
                 selected
                   ? "border-primary bg-primary text-primary-foreground shadow-xs"
                   : "border-border/80 bg-background/75 text-transparent hover:border-primary/70"
