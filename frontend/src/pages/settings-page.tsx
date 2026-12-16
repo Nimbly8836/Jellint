@@ -62,6 +62,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, type AppSettings, type QualitySettings } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -416,48 +417,29 @@ export function SettingsPage() {
         </Alert>
       )}
 
-      <div className="grid items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]">
-        <nav
-          aria-label="设置分类"
-          className="flex gap-1.5 overflow-x-auto rounded-2xl border border-border/80 bg-card/85 p-1.5 backdrop-blur-sm lg:sticky lg:top-6 lg:flex-col lg:overflow-visible"
-        >
-          {navItems.map((item) => {
-            const Icon = item.icon
-            const active = activeTab === item.id
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={active ? "page" : undefined}
-                onClick={() => selectTab(item.id)}
-                className={cn(
-                  "flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors lg:w-full",
-                  active
-                    ? "bg-primary/15 text-foreground ring-1 ring-primary/35"
-                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-                )}
-              >
-                <span
-                  className={cn(
-                    "flex size-7 shrink-0 items-center justify-center rounded-lg",
-                    item.tone
-                  )}
-                >
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => selectTab(String(v))}
+        className="flex flex-col gap-4"
+      >
+        <div className="w-full overflow-x-auto pb-0.5">
+          <TabsList className="w-max">
+            {navItems.map((item) => {
+              const Icon = item.icon
+              return (
+                <TabsTrigger key={item.id} value={item.id} className="gap-1.5">
                   <Icon className="size-3.5" />
-                </span>
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-sm font-medium">{item.label}</span>
-                  <span className="hidden truncate text-[11px] text-muted-foreground tabular-nums lg:block">
-                    {item.meta}
+                  <span>{item.label}</span>
+                  <span className="hidden text-[11px] text-muted-foreground tabular-nums xl:inline">
+                    · {item.meta}
                   </span>
-                </span>
-              </button>
-            )
-          })}
-        </nav>
+                </TabsTrigger>
+              )
+            })}
+          </TabsList>
+        </div>
 
-        <div className="min-w-0 flex-1">
-        {activeTab === "autopilot" && (
+        <TabsContent value="autopilot" className="mt-0">
           <Card>
             <CardHeader>
               <BentoCardHeader
@@ -623,10 +605,9 @@ export function SettingsPage() {
               </div>
             </CardContent>
           </Card>
-        )}
+        </TabsContent>
 
-        {activeTab === "services" && (
-        <div className="grid gap-4 md:grid-cols-2">
+        <TabsContent value="services" className="mt-0 grid gap-4 md:grid-cols-2">
           <Card>
             <CardHeader>
               <CardTitle>TMDB 元数据</CardTitle>
@@ -852,10 +833,9 @@ export function SettingsPage() {
               )}
             </CardContent>
           </Card>
-        </div>
-        )}
+        </TabsContent>
 
-        {activeTab === "downloader" && (
+        <TabsContent value="downloader" className="mt-0">
           <Card>
             <CardHeader>
               <BentoCardHeader
@@ -976,10 +956,9 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
-        )}
+        </TabsContent>
 
-        {activeTab === "indexers" && (
-        <div className="flex flex-col gap-4">
+        <TabsContent value="indexers" className="mt-0 flex flex-col gap-4">
           <Card>
             <CardHeader>
               <CardTitle>添加索引源</CardTitle>
@@ -1088,11 +1067,9 @@ export function SettingsPage() {
               </Table>
             </CardContent>
           </Card>
-        </div>
-        )}
+        </TabsContent>
 
-        {activeTab === "organizer" && (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <TabsContent value="organizer" className="mt-0 grid gap-4 lg:grid-cols-2">
           <Card>
             <CardHeader>
               <CardTitle>媒体库目录与硬链接整理</CardTitle>
@@ -1323,11 +1300,9 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
-        </div>
-        )}
+        </TabsContent>
 
-        {activeTab === "subtitles" && (
-        <div className="grid gap-4 md:grid-cols-2">
+        <TabsContent value="subtitles" className="mt-0 grid gap-4 md:grid-cols-2">
           <Card>
             <CardHeader>
               <CardTitle>内置字幕源（替代 Bazarr）</CardTitle>
@@ -1909,11 +1884,9 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
-        </div>
-        )}
+        </TabsContent>
 
-        {activeTab === "quality" && (
-        <div>
+        <TabsContent value="quality" className="mt-0">
           {(() => {
             const quality = form.quality
             const updateQuality = (patch: Partial<QualitySettings>) =>
@@ -2230,10 +2203,8 @@ export function SettingsPage() {
               </div>
             )
           })()}
-        </div>
-        )}
-        </div>
-      </div>
+        </TabsContent>
+      </Tabs>
     </div>
   )
 }

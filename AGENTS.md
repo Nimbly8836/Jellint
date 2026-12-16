@@ -49,9 +49,10 @@ Every top-level route MUST use the shared chrome primitives from `frontend/src/c
 
 1. **`PageHeader`** (mandatory at top of every page):
    - Tinted rounded-2xl icon badge (`size-10 rounded-2xl ring-1`), concise uppercase eyebrow, `text-xl sm:text-2xl font-semibold tracking-tight` title, optional muted subtitle, optional `inlineSlot` (inline `TabsList` or active search badge), and right-aligned `rounded-xl` action buttons.
-2. **`KpiStrip`** (use instead of bulky 4-card KPI grids):
+2. **`KpiStrip`** (use instead of bulky 4-card KPI grids — ONLY where metrics add non-redundant value):
    - Single-row rounded-2xl pill strip (`border-border/80 bg-card/85 backdrop-blur-sm`) with circular tinted icon badges (`size-8 rounded-full`), crisp `tabular-nums` figures, and micro labels.
-   - Make KPI items interactive (`onClick` + `active`) whenever clicking a count can filter the table/view below.
+   - **Anti-duplication & uniform interactivity**: Never place a `KpiStrip` that duplicates the top `TabsList` or in-tab filter pills (e.g. Requests/Downloads/Tasks/Library/Settings), and never mix clickable and non-clickable items inside the same `KpiStrip`. Keep `KpiStrip` for pure overview metrics (like Dashboard).
+   - **Single Save action on Settings**: Keep one global Save button in `PageHeader` with live dirty/saved state—never scatter duplicate per-card Save buttons across tabs.
 3. **`BentoCardHeader`**:
    - Consistent card header with a tinted `size-7 rounded-lg` icon badge, `text-sm font-semibold` title, optional `text-xs` description, and right-aligned action/meta controls.
 

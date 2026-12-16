@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  AlertCircle,
   Download,
   FolderSync,
-  HardDrive,
   Inbox,
   RefreshCw,
   Search,
@@ -14,7 +12,7 @@ import {
 } from "lucide-react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 
-import { BentoCardHeader, KpiStrip, PageHeader } from "@/components/page-chrome"
+import { BentoCardHeader, PageHeader } from "@/components/page-chrome"
 import { MediaPosterImage } from "@/components/seerr-media-detail"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -251,53 +249,13 @@ export function DownloadsPage() {
 
   const linkedMedia = linkedMediaId ? mediaById.get(linkedMediaId) : undefined
 
-  const kpis = useMemo(() => {
-    const reqIssues = requests.filter(
-      (r) => r.status === "no_results" || r.status === "failed"
-    ).length
-    const dlIssues = jellintTasks.filter((t) => t.state === "needs_review").length
-    const totalIssues = reqIssues + dlIssues
-    const totalDownRate = liveTorrents.reduce((acc, t) => acc + t.rate_download, 0)
-    return [
-      {
-        label: "请求队列",
-        value: String(requests.length),
-        icon: Inbox,
-        tone: "bg-chart-4/15 text-chart-4",
-        active: tab === "requests",
-        onClick: () => handleTabChange("requests"),
-      },
-      {
-        label: "Jellint 下载",
-        value: String(jellintTasks.length),
-        icon: Download,
-        tone: "bg-chart-1/15 text-chart-1",
-        active: tab === "active",
-        onClick: () => handleTabChange("active"),
-      },
-      {
-        label: "待处理 / 异常",
-        value: String(totalIssues),
-        icon: AlertCircle,
-        tone:
-          totalIssues > 0
-            ? "bg-warning/15 text-warning"
-            : "bg-success/15 text-success",
-        onClick: () =>
-          handleTabChange(reqIssues > 0 ? "requests" : "active"),
-      },
-      {
-        label: "当前总下载速率",
-        value: `${formatBytes(totalDownRate)}/s`,
-        icon: HardDrive,
-        tone: "bg-chart-5/15 text-chart-5",
-        onClick: () => handleTabChange("active"),
-      },
-    ]
-  }, [requests, jellintTasks, liveTorrents, tab])
+  const totalDownRate = useMemo(
+    () => liveTorrents.reduce((acc, t) => acc + t.rate_download, 0),
+    [liveTorrents]
+  )
 
   return (
-    <Tabs value={tab} onValueChange={handleTabChange} className="flex flex-col gap-5">
+    <Tabs value={tab} onValueChange={handleTabChange} className="flex flex-col gap-4">
       <PageHeader
         icon={Download}
         iconTone="bg-chart-5/15 text-chart-5 ring-chart-5/30"
@@ -316,15 +274,25 @@ export function DownloadsPage() {
           </TabsList>
         }
         actions={
-          <Button
-            size="sm"
-            variant="outline"
-            className="rounded-xl bg-card/80 backdrop-blur-sm"
-            onClick={handleRefreshAll}
-          >
-            <RefreshCw data-icon="inline-start" />
-            刷新状态
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {totalDownRate > 0 && (
+              <Badge
+                variant="outline"
+                className="rounded-xl border-chart-5/40 bg-chart-5/15 px-2.5 py-1 text-chart-5 tabular-nums"
+              >
+                下载中 {formatBytes(totalDownRate)}/s
+              </Badge>
+            )}
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-xl bg-card/80 backdrop-blur-sm"
+              onClick={handleRefreshAll}
+            >
+              <RefreshCw data-icon="inline-start" />
+              刷新状态
+            </Button>
+          </div>
         }
       />
 
@@ -349,8 +317,6 @@ export function DownloadsPage() {
           </AlertDescription>
         </Alert>
       )}
-
-      <KpiStrip items={kpis} />
 
       {/* Tab 1: Requests Queue */}
       <TabsContent value="requests" className="mt-0 flex flex-col gap-4">

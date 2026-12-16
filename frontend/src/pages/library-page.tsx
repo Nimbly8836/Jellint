@@ -13,7 +13,6 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  FolderKanban,
   FolderOpen,
   FolderSync,
   Layers,
@@ -34,7 +33,7 @@ import {
 
 import { cn } from "@/lib/utils"
 
-import { KpiStrip, PageHeader } from "@/components/page-chrome"
+import { PageHeader } from "@/components/page-chrome"
 import {
   MediaPosterImage,
   SeerrMediaDetailDialog,
@@ -1415,52 +1414,6 @@ export function LibraryPage() {
           <AlertDescription>{banner.text}</AlertDescription>
         </Alert>
       )}
-
-      <KpiStrip
-        items={[
-          {
-            label: "已追踪 / 入库",
-            value: String(allMedia.length),
-            icon: Library,
-            tone: "bg-chart-1/15 text-chart-1",
-            active: activeTab === "media" && filter === "all",
-            onClick: () => {
-              setActiveTab("media")
-              handleFilterChange("all")
-            },
-          },
-          {
-            label: "缺中文字幕",
-            value: String(missingSubCount),
-            icon: Subtitles,
-            tone: "bg-warning/15 text-warning",
-            active: activeTab === "media" && filter === "missing_sub",
-            onClick: () => {
-              setActiveTab("media")
-              handleFilterChange("missing_sub")
-            },
-          },
-          {
-            label: "建议规范命名",
-            value: String(needsRenameCount),
-            icon: FolderKanban,
-            tone: "bg-info/15 text-info",
-            active: activeTab === "media" && filter === "needs_rename",
-            onClick: () => {
-              setActiveTab("media")
-              handleFilterChange("needs_rename")
-            },
-          },
-          {
-            label: "待人工确认",
-            value: String(unmatchedQuery.data?.length ?? 0),
-            icon: AlertTriangle,
-            tone: "bg-chart-2/15 text-chart-2",
-            active: activeTab === "unmatched",
-            onClick: () => setActiveTab("unmatched"),
-          },
-        ]}
-      />
 
         <TabsContent value="media" className="mt-0 flex flex-col gap-4">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">

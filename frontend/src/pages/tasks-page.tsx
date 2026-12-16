@@ -7,7 +7,6 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
-  Clock,
   Cpu,
   Download,
   Gauge,
@@ -22,7 +21,7 @@ import {
   Zap,
 } from "lucide-react"
 
-import { BentoCardHeader, KpiStrip, PageHeader } from "@/components/page-chrome"
+import { BentoCardHeader, PageHeader } from "@/components/page-chrome"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -808,54 +807,36 @@ export function TasksPage() {
     setExpandedIds((prev) => ({ ...prev, [id]: !current }))
   }
 
-  const kpis = useMemo(
-    () => [
-      {
-        label: "正在运行",
-        value: String(runningJobs.length),
-        icon: Clock,
-        tone: "bg-primary/15 text-primary",
-        active: activeTab === "all",
-        onClick: () => handleTabChange("all"),
-      },
-      {
-        label: "LLM 翻译",
-        value: String(llmJobs.length),
-        icon: Sparkles,
-        tone: "bg-chart-3/15 text-chart-3",
-        active: activeTab === "llm",
-        onClick: () => handleTabChange("llm"),
-      },
-      {
-        label: "字幕抓取",
-        value: String(subtitleJobs.length),
-        icon: Subtitles,
-        tone: "bg-chart-5/15 text-chart-5",
-        active: activeTab === "subtitles",
-        onClick: () => handleTabChange("subtitles"),
-      },
-      {
-        label: "Jellint 下载",
-        value: String(downloadTasks.length),
-        icon: Download,
-        tone: "bg-chart-1/15 text-chart-1",
-        active: activeTab === "downloads",
-        onClick: () => handleTabChange("downloads"),
-      },
-    ],
-    [runningJobs.length, llmJobs.length, subtitleJobs.length, downloadTasks.length, activeTab]
-  )
-
   return (
-    <Tabs value={activeTab} onValueChange={handleTabChange} className="flex flex-col gap-5">
+    <Tabs value={activeTab} onValueChange={handleTabChange} className="flex flex-col gap-4">
       <PageHeader
         icon={Activity}
         iconTone="bg-primary/15 text-primary ring-primary/30"
         eyebrow="后台作业"
         title="任务中心"
         description="实时追踪后台运行中的任务流、LLM 双语翻译进度、逐行执行日志与下载硬链接入库状态。"
+        inlineSlot={
+          <TabsList>
+            <TabsTrigger value="all">全部任务 ({jobs.length})</TabsTrigger>
+            <TabsTrigger value="llm">LLM 翻译 ({llmJobs.length})</TabsTrigger>
+            <TabsTrigger value="subtitles">
+              字幕抓取 ({subtitleJobs.length})
+            </TabsTrigger>
+            <TabsTrigger value="downloads">
+              下载 ({downloadTasks.length})
+            </TabsTrigger>
+          </TabsList>
+        }
         actions={
           <>
+            {runningJobs.length > 0 && (
+              <Badge
+                variant="outline"
+                className="rounded-xl border-primary/40 bg-primary/15 px-2.5 py-1 text-primary tabular-nums"
+              >
+                运行中 {runningJobs.length}
+              </Badge>
+            )}
             <Button
               size="sm"
               className="rounded-xl"
@@ -923,23 +904,6 @@ export function TasksPage() {
           </AlertDescription>
         </Alert>
       )}
-
-      <KpiStrip items={kpis} />
-
-      <div className="overflow-x-auto pb-0.5">
-        <TabsList>
-          <TabsTrigger value="all">全部任务 ({jobs.length})</TabsTrigger>
-          <TabsTrigger value="llm">
-            LLM 翻译 ({llmJobs.length})
-          </TabsTrigger>
-          <TabsTrigger value="subtitles">
-            字幕抓取 ({subtitleJobs.length})
-          </TabsTrigger>
-          <TabsTrigger value="downloads">
-            下载 ({downloadTasks.length})
-          </TabsTrigger>
-        </TabsList>
-      </div>
 
       <TabsContent value="all" className="mt-0 flex flex-col gap-4">
         <div className="flex flex-wrap gap-1.5">
