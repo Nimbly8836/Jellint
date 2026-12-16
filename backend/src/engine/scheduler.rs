@@ -711,6 +711,22 @@ pub async fn poll_downloads_once(
             continue;
         }
 
+        // Self-heal stale request status: if a torrent is actively downloading in Transmission
+        // for a media item whose request still shows `no_results`/`failed`/`approved`/`pending`,
+        // sync it to `downloading` automatically.
+        if let Some(mid) = task.media_id {
+            let note = format!("已推送至 Transmission：{}", task.raw_title);
+            let _ = sqlx::query(
+                "UPDATE requests
+                 SET status = 'downloading', note = ?, updated_at = datetime('now')
+                 WHERE media_id = ? AND status IN ('no_results', 'failed', 'approved', 'pending')",
+            )
+            .bind(&note)
+            .bind(mid)
+            .execute(db.pool())
+            .await;
+        }
+
         let outcome =
             organize_download_task(db, config, http, &settings, &task, torrent).await?;
         if outcome.organized_count > 0 {

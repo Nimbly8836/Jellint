@@ -141,9 +141,74 @@ pub fn compare_candidates_by_quality_and_score(
         .then_with(|| b.seeders.cmp(&a.seeders))
 }
 
+/// Detects non-video audio/OST/soundtrack/book releases (e.g. anime Original Soundtrack MP3/CD rips
+/// like `[150527]劇場版『...』オリジナル・サウンドトラック(320K)`) so auto-search never grabs music albums.
+pub fn is_non_video_music_or_print_release(candidate: &ReleaseCandidate) -> bool {
+    let lower = candidate.title.to_lowercase();
+    let has_video_signal = candidate.parsed.resolution.is_some()
+        || [
+            "bdrip", "webrip", "web-dl", "webdl", "bluray", "blu-ray", "remux", "hdtv", "dvdrip",
+            ".mkv", ".mp4", "[mkv]", "[mp4]", "bd-mkv", "hevc", "avc", "x264", "x265", "h264",
+            "h265", "ma10p",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+
+    // Explicit soundtrack / music / drama CD / artbook keywords are always rejected unless clearly a video rip
+    let explicit_ost_or_print = [
+        "オリジナル・サウンドトラック",
+        "オリジナルサウンドトラック",
+        "サウンドトラック",
+        "soundtrack",
+        "原声带",
+        "原声集",
+        "原声大碟",
+        "drama cd",
+        "ドラマcd",
+        "character song",
+        "キャラクターソング",
+        "artbook",
+        "画集",
+        "设定集",
+        "raw manga",
+        "flac+cue",
+        "ape+cue",
+        "wav+cue",
+        "320kbps",
+        "(320k)",
+        "[320k]",
+        "mp3 320",
+        "hi-res",
+        "24bit/96khz",
+        "24bit/48khz",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+
+    if explicit_ost_or_print && !has_video_signal {
+        return true;
+    }
+
+    // Standalone "OST" token or pure MP3/CD album without any video signal
+    if !has_video_signal {
+        let has_ost_word = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| matches!(tok, "ost" | "mp3" | "epub" | "pdf" | "cbz" | "cbr"));
+        if has_ost_word {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Computes a weighted score for a release candidate based on a scoring profile.
 /// Negative scores indicate excluded/undesired releases.
 pub fn score_candidate(candidate: &ReleaseCandidate, rules: &ProfileRules) -> i32 {
+    if is_non_video_music_or_print_release(candidate) {
+        return -1000;
+    }
+
     let lower_title = candidate.title.to_lowercase();
 
     // Hard penalty for excluded terms
@@ -329,5 +394,26 @@ mod tests {
             extract_candidate_info_hash(&c).as_deref(),
             Some("0000000000000000000000000000000000000000")
         );
+    }
+
+    #[test]
+    fn rejects_ost_soundtrack_music_albums_but_keeps_flac_video_rips() {
+        let rules = ProfileRules::default();
+        let ost = make_candidate(
+            "[150527]劇場版『宇宙戦艦ヤマト2199 星巡る方舟』オリジナル・サウンドトラック-宮川彬良(320K)",
+            50,
+            100,
+        );
+        assert_eq!(score_candidate(&ost, &rules), -1000);
+
+        let ost_en = make_candidate("Space Battleship Yamato 2199 Original Soundtrack OST MP3", 30, 100);
+        assert_eq!(score_candidate(&ost_en, &rules), -1000);
+
+        let video_flac = make_candidate(
+            "【诸神字幕组】[宇宙战舰大和号2199][01-26合集][1080P][FLAC][简繁英日文字幕][BD-MKV]",
+            20,
+            100,
+        );
+        assert!(score_candidate(&video_flac, &rules) > 0);
     }
 }

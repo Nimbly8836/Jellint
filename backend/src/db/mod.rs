@@ -521,6 +521,37 @@ impl Database {
         Ok(())
     }
 
+    /// Marks open/failed/no_results requests for `media_id` as `downloading` after a manual grab
+    /// pushes a torrent to Transmission, and advances `media_items.status` if not yet available.
+    pub async fn mark_media_requests_downloading(
+        &self,
+        media_id: i64,
+        raw_title: &str,
+    ) -> AppResult<u64> {
+        let note = format!("已手动推送至 Transmission：{raw_title}");
+        let res = sqlx::query(
+            "UPDATE requests
+             SET status = 'downloading', note = ?, updated_at = datetime('now')
+             WHERE media_id = ?
+               AND status IN ('no_results', 'failed', 'searching', 'approved', 'pending', 'downloading')",
+        )
+        .bind(&note)
+        .bind(media_id)
+        .execute(&self.pool)
+        .await?;
+
+        let _ = sqlx::query(
+            "UPDATE media_items
+             SET status = 'downloading', updated_at = datetime('now')
+             WHERE id = ? AND status NOT IN ('available', 'partial')",
+        )
+        .bind(media_id)
+        .execute(&self.pool)
+        .await;
+
+        Ok(res.rows_affected())
+    }
+
     // -----------------------------------------------------------------------
     // Downloads & Unmatched Files
     // -----------------------------------------------------------------------
@@ -1007,5 +1038,39 @@ mod tests {
         assert_eq!(events[0].model, "gpt-6.2-sol");
         assert_eq!(events[0].total_tokens, 770);
         assert_eq!(db.clear_llm_usage_logs().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_grab_transitions_no_results_request_to_downloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&dir.path().join("grab.db")).await.unwrap();
+        let media = db
+            .upsert_media(157583, "tv", "宇宙战舰大和号2205", None, Some(2024), None, None, None, true)
+            .await
+            .unwrap();
+        let req = db
+            .create_request(media.id, "admin", "all", Some("searching"))
+            .await
+            .unwrap();
+        db.update_request_status(req.id, "no_results", Some("未搜到任何种子"))
+            .await
+            .unwrap();
+
+        let updated = db
+            .mark_media_requests_downloading(media.id, "[LowPower-Raws] Yamato 2205 BD 1080P")
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let after_req = db.get_request(req.id).await.unwrap().unwrap();
+        assert_eq!(after_req.status, "downloading");
+        assert!(after_req
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("[LowPower-Raws] Yamato 2205 BD 1080P"));
+
+        let after_media = db.get_media(media.id).await.unwrap().unwrap();
+        assert_eq!(after_media.status, "downloading");
     }
 }

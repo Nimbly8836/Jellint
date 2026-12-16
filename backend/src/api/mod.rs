@@ -6369,6 +6369,13 @@ async fn grab_release(
         )
         .await?;
 
+    if let Some(mid) = input.media_id {
+        let _ = state
+            .db
+            .mark_media_requests_downloading(mid, &input.raw_title)
+            .await;
+    }
+
     if let Some(jid) = job_id {
         let _ = state
             .db

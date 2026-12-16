@@ -217,6 +217,9 @@ export function DownloadsPage() {
       setGrabMessage({ ok: true, text: `已推送至 Transmission：${candidate.title}` })
       queryClient.invalidateQueries({ queryKey: ["downloads"] })
       queryClient.invalidateQueries({ queryKey: ["requests"] })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["tmdb-series"] })
+      queryClient.invalidateQueries({ queryKey: ["tmdb-collection"] })
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
     },
     onError: (err) => {
