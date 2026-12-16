@@ -215,6 +215,7 @@ export function SettingsPage() {
 
   const [form, setForm] = useState<AppSettings | null>(null)
   const [savedSnapshot, setSavedSnapshot] = useState<string>("")
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
   const [idxName, setIdxName] = useState("")
@@ -382,6 +383,14 @@ export function SettingsPage() {
                 有未保存修改
               </Badge>
             )}
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-border/75 bg-card/75 px-3 py-1.5 text-xs font-medium text-muted-foreground backdrop-blur-sm transition-colors hover:text-foreground">
+              <SlidersHorizontal className="size-3.5" />
+              <span>高级配置</span>
+              <Switch
+                checked={showAdvanced}
+                onCheckedChange={setShowAdvanced}
+              />
+            </label>
             <Button
               size="sm"
               variant="outline"
@@ -500,6 +509,7 @@ export function SettingsPage() {
                 </div>
               </div>
 
+              {showAdvanced ? (
               <div className="grid gap-3 md:grid-cols-2">
                 <div className="rounded-xl border border-border/70 bg-background/45 p-4">
                   <Field orientation="horizontal">
@@ -601,6 +611,18 @@ export function SettingsPage() {
                   </Field>
                 </div>
               </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  已按默认约定自动开启：同步 Jellyfin、重搜无种请求、清理重复编号字幕、抓取缺失中字与 LLM 兜底（自动批量整理保持关闭防误动）。
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced(true)}
+                    className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
+                  >
+                    展开单项开关
+                  </button>
+                </p>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
@@ -627,6 +649,7 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                {showAdvanced && (
                 <Field>
                   <FieldLabel htmlFor="tmdb-lang">语言</FieldLabel>
                   <Input
@@ -640,6 +663,7 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                )}
               </FieldGroup>
             </CardContent>
             <CardFooter>
@@ -688,6 +712,8 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                {showAdvanced && (
+                <>
                 <Field>
                   <FieldLabel htmlFor="jf-prefix">Jellyfin 路径前缀（容器内）</FieldLabel>
                   <Input
@@ -735,6 +761,8 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                </>
+                )}
               </FieldGroup>
             </CardContent>
             <CardFooter>
@@ -843,8 +871,8 @@ export function SettingsPage() {
                 description="配置下载器连接与 Docker / 远程挂载路径映射，完成后自动硬链接入库，死种自动清理重搜。"
               />
             </CardHeader>
-            <CardContent>
-              <div className="grid gap-4 md:grid-cols-2">
+            <CardContent className="flex flex-col gap-4">
+              <div className={cn("grid gap-4", showAdvanced ? "md:grid-cols-2" : "md:grid-cols-3")}>
                 <Field>
                   <FieldLabel htmlFor="tr-url">RPC 地址</FieldLabel>
                   <Input
@@ -857,26 +885,6 @@ export function SettingsPage() {
                       })
                     }
                   />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="tr-dir">默认下载目录（Transmission 容器内路径）</FieldLabel>
-                  <Input
-                    id="tr-dir"
-                    placeholder="/downloads/complete/jellint"
-                    value={form.transmission.download_dir}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: {
-                          ...form.transmission,
-                          download_dir: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                  <FieldDescription>
-                    填写 Transmission 视角下的保存目录（如 Docker 容器内的 /downloads/complete/jellint）。
-                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="tr-user">用户名（可选）</FieldLabel>
@@ -904,6 +912,28 @@ export function SettingsPage() {
                       })
                     }
                   />
+                </Field>
+                {showAdvanced && (
+                <>
+                <Field>
+                  <FieldLabel htmlFor="tr-dir">默认下载目录（Transmission 容器内路径）</FieldLabel>
+                  <Input
+                    id="tr-dir"
+                    placeholder="/downloads/complete/jellint"
+                    value={form.transmission.download_dir}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          download_dir: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    填写 Transmission 视角下的保存目录（如 Docker 容器内的 /downloads/complete/jellint）。
+                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="tr-remote-prefix">Transmission 路径前缀（容器内）</FieldLabel>
@@ -942,7 +972,21 @@ export function SettingsPage() {
                     用于把 Transmission 报告的下载目录映射为本机挂载路径，完成后自动硬链接或复制入库。
                   </FieldDescription>
                 </Field>
+                </>
+                )}
               </div>
+              {!showAdvanced && (
+                <p className="text-xs text-muted-foreground">
+                  下载目录与容器路径映射已按当前配置生效（{form.transmission.download_dir || "默认目录"}）。
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced(true)}
+                    className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
+                  >
+                    修改路径映射
+                  </button>
+                </p>
+              )}
             </CardContent>
             <CardFooter>
               <Button
@@ -1067,15 +1111,18 @@ export function SettingsPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="organizer" className="mt-0 grid gap-4 lg:grid-cols-2">
+        <TabsContent
+          value="organizer"
+          className={cn("mt-0 grid gap-4", showAdvanced && "lg:grid-cols-2")}
+        >
           <Card>
             <CardHeader>
-              <CardTitle>媒体库目录与硬链接整理</CardTitle>
+              <CardTitle>媒体库目录</CardTitle>
               <CardDescription>
-                默认文件夹带 [tmdbid-xxx]，视频与字幕文件名保持干净，无需 NFO 即可被 Jellyfin/Emby 精准刮削。
+                默认启用硬链接整理并按 Jellyfin 推荐命名（[tmdbid-xxx] / Season01）归档，不占双倍空间。
               </CardDescription>
             </CardHeader>
-            <CardContent>
+            <CardContent className="flex flex-col gap-4">
               <FieldGroup>
                 <Field>
                   <FieldLabel htmlFor="dir-movies">电影目录</FieldLabel>
@@ -1116,6 +1163,7 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                {showAdvanced && (
                 <Field orientation="horizontal">
                   <FieldLabel htmlFor="opt-hardlink">优先使用硬链接（不占双倍空间且不影响保种）</FieldLabel>
                   <Switch
@@ -1129,10 +1177,24 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                )}
               </FieldGroup>
+              {!showAdvanced && (
+                <p className="text-xs text-muted-foreground">
+                  已启用默认约定：硬链接优先 + 标准 Jellyfin 目录/集号命名模板。
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced(true)}
+                    className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
+                  >
+                    自定义命名模板
+                  </button>
+                </p>
+              )}
             </CardContent>
           </Card>
 
+          {showAdvanced && (
           <Card>
             <CardHeader>
               <CardTitle>自定义命名模板</CardTitle>
@@ -1298,9 +1360,14 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
+          )}
         </TabsContent>
 
-        <TabsContent value="subtitles" className="mt-0 grid gap-4 md:grid-cols-2">
+        <TabsContent
+          value="subtitles"
+          className={cn("mt-0 grid gap-4", showAdvanced && "md:grid-cols-2")}
+        >
+          {showAdvanced && (
           <Card>
             <CardHeader>
               <CardTitle>内置字幕源（替代 Bazarr）</CardTitle>
@@ -1454,6 +1521,7 @@ export function SettingsPage() {
               </FieldGroup>
             </CardContent>
           </Card>
+          )}
 
           <Card>
             <CardHeader>
@@ -1725,6 +1793,8 @@ export function SettingsPage() {
                     </p>
                   )}
                 </div>
+                {showAdvanced ? (
+                <>
                 <Field orientation="horizontal">
                   <FieldLabel htmlFor="llm-bilingual">输出 1080p 双语样式化 ASS</FieldLabel>
                   <Switch
@@ -1870,6 +1940,19 @@ export function SettingsPage() {
                     </FieldDescription>
                   </Field>
                 </div>
+                </>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    已启用内置字幕约定：自动搜索多平台中字 + Kitsunekko 日语源、离线时间轴验轴纠偏、保留繁体不转换、双语样式 ASS 输出与 429 自动熔断保护。
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvanced(true)}
+                      className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
+                    >
+                      展开字幕源与阈值微调
+                    </button>
+                  </p>
+                )}
               </FieldGroup>
             </CardContent>
             <CardFooter className="flex flex-wrap gap-2">
@@ -2009,8 +2092,8 @@ export function SettingsPage() {
             }
 
             return (
-              <div className="grid gap-5 lg:grid-cols-12">
-                <Card className="lg:col-span-7">
+              <div className={cn("grid gap-5", showAdvanced && "lg:grid-cols-12")}>
+                <Card className={cn(showAdvanced && "lg:col-span-7")}>
                   <CardHeader>
                     <BentoCardHeader
                       icon={Monitor}
@@ -2029,7 +2112,12 @@ export function SettingsPage() {
                       <span className="text-xs font-medium text-muted-foreground">
                         快捷方案（点击即切换）
                       </span>
-                      <div className="grid gap-2.5 sm:grid-cols-2">
+                      <div
+                        className={cn(
+                          "grid gap-2.5 sm:grid-cols-2",
+                          !showAdvanced && "lg:grid-cols-3"
+                        )}
+                      >
                         {QUALITY_PRESETS.map((preset) => {
                           const isSelected =
                             sameResolutionList(
@@ -2070,6 +2158,7 @@ export function SettingsPage() {
                       </div>
                     </div>
 
+                    {showAdvanced ? (
                     <div className="flex flex-col gap-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-muted-foreground">
@@ -2081,9 +2170,22 @@ export function SettingsPage() {
                       </div>
                       {renderPriorityEditor("resolution_priority")}
                     </div>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        已按默认约定启用：同清晰度优先 HDR/DV、最低做种 ≥1（死种自动回落下一档）、允许老片无标分辨率保底。
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvanced(true)}
+                          className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
+                        >
+                          自定义排序与日漫单独设置
+                        </button>
+                      </p>
+                    )}
                   </CardContent>
                 </Card>
 
+                {showAdvanced && (
                 <div className="flex flex-col gap-5 lg:col-span-5">
                   <Card>
                     <CardHeader>
@@ -2198,6 +2300,7 @@ export function SettingsPage() {
                     </CardContent>
                   </Card>
                 </div>
+                )}
               </div>
             )
           })()}
