@@ -453,22 +453,9 @@ pub fn extract_best_subtitle(
 
     // XZ magic header: FD 37 7A 58 5A 00 (used by TsukiHime & AnimeTosho attachments)
     if raw.len() >= 6 && &raw[..6] == b"\xfd7zXZ\x00" {
-        if let Ok(mut child) = Command::new("xz")
-            .args(["-dc"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(raw);
-            }
-            if let Ok(out) = child.wait_with_output() {
-                if out.status.success() && !out.stdout.is_empty() {
-                    let ext = sniff_subtitle_ext(&out.stdout, fallback_filename);
-                    return Ok((ext.to_string(), out.stdout));
-                }
-            }
+        if let Some(decompressed) = run_piped_command("xz", &["-dc"], raw) {
+            let ext = sniff_subtitle_ext(&decompressed, fallback_filename);
+            return Ok((ext.to_string(), decompressed));
         }
         return extract_external_archive(raw, "xz", preferred_episode);
     }
@@ -633,34 +620,21 @@ pub fn extract_all_subtitles(
         return extract_all_from_external_archive(raw, "gz", prefer_english);
     }
     if raw.len() >= 6 && &raw[..6] == b"\xfd7zXZ\x00" {
-        if let Ok(mut child) = Command::new("xz")
-            .args(["-dc"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(raw);
-            }
-            if let Ok(out) = child.wait_with_output() {
-                if out.status.success() && !out.stdout.is_empty() {
-                    let ext = sniff_subtitle_ext(&out.stdout, fallback_filename);
-                    let score = score_subtitle_entry_with_lang(
-                        fallback_filename,
-                        None,
-                        prefer_english,
-                    )
-                    .map(|(s, _)| s)
-                    .unwrap_or(10);
-                    return Ok(vec![ExtractedSubtitleFile {
-                        filename: fallback_filename.to_string(),
-                        ext: ext.to_string(),
-                        bytes: out.stdout,
-                        score,
-                    }]);
-                }
-            }
+        if let Some(decompressed) = run_piped_command("xz", &["-dc"], raw) {
+            let ext = sniff_subtitle_ext(&decompressed, fallback_filename);
+            let score = score_subtitle_entry_with_lang(
+                fallback_filename,
+                None,
+                prefer_english,
+            )
+            .map(|(s, _)| s)
+            .unwrap_or(10);
+            return Ok(vec![ExtractedSubtitleFile {
+                filename: fallback_filename.to_string(),
+                ext: ext.to_string(),
+                bytes: decompressed,
+                score,
+            }]);
         }
         return extract_all_from_external_archive(raw, "xz", prefer_english);
     }
@@ -898,27 +872,38 @@ fn sniff_subtitle_ext(raw: &[u8], fallback_filename: &str) -> &'static str {
     }
 }
 
+/// Runs a stdin->stdout filter command (`xz -dc`, `opencc`, etc.) without risking the classic
+/// 64KB Unix pipe deadlock when stdout fills before stdin finishes writing.
+fn run_piped_command(program: &str, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let owned_input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&owned_input);
+    });
+    let out = child.wait_with_output().ok();
+    let _ = writer.join();
+    let out = out?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
 /// Converts Traditional Chinese subtitle bytes into Simplified Chinese via local `opencc`
 /// (`tw2sp.json` -> fallback `t2s.json`). Returns `None` if `opencc` is unavailable or fails.
 pub fn convert_trad_to_simp_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     let text = crate::engine::ass_cleaner::decode_subtitle_bytes(raw);
     for cfg in ["tw2sp.json", "t2s.json"] {
-        let Ok(mut child) = Command::new("opencc")
-            .args(["-c", cfg])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return None;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        if let Ok(out) = child.wait_with_output() {
-            if out.status.success() && !out.stdout.is_empty() {
-                return Some(out.stdout);
-            }
+        if let Some(out) = run_piped_command("opencc", &["-c", cfg], text.as_bytes()) {
+            return Some(out);
         }
     }
     None
@@ -3087,8 +3072,23 @@ fn score_kitsunekko_folder(folder_name: &str, queries: &[String], season: Option
 }
 
 fn percent_encode_kitsunekko_path(rel_path: &str) -> String {
-    let mut out = String::with_capacity(rel_path.len() + 32);
-    for b in rel_path.bytes() {
+    let bytes = rel_path.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Preserve already percent-encoded sequences like `%3F` in Kitsunekko hrefs (avoid `%253F` 404!)
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
         match b {
             b'A'..=b'Z'
             | b'a'..=b'z'
@@ -3103,6 +3103,7 @@ fn percent_encode_kitsunekko_path(rel_path: &str) -> String {
                 let _ = write!(&mut out, "%{b:02X}");
             }
         }
+        i += 1;
     }
     out
 }
@@ -4532,5 +4533,24 @@ mod tests {
         let file_html = r#"<a href="subtitles/japanese/Durarara!!x2 Ten/[Kamigami] Durarara!! X2 - 13 [BD 1080p x265 Ma10p FLAC].jpn.ass">x</a>"#;
         let files = parse_kitsunekko_folder_files(file_html);
         assert_eq!(files.len(), 1);
+
+        // Preserve existing `%3F` in Kitsunekko paths (do not double-encode into `%253F`)
+        assert_eq!(
+            percent_encode_kitsunekko_path(
+                "subtitles/japanese/Kore wa Zombie Desu ka%3F/Kore wa Zombie Desu ka (01-12) (Webrip).zip"
+            ),
+            "subtitles/japanese/Kore%20wa%20Zombie%20Desu%20ka%3F/Kore%20wa%20Zombie%20Desu%20ka%20%2801-12%29%20%28Webrip%29.zip"
+        );
+
+        // Regression test: decompress >128KB payload through `xz -dc` without 64KB pipe deadlock
+        if let Some(compressed) = run_piped_command(
+            "xz",
+            &["-c"],
+            &"[Script Info]\nTitle: Large\n".repeat(8_000).into_bytes(),
+        ) {
+            let extracted = extract_all_subtitles(&compressed, "large.ass.xz", true).unwrap();
+            assert_eq!(extracted.len(), 1);
+            assert!(extracted[0].bytes.len() > 150_000);
+        }
     }
 }
