@@ -242,7 +242,16 @@ fn re_season_dir_number() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)(?:season\s*|s|第)(\d{1,2})(?:季)?").unwrap())
 }
 
-/// Infers season number from a parent directory name like `Season 02`, `Season02`, `S02`, `第2季`.
+fn re_anime_season_marker() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:[×x]\s*([2-9])(?:\b|[\s._\-\[\(])|\b([2-9])(?:nd|rd|th)\s+season\b)")
+            .unwrap()
+    })
+}
+
+/// Infers season number from a parent directory name like `Season 02`, `Season02`, `S02`, `第2季`,
+/// or anime sequel folders like `[VCB-Studio] Durarara!!×2 Ten [Ma10p_1080p]`.
 pub fn infer_season_from_path(path: &Path) -> Option<i64> {
     let mut cur = path.parent();
     for _ in 0..2 {
@@ -251,6 +260,13 @@ pub fn infer_season_from_path(path: &Path) -> Option<i64> {
             if let Some(caps) = re_season_dir_number().captures(name) {
                 if let Ok(num) = caps[1].parse::<i64>() {
                     return Some(num);
+                }
+            }
+            if let Some(caps) = re_anime_season_marker().captures(name) {
+                if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                    if let Ok(num) = m.as_str().parse::<i64>() {
+                        return Some(num);
+                    }
                 }
             }
             if name.eq_ignore_ascii_case("specials") {
@@ -619,5 +635,17 @@ mod tests {
         assert!(!is_sample_or_extra(Path::new(
             "Season 1/Spy Kyoushitsu S01E01.mp4"
         )));
+        assert_eq!(
+            infer_season_from_path(Path::new(
+                "/mnt/NAS/media/Anime/Durarara(2010)[tmdbid-42410]/[VCB-Studio] Durarara!!×2 Ten [Ma10p_1080p]/13.mkv"
+            )),
+            Some(2)
+        );
+        assert_eq!(
+            infer_season_from_path(Path::new(
+                "/mnt/NAS/media/Anime/Show/[VCB-Studio] Show [Ma10p_1080p][x265_flac]/01.mkv"
+            )),
+            None
+        );
     }
 }

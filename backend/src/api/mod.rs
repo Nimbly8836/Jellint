@@ -61,13 +61,13 @@ use crate::providers::downloader::{AddTorrentRequest, AddedTorrent, DownloadClie
 use crate::providers::jellyfin::{JellyfinClient, JellyfinLibrary};
 use crate::providers::rss::fetch_rss;
 use crate::providers::subtitle::{
-    convert_trad_to_simp_bytes, extract_all_subtitles, extract_best_subtitle,
-    extract_embedded_text_cues_with_pid, load_cached_cues, normalize_lang_tag,
-    parse_episode_key_from_filename, save_cached_cues, score_title_relevance, subtitle_cache_path,
-    canonical_subtitle_rejection_key, AnimeToshoProvider, ExtractedSubtitleFile,
-    OpenAiSubtitleTranslator, OpenSubtitlesProvider, OpenSubtitlesPublicProvider, R3SubProvider,
-    SubDlProvider, SubtitleCandidate, SubtitleProvider, SubtitleSearchQuery, TsukiHimeProvider,
-    XunleiProvider,
+    canonical_subtitle_rejection_key, convert_trad_to_simp_bytes, extract_all_subtitles,
+    extract_best_subtitle, extract_embedded_text_cues_with_pid, extract_sub_series_title_from_path,
+    load_cached_cues, normalize_lang_tag, parse_episode_key_from_filename, save_cached_cues,
+    score_title_relevance, subtitle_cache_path, AnimeToshoProvider, ExtractedSubtitleFile,
+    KitsunekkoProvider, OpenAiSubtitleTranslator, OpenSubtitlesProvider,
+    OpenSubtitlesPublicProvider, R3SubProvider, SubDlProvider, SubtitleCandidate,
+    SubtitleProvider, SubtitleSearchQuery, TsukiHimeProvider, XunleiProvider,
 };
 use crate::providers::tmdb::{
     TmdbClient, TmdbDetail, TmdbDiscoverFilter, TmdbMultilingualTitles, TmdbPersonFilmography,
@@ -5666,9 +5666,29 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
         && llm_guard::check_available(&settings.subtitles).is_ok()
     {
         if let Ok(all_media) = state.db.list_media().await {
+            // 24-hour no-source cooldown: skip titles that already failed LLM translation with
+            // "无法获取源字幕" within the last 24h so Autopilot stops spamming red failed jobs every hour.
+            let recent_no_source_titles: HashSet<String> = sqlx::query_scalar::<_, String>(
+                "SELECT title FROM activity_jobs
+                 WHERE kind = 'llm'
+                   AND status = 'failed'
+                   AND COALESCE(error, '') LIKE '%无法获取源字幕%'
+                   AND datetime(updated_at) >= datetime('now', '-24 hours')",
+            )
+            .fetch_all(state.db.pool())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
             let mut pool: Vec<MediaItem> = all_media
                 .into_iter()
-                .filter(|m| m.subtitle_status == "missing" && m.library_path.is_some())
+                .filter(|m| {
+                    m.subtitle_status == "missing"
+                        && m.library_path.is_some()
+                        && !recent_no_source_titles
+                            .contains(&format!("LLM 双语翻译：{}", m.title))
+                })
                 .collect();
             // Prefer embedded-text movies first, then regular movies, then missing-episode TV series
             pool.sort_by_key(|m| {
@@ -5688,7 +5708,7 @@ async fn execute_autopilot_cycle(state: AppState, job_id: Option<i64>) {
             if pool.len() > 1 {
                 let offset = state
                     .subtitle_autopilot_cursor
-                    .load(Ordering::Relaxed)
+                    .fetch_add(1, Ordering::Relaxed)
                     % pool.len();
                 pool.rotate_left(offset);
             }
@@ -10301,6 +10321,8 @@ async fn translate_subtitle_with_job(
 
         let handle = tokio::spawn(async move {
             let mut completed_eps = 0usize;
+            let mut skipped_eps = 0usize;
+            let mut last_skip_err: Option<String> = None;
             let mut total_cues = 0usize;
             for (ep_idx, ep) in missing_eps.into_iter().enumerate() {
                 if let Some(reason) = should_skip_media_live(&state_bg.db, media_bg.id).await {
@@ -10404,6 +10426,22 @@ async fn translate_subtitle_with_job(
                         return;
                     }
                     Err(err_msg) => {
+                        if err_msg.contains("无法获取源字幕") {
+                            skipped_eps += 1;
+                            last_skip_err = Some(err_msg.clone());
+                            if let Some(jid) = job_id {
+                                let _ = state_bg
+                                    .db
+                                    .update_job_step(
+                                        jid,
+                                        pct_base + pct_span,
+                                        &format!("{prefix}无可用源字幕，已跳过并继续下一集..."),
+                                        &format!("{prefix}⚠ 跳过无源分集：{err_msg}"),
+                                    )
+                                    .await;
+                            }
+                            continue;
+                        }
                         let msg = if completed_eps > 0 {
                             format!("已完成 {completed_eps}/{total_missing} 集；{err_msg}")
                         } else {
@@ -10426,17 +10464,27 @@ async fn translate_subtitle_with_job(
                 let _ = jf.refresh_library().await;
             }
             if let Some(jid) = job_id {
-                let _ = state_bg
-                    .db
-                    .finish_job(
-                        jid,
-                        "completed",
-                        Some(&format!(
-                            "整季 LLM 翻译完成：共 {completed_eps} 集 / {total_cues} 条对白"
-                        )),
-                        None,
-                    )
-                    .await;
+                if completed_eps == 0 && skipped_eps > 0 {
+                    let err_summary = last_skip_err.unwrap_or_else(|| {
+                        format!("全部 {skipped_eps} 集均未获取到可用源字幕")
+                    });
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "failed", None, Some(&err_summary))
+                        .await;
+                } else {
+                    let summary = if skipped_eps > 0 {
+                        format!(
+                            "整季 LLM 翻译完成：成功 {completed_eps} 集 / {total_cues} 条对白，跳过无源 {skipped_eps} 集"
+                        )
+                    } else {
+                        format!("整季 LLM 翻译完成：共 {completed_eps} 集 / {total_cues} 条对白")
+                    };
+                    let _ = state_bg
+                        .db
+                        .finish_job(jid, "completed", Some(&summary), None)
+                        .await;
+                }
                 state_bg.jobs.unregister(jid);
             }
         });
@@ -10668,13 +10716,22 @@ async fn fetch_online_english_cues(
         .as_ref()
         .and_then(|m| m.imdb_id.clone())
         .or(resolve_imdb_id(state, settings, &media.media_type, media.tmdb_id).await);
-    // Explicitly promote TMDB English title to primary for English subtitle search!
-    let (search_title, alt_titles) = build_multilingual_query_titles(
+    // Explicitly promote TMDB English title to primary for English subtitle search,
+    // and include any sub-series/arc title from filename or release folder
+    // (e.g. `Kamen Rider Zeztz`, `Durarara!!×2 Ten`).
+    let (search_title, mut alt_titles) = build_multilingual_query_titles(
         &raw_search_title,
         &[media.title.as_str()],
         multi_titles.as_ref(),
         "en",
     );
+    for sub_title in extract_sub_series_title_from_path(video_path) {
+        if !sub_title.eq_ignore_ascii_case(&search_title)
+            && !alt_titles.iter().any(|t| t.eq_ignore_ascii_case(&sub_title))
+        {
+            alt_titles.push(sub_title);
+        }
+    }
 
     let query = SubtitleSearchQuery {
         tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
@@ -10696,18 +10753,26 @@ async fn fetch_online_english_cues(
     let tsukihime = TsukiHimeProvider::new(state.http.clone());
     let xunlei = XunleiProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
+    let kitsunekko = KitsunekkoProvider::new(state.http.clone());
 
-    let (r1, r1b, r2, r3, r3b, r4) = tokio::join!(
+    let (r1, r1b, r2, r3, r3b, r4, r5) = tokio::join!(
         opensub.search(&query),
         opensub_pub.search(&query),
         subdl.search(&query),
         tsukihime.search(&query),
         xunlei.search(&query),
-        tosho.search(&query)
+        tosho.search(&query),
+        async {
+            if media.is_anime {
+                kitsunekko.search(&query).await
+            } else {
+                Ok(vec![])
+            }
+        }
     );
 
     let mut candidates = Vec::new();
-    for r in [r1, r1b, r2, r3, r3b, r4].into_iter().flatten() {
+    for r in [r1, r1b, r2, r3, r3b, r4, r5].into_iter().flatten() {
         candidates.extend(r);
     }
     candidates.sort_by(|a, b| b.score.cmp(&a.score));
@@ -10780,6 +10845,7 @@ async fn fetch_online_english_cues(
             "tsukihime" => tsukihime.download(&cand).await,
             "xunlei" => xunlei.download(&cand).await,
             "animetosho" => tosho.download(&cand).await,
+            "kitsunekko" => kitsunekko.download(&cand).await,
             _ => continue,
         };
         let raw_bytes = match dl_bytes {
@@ -11088,6 +11154,7 @@ fn video_has_embedded_chinese_sub(video_path: &std::path::Path) -> bool {
             "quiet",
             "-print_format",
             "json",
+            "-show_format",
             "-show_streams",
             "-select_streams",
             "s",
@@ -11097,32 +11164,78 @@ fn video_has_embedded_chinese_sub(video_path: &std::path::Path) -> bool {
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
-        .and_then(|v| v.get("streams").and_then(|s| s.as_array()).cloned())
-        .map(|streams| {
-            streams.iter().any(|st| {
-                let tags = st.get("tags");
-                let lang = tags
-                    .and_then(|t| t.get("language"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                let title = tags
-                    .and_then(|t| t.get("title"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                matches!(lang.as_str(), "chi" | "zho" | "zh" | "chs" | "cht" | "cmn")
-                    || lang.starts_with("zh-")
-                    || lang.starts_with("zh_")
-                    || title.contains("chinese")
-                    || title.contains("chs")
-                    || title.contains("cht")
-                    || title.contains("简")
-                    || title.contains("繁")
-                    || title.contains("中文")
-                    || title.contains("国语")
-                    || title.contains("國語")
-            })
+        .map(|v| {
+            // 1. Check embedded Chinese subtitle streams (ASS/SRT/PGS/VobSub)
+            let has_zh_stream = v
+                .get("streams")
+                .and_then(|s| s.as_array())
+                .map(|streams| {
+                    streams.iter().any(|st| {
+                        let tags = st.get("tags");
+                        let lang = tags
+                            .and_then(|t| t.get("language"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        let title = tags
+                            .and_then(|t| t.get("title"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        matches!(lang.as_str(), "chi" | "zho" | "zh" | "chs" | "cht" | "cmn")
+                            || lang.starts_with("zh-")
+                            || lang.starts_with("zh_")
+                            || title.contains("chinese")
+                            || title.contains("chs")
+                            || title.contains("cht")
+                            || title.contains("简")
+                            || title.contains("繁")
+                            || title.contains("中文")
+                            || title.contains("国语")
+                            || title.contains("國語")
+                    })
+                })
+                .unwrap_or(false);
+            if has_zh_stream {
+                return true;
+            }
+            // 2. For MP4 files, check container format.tags for Chinese hardcoded-sub release watermarks
+            // (e.g. `[哔嘀影视-bdys.me]`, `YYeTs`, `zimuzu`, `dytt`, `ddrk`)
+            if ext == "mp4" {
+                if let Some(tags) = v
+                    .get("format")
+                    .and_then(|f| f.get("tags"))
+                    .and_then(|t| t.as_object())
+                {
+                    let combined = tags
+                        .values()
+                        .filter_map(|val| val.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    if [
+                        "bdys.me",
+                        "哔嘀影视",
+                        "人人影视",
+                        "yyets",
+                        "zimuzu",
+                        "电影天堂",
+                        "dytt",
+                        "低端影视",
+                        "ddrk",
+                        "字幕组",
+                        "中英双字",
+                        "中文字幕",
+                        "硬字幕",
+                    ]
+                    .iter()
+                    .any(|marker| combined.contains(marker))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
         })
         .unwrap_or(false);
 

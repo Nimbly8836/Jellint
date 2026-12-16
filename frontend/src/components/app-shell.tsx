@@ -116,9 +116,19 @@ export function AppShell() {
   }
 
   return (
-    <div className="flex min-h-dvh flex-col overflow-x-clip bg-background text-foreground md:flex-row">
-      {/* Desktop Sticky Navigation Sidebar */}
-      <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground md:flex">
+    <div className="relative flex min-h-dvh flex-col overflow-x-clip bg-background text-foreground md:flex-row">
+      {/* Full-bleed unified atmospheric glow flowing behind both floating sidebar & content */}
+      <div
+        aria-hidden="true"
+        className="jellint-atmosphere pointer-events-none fixed inset-x-0 top-0 h-64 opacity-95"
+      />
+      <div
+        aria-hidden="true"
+        className="jellint-starfield pointer-events-none fixed inset-x-0 top-0 h-52 opacity-65"
+      />
+
+      {/* Desktop Floating Glass Sidebar */}
+      <aside className="sticky top-3 my-3 ml-3 z-20 hidden h-[calc(100dvh-1.5rem)] w-60 shrink-0 flex-col overflow-hidden rounded-2xl border border-sidebar-border/80 bg-sidebar/78 text-sidebar-foreground shadow-lg backdrop-blur-xl md:flex">
         {/* Brand Row */}
         <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-3">
           <button
@@ -186,22 +196,37 @@ export function AppShell() {
                   end={end}
                   className={({ isActive }) =>
                     cn(
-                      "flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[13px] font-medium transition-colors",
+                      "relative flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[13px] font-medium transition-colors",
                       isActive
-                        ? "bg-primary/14 text-primary ring-1 ring-primary/20"
+                        ? "bg-primary/14 text-foreground ring-1 ring-primary/35 shadow-2xs"
                         : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
                     )
                   }
                 >
-                  <span className="flex items-center gap-2.5 truncate">
-                    <Icon className="size-4 shrink-0" />
-                    <span className="truncate">{label}</span>
-                  </span>
-                  {badgeCount && badgeCount > 0 ? (
-                    <span className="rounded-full bg-primary/18 px-1.5 py-0.5 text-[10px] font-semibold text-primary tabular-nums">
-                      {badgeCount}
-                    </span>
-                  ) : null}
+                  {({ isActive }) => (
+                    <>
+                      {isActive && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-1 top-1/2 h-4 w-0.5 -translate-y-1/2 rounded-full bg-primary"
+                        />
+                      )}
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Icon
+                          className={cn(
+                            "size-4 shrink-0",
+                            isActive ? "text-primary" : undefined
+                          )}
+                        />
+                        <span className="truncate">{label}</span>
+                      </span>
+                      {badgeCount && badgeCount > 0 ? (
+                        <span className="rounded-full bg-primary/18 px-1.5 py-0.5 text-[10px] font-semibold text-primary tabular-nums">
+                          {badgeCount}
+                        </span>
+                      ) : null}
+                    </>
+                  )}
                 </NavLink>
               )
             })}
@@ -534,19 +559,11 @@ export function AppShell() {
         </div>
       </header>
 
-      {/* Main Content Area with subtle top atmospheric glow */}
-      <main className="relative flex min-w-0 flex-1 flex-col">
-        <div
-          aria-hidden="true"
-          className="jellint-atmosphere pointer-events-none absolute inset-x-0 top-0 h-56 opacity-90"
-        />
-        <div
-          aria-hidden="true"
-          className="jellint-starfield pointer-events-none absolute inset-x-0 top-0 h-44 opacity-65"
-        />
+      {/* Main Content Area floating over unified full-bleed atmosphere */}
+      <main className="relative z-10 flex min-w-0 flex-1 flex-col">
         <div
           key={location.pathname}
-          className="jellint-fade-up relative mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 p-4 pb-24 md:gap-6 md:px-7 md:py-6 md:pb-8"
+          className="jellint-fade-up relative mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 p-4 pb-24 md:gap-5 md:px-6 md:py-5 md:pb-8"
         >
           <Outlet />
         </div>

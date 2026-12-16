@@ -791,17 +791,92 @@ pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>)
         }
     }
 
-    // Infer season from parent folder in archive path (e.g. `Season 1/02.srt` or `S02/E01.ass`)
+    // Try delimiter-bounded episode number right before a release/quality token
+    // (e.g. `[Johnny-subs]_Kamen_Rider_Kiva_37_BDrip_[...].mkv`, `[I.S.S.] Kamen Rider Zeztz 45 FHD.mp4`)
+    if episode.is_none() {
+        static RE_PRE_TAG_NUM: OnceLock<Regex> = OnceLock::new();
+        let re = RE_PRE_TAG_NUM.get_or_init(|| {
+            Regex::new(r"(?i)[\s.\-](\d{2,3})[\s.\-](?:bdrip|bd|webdl|web[\-.]?dl|webrip|hdtv|dvdrip|bluray|fhd|hd|1080p|720p|2160p|x264|x265|hevc|avc|ma10p|10bit)\b")
+                .unwrap()
+        });
+        if let Some(caps) = re.captures(&clean_base) {
+            let n: Option<i32> = caps[1].parse().ok();
+            if matches!(n, Some(v) if (1..=999).contains(&v) && !matches!(v, 264 | 265 | 480 | 720))
+            {
+                episode = n;
+            }
+        }
+    }
+
+    // Infer season from parent folder in archive path (e.g. `Season 1/02.srt` or `S02/E01.ass` or `Durarara!!×2 Ten/13.mkv`)
     if season.is_none() && normalized_path.contains('/') {
         let parent = normalized_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let re = RE_SEASON_DIR
             .get_or_init(|| Regex::new(r"(?i)(?:season|s)[\s._-]*(\d{1,2})(?:[^0-9]|$)").unwrap());
         if let Some(caps) = re.captures(parent) {
             season = caps[1].parse().ok();
+        } else {
+            static RE_ANIME_X_SEASON: OnceLock<Regex> = OnceLock::new();
+            let rx = RE_ANIME_X_SEASON
+                .get_or_init(|| Regex::new(r"(?i)[×x]\s*([2-9])(?:\b|[\s._\-\[\(])").unwrap());
+            if let Some(caps) = rx.captures(parent) {
+                season = caps[1].parse().ok();
+            }
         }
     }
 
     (season, episode)
+}
+
+/// Extracts a sub-series / arc title from a video file path or its immediate release folder when
+/// the file belongs to a long-running franchise or named sequel pack
+/// (e.g. `[MagicStar] Kamen Rider Zeztz EP42 [WEBDL].mkv` -> `Kamen Rider Zeztz`,
+/// `[VCB-Studio] Durarara!!×2 Ten [Ma10p_1080p]/13.mkv` -> `Durarara!!×2 Ten`).
+pub fn extract_sub_series_title_from_path(video_path: &Path) -> Vec<String> {
+    static RE_BRACKETS: OnceLock<Regex> = OnceLock::new();
+    static RE_EP_TAIL: OnceLock<Regex> = OnceLock::new();
+    let re_brackets = RE_BRACKETS
+        .get_or_init(|| Regex::new(r"[\[【\(][^\]】\)]*[\]】\)]").unwrap());
+    let re_ep_tail = RE_EP_TAIL.get_or_init(|| {
+        Regex::new(r"(?i)(?:[\s._\-]+(?:s\d{1,2}\s*e\d{1,4}|ep?\s*\d{1,4}|#\d{1,3}|\d{2,3}\s*(?:fhd|hd|bdrip|webdl|hdtv|1080p|720p)|-\s*\d{1,3}).*)$")
+            .unwrap()
+    });
+
+    let mut out = Vec::new();
+    let mut push_clean = |raw: &str| {
+        let no_brackets = re_brackets.replace_all(raw, " ");
+        let replaced = no_brackets.replace('_', " ");
+        let trimmed = re_ep_tail.replace(&replaced, "");
+        let collapsed = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cleaned = collapsed.trim_matches(|c: char| "-._ ".contains(c));
+        // Ignore generic folder names like "Season 1", "S02", or pure episode numbers
+        let lower = cleaned.to_lowercase();
+        let is_generic = cleaned.len() < 4
+            || cleaned.chars().all(|c| c.is_ascii_digit() || c == '.')
+            || lower.starts_with("season")
+            || (lower.starts_with('s')
+                && lower[1..].chars().all(|c| c.is_ascii_digit() || c == ' '))
+            || lower == "specials"
+            || lower == "extras";
+        if !is_generic && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(cleaned)) {
+            out.push(cleaned.to_string());
+        }
+    };
+
+    if let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) {
+        push_clean(stem);
+    }
+    if let Some(parent_name) = video_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        push_clean(parent_name);
+    }
+    out
 }
 
 fn sniff_subtitle_ext(raw: &[u8], fallback_filename: &str) -> &'static str {
@@ -2939,6 +3014,313 @@ struct FfprobeStream {
     tags: std::collections::HashMap<String, String>,
 }
 
+// ---------------------------------------------------------------------------
+// Kitsunekko.net — zero-config public Japanese anime subtitle archive
+// (used as clean Japanese source track for LLM bilingual Chinese translation)
+// ---------------------------------------------------------------------------
+
+pub struct KitsunekkoProvider {
+    http: Client,
+}
+
+struct KitsunekkoIndexCache {
+    fetched_at: std::time::Instant,
+    /// Pairs of `(folder_display_name, href_query_path)` e.g. `("Durarara!!x2 Ten", "/dirlist.php?dir=subtitles%2Fjapanese%2FDurarara%21%21x2+Ten%2F")`
+    entries: Vec<(String, String)>,
+}
+
+fn kitsunekko_index_cache() -> &'static tokio::sync::RwLock<Option<KitsunekkoIndexCache>> {
+    static CACHE: OnceLock<tokio::sync::RwLock<Option<KitsunekkoIndexCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+fn normalize_kitsunekko_key(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '×' => 'x',
+            '！' => '!',
+            '？' => '?',
+            other => other,
+        })
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn score_kitsunekko_folder(folder_name: &str, queries: &[String], season: Option<i32>) -> i32 {
+    let nf = normalize_kitsunekko_key(folder_name);
+    if nf.is_empty() {
+        return 0;
+    }
+    let mut best = 0i32;
+    for q in queries {
+        let nq = normalize_kitsunekko_key(q);
+        if nq.len() < 3 {
+            continue;
+        }
+        if nf == nq {
+            // More specific sub-series match (e.g. `Durarara!!x2 Ten`) beats generic base title (`Durarara!!`)
+            best = best.max(100 + (nf.len().min(25) as i32));
+        } else if nf.contains(&nq) || nq.contains(&nf) {
+            let shorter = nf.len().min(nq.len()) as i32;
+            let longer = nf.len().max(nq.len()).max(1) as i32;
+            let ratio = (shorter * 100) / longer;
+            if shorter >= 4 && ratio >= 35 {
+                best = best.max(60 + (ratio / 3));
+            }
+        }
+    }
+    // When searching Season 2+, gently boost folders carrying a matching season marker (e.g. `x2`, `2nd`, `s2`)
+    if best >= 65 {
+        if let Some(s) = season.filter(|&s| s >= 2) {
+            let s_str = s.to_string();
+            let has_season = nf.contains(&format!("x{s_str}"))
+                || nf.contains(&format!("s{s_str}"))
+                || nf.contains(&format!("season{s_str}"))
+                || (s == 2 && (nf.contains("2nd") || nf.ends_with('2')));
+            if has_season {
+                best += 12;
+            }
+        }
+    }
+    best
+}
+
+fn percent_encode_kitsunekko_path(rel_path: &str) -> String {
+    let mut out = String::with_capacity(rel_path.len() + 32);
+    for b in rel_path.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'/' => out.push(b as char),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+pub fn parse_kitsunekko_dirlist_folders(html: &str) -> Vec<(String, String)> {
+    static RE_DIR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_DIR.get_or_init(|| {
+        Regex::new(
+            r#"(?i)href="(/dirlist\.php\?dir=subtitles%2Fjapanese%2F[^"]+)"[^>]*>(?:\s*<[^>]+>)*\s*([^<]+?)\s*(?:</[^>]+>\s*)*</a>"#,
+        )
+        .unwrap()
+    });
+    let mut out = Vec::new();
+    for caps in re.captures_iter(html) {
+        let href = caps[1].to_string();
+        let name = decode_basic_html_entities(caps[2].trim());
+        if !name.is_empty() && name != ".." {
+            out.push((name, href));
+        }
+    }
+    out
+}
+
+pub fn parse_kitsunekko_folder_files(html: &str) -> Vec<String> {
+    static RE_FILE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_FILE.get_or_init(|| {
+        Regex::new(r#"(?i)href="(subtitles/japanese/[^"]+\.(?:ass|ssa|srt|vtt|zip|rar|7z))""#)
+            .unwrap()
+    });
+    let mut out = Vec::new();
+    for caps in re.captures_iter(html) {
+        let rel = decode_basic_html_entities(&caps[1]);
+        if !out.iter().any(|x| x == &rel) {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+impl KitsunekkoProvider {
+    pub fn new(http: Client) -> Self {
+        Self { http }
+    }
+
+    async fn load_directory_index(&self) -> AppResult<Vec<(String, String)>> {
+        {
+            let guard = kitsunekko_index_cache().read().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched_at.elapsed() < std::time::Duration::from_secs(6 * 3600) {
+                    return Ok(cached.entries.clone());
+                }
+            }
+        }
+
+        let resp = self
+            .http
+            .get("https://kitsunekko.net/dirlist.php?dir=subtitles%2Fjapanese%2F")
+            .header("User-Agent", "Mozilla/5.0 (compatible; Jellint/1.0)")
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "Kitsunekko index returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let html = resp.text().await?;
+        let entries = parse_kitsunekko_dirlist_folders(&html);
+        if !entries.is_empty() {
+            let mut guard = kitsunekko_index_cache().write().await;
+            *guard = Some(KitsunekkoIndexCache {
+                fetched_at: std::time::Instant::now(),
+                entries: entries.clone(),
+            });
+        }
+        Ok(entries)
+    }
+}
+
+#[async_trait]
+impl SubtitleProvider for KitsunekkoProvider {
+    fn name(&self) -> &'static str {
+        "kitsunekko"
+    }
+
+    async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
+        let mut terms = Vec::new();
+        if !query.title.trim().is_empty() {
+            terms.push(query.title.trim().to_string());
+        }
+        for alt in &query.alt_titles {
+            let t = alt.trim();
+            if !t.is_empty() && !terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                terms.push(t.to_string());
+            }
+        }
+        if terms.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let entries = self.load_directory_index().await?;
+        let mut matched: Vec<(i32, String, String)> = entries
+            .into_iter()
+            .filter_map(|(name, href)| {
+                let s = score_kitsunekko_folder(&name, &terms, query.season);
+                (s >= 65).then_some((s, name, href))
+            })
+            .collect();
+        matched.sort_by(|a, b| b.0.cmp(&a.0));
+        matched.truncate(2);
+
+        let mut results = Vec::new();
+        for (folder_score, _folder_name, href) in matched {
+            let folder_url = format!("https://kitsunekko.net{href}");
+            let Ok(resp) = self
+                .http
+                .get(&folder_url)
+                .header("User-Agent", "Mozilla/5.0 (compatible; Jellint/1.0)")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(html) = resp.text().await else {
+                continue;
+            };
+            for rel_path in parse_kitsunekko_folder_files(&html) {
+                let filename = rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&rel_path)
+                    .to_string();
+                let lower = filename.to_lowercase();
+                // Skip graphic Blu-ray SUP archives (cannot be parsed as text cues)
+                if lower.contains(" sup") || lower.contains(".sup") || lower.contains("bd sup") {
+                    continue;
+                }
+                let is_archive =
+                    lower.ends_with(".zip") || lower.ends_with(".rar") || lower.ends_with(".7z");
+                let (_, parsed_ep) = parse_episode_key_from_filename(&filename);
+
+                // Filter single-episode files to match requested episode when specified
+                let mut score = (folder_score.min(120) - 25).clamp(55, 90);
+                if let Some(want_ep) = query.episode {
+                    if let Some(ep) = parsed_ep {
+                        if ep == want_ep {
+                            score += 12;
+                        } else if !is_archive {
+                            continue;
+                        }
+                    } else if is_archive {
+                        score += 4;
+                    } else {
+                        continue;
+                    }
+                }
+                if lower.ends_with(".ass") {
+                    score += 4;
+                }
+                if lower.contains("bd") || lower.contains("bluray") || lower.contains("ma10p") {
+                    score += 3;
+                }
+
+                let download_url = format!(
+                    "https://kitsunekko.net/{}",
+                    percent_encode_kitsunekko_path(&rel_path)
+                );
+                results.push(SubtitleCandidate {
+                    id: format!("kitsunekko:{rel_path}"),
+                    provider: "kitsunekko".to_string(),
+                    language: "ja".to_string(),
+                    filename,
+                    download_url,
+                    score: score.min(100),
+                    rejected: false,
+                    rejection_reason: None,
+                    rejection_source: None,
+                });
+            }
+        }
+
+        results.sort_by(|a, b| b.score.cmp(&a.score));
+        results.truncate(12);
+        Ok(results)
+    }
+
+    async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let resp = self
+            .http
+            .get(&candidate.download_url)
+            .header("User-Agent", "Mozilla/5.0 (compatible; Jellint/1.0)")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "Kitsunekko download returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+}
+
 /// Computes a deterministic cache path inside the project's data cache folder,
 /// keyed by `media_id`, video byte size, and mtime so replaced video files auto-invalidate.
 pub fn subtitle_cache_path(cache_dir: &Path, media_id: i64, video_path: &Path) -> PathBuf {
@@ -4111,5 +4493,44 @@ mod tests {
             ),
             "r3sub:https://r3sub.com/dl"
         );
+    }
+
+    #[test]
+    fn parses_underscore_kiva_episodes_sub_series_and_kitsunekko_html() {
+        assert_eq!(
+            parse_episode_key_from_filename(
+                "Season 18/[Johnny-subs]_Kamen_Rider_Kiva_37_BDrip_[X264.Aac(Jpn).Sub(Fre).Chap].mkv"
+            ),
+            (Some(18), Some(37))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("Season 36/[I.S.S.] Kamen Rider Zeztz 45 FHD.mp4"),
+            (Some(36), Some(45))
+        );
+        assert_eq!(
+            parse_episode_key_from_filename("[VCB-Studio] Durarara!!×2 Ten [Ma10p_1080p]/13.mkv"),
+            (Some(2), Some(13))
+        );
+
+        let subs = extract_sub_series_title_from_path(Path::new(
+            "/mnt/NAS/media/Show/Kamen.Rider(1971)/Season 36/[MagicStar] Kamen Rider Zeztz EP42 [WEBDL] [1080p].mkv",
+        ));
+        assert!(
+            subs.iter().any(|s| s.eq_ignore_ascii_case("Kamen Rider Zeztz")),
+            "expected Kamen Rider Zeztz in {subs:?}"
+        );
+
+        let dir_html = r#"<tr><td colspan="2"><a href="/dirlist.php?dir=subtitles%2Fjapanese%2FDurarara%21%21x2+Ten%2F" class=""><strong>Durarara!!x2 Ten</strong> </a></td></tr>
+        <tr><td colspan="2"><a href="/dirlist.php?dir=subtitles%2Fjapanese%2FKore+wa+Zombie+Desu+ka%3F%2F" class=""><strong>Kore wa Zombie Desu ka?</strong> </a></td></tr>"#;
+        let folders = parse_kitsunekko_dirlist_folders(dir_html);
+        assert_eq!(folders.len(), 2);
+        assert!(
+            score_kitsunekko_folder(&folders[0].0, &["Durarara!!".into(), "Durarara!!×2 Ten".into()], Some(2))
+                > score_kitsunekko_folder("Durarara!!", &["Durarara!!".into(), "Durarara!!×2 Ten".into()], Some(2))
+        );
+
+        let file_html = r#"<a href="subtitles/japanese/Durarara!!x2 Ten/[Kamigami] Durarara!! X2 - 13 [BD 1080p x265 Ma10p FLAC].jpn.ass">x</a>"#;
+        let files = parse_kitsunekko_folder_files(file_html);
+        assert_eq!(files.len(), 1);
     }
 }
