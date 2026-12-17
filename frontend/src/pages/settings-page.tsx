@@ -237,6 +237,23 @@ export function SettingsPage() {
     retry: false,
   })
 
+  const cueGuardStatusQuery = useQuery({
+    queryKey: ["cue-guard-status"],
+    queryFn: api.getCueGuardStatus,
+    enabled: activeTab === "subtitles" && showAdvanced,
+    retry: false,
+  })
+
+  const prepareCueGuardMutation = useMutation({
+    mutationFn: api.prepareCueGuard,
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["cue-guard-status"] })
+      setStatusMsg({ ok: res.ok, text: res.message })
+    },
+    onError: (err) =>
+      setStatusMsg({ ok: false, text: `Cue-Guard 自检失败：${err.message}` }),
+  })
+
   const saveSubhdCookiesMutation = useMutation({
     mutationFn: (cookies: string) => api.saveSubhdCookies(cookies),
     onSuccess: (status) => {
@@ -275,6 +292,8 @@ export function SettingsPage() {
           llm_generate_traditional_opencc:
             settingsQuery.data.subtitles.llm_generate_traditional_opencc ?? false,
           llm_omit_hi_cues: settingsQuery.data.subtitles.llm_omit_hi_cues ?? false,
+          llm_cue_guard_enabled:
+            settingsQuery.data.subtitles.llm_cue_guard_enabled ?? false,
           llm_cue_guard_url: settingsQuery.data.subtitles.llm_cue_guard_url ?? "",
           llm_output_format: settingsQuery.data.subtitles.llm_output_format ?? "ass",
           llm_ass_style: {
@@ -305,6 +324,7 @@ export function SettingsPage() {
       setSavedSnapshot(JSON.stringify(saved))
       queryClient.setQueryData(["settings"], saved)
       queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["cue-guard-status"] })
       setStatusMsg({ ok: true, text: "全部设置已保存并立即生效" })
     },
     onError: (err) => setStatusMsg({ ok: false, text: err.message }),
@@ -2282,48 +2302,103 @@ export function SettingsPage() {
                     />
                   </Field>
                 </div>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <Field>
-                    <FieldLabel htmlFor="llm-cue-guard">
-                      Cue-Guard 错行质检 Sidecar URL（选填）
-                    </FieldLabel>
-                    <Input
-                      id="llm-cue-guard"
-                      placeholder="http://cue-guard:8088（本地 ONNX 服务，直连不走代理）"
-                      value={form.subtitles.llm_cue_guard_url ?? ""}
-                      onChange={(e) =>
-                        setForm({
-                          ...form,
-                          subtitles: { ...form.subtitles, llm_cue_guard_url: e.target.value },
-                        })
-                      }
-                    />
-                    <FieldDescription>
-                      用于英译中离线逐句语义错行检测；不可达时自动优雅降级，不阻断翻译。
-                    </FieldDescription>
-                  </Field>
-                  <Field>
-                    <FieldLabel htmlFor="llm-notify-url">
-                      翻译完成 / 失败通知 Webhook（选填）
-                    </FieldLabel>
-                    <Input
-                      id="llm-notify-url"
-                      placeholder="Webhook / Apprise / Telegram 中继地址"
-                      value={form.subtitles.llm_notify_webhook_url ?? ""}
-                      onChange={(e) =>
-                        setForm({
-                          ...form,
-                          subtitles: {
-                            ...form.subtitles,
-                            llm_notify_webhook_url: e.target.value,
-                          },
-                        })
-                      }
-                    />
-                    <FieldDescription>
-                      错误信息自动脱敏（隐藏 Key/Token），仅推送任务结果摘要。
-                    </FieldDescription>
-                  </Field>
+                {/* Built-in / External Cue-Guard Semantic Displacement Verifier */}
+                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-sm font-medium text-foreground">
+                        Cue-Guard 翻译错行质检（内置 ONNX，无需独立容器）
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        开启后直接由 Jellint 进程内运行多语言 ONNX 模型检测英译中串行；关闭时自动释放内存，不占用资源。
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge
+                        variant={
+                          cueGuardStatusQuery.data?.model_ready ||
+                          cueGuardStatusQuery.data?.mode === "external"
+                            ? "secondary"
+                            : "outline"
+                        }
+                      >
+                        {cueGuardStatusQuery.data?.mode === "external"
+                          ? "外部 Sidecar 模式"
+                          : cueGuardStatusQuery.data?.loaded_in_memory
+                            ? "内置引擎已加载"
+                            : cueGuardStatusQuery.data?.model_ready
+                              ? "本地模型已就绪"
+                              : "首次开启自动下载 (~135MB)"}
+                      </Badge>
+                      <Switch
+                        id="llm-cue-guard-enabled"
+                        checked={form.subtitles.llm_cue_guard_enabled ?? false}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              llm_cue_guard_enabled: checked,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="llm-cue-guard">
+                        外部 Cue-Guard URL（留空使用内置 ONNX）
+                      </FieldLabel>
+                      <Input
+                        id="llm-cue-guard"
+                        placeholder="留空即用内置引擎；兼容 bazarr-cue-guard 地址如 http://127.0.0.1:8088"
+                        value={form.subtitles.llm_cue_guard_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, llm_cue_guard_url: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="llm-notify-url">
+                        翻译完成 / 失败通知 Webhook（选填）
+                      </FieldLabel>
+                      <Input
+                        id="llm-notify-url"
+                        placeholder="Webhook / Apprise / Telegram 中继地址"
+                        value={form.subtitles.llm_notify_webhook_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              llm_notify_webhook_url: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">
+                      模型缓存目录：{cueGuardStatusQuery.data?.model_dir ?? "data/cache/cue-guard"}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={prepareCueGuardMutation.isPending}
+                      onClick={() => prepareCueGuardMutation.mutate()}
+                    >
+                      <ShieldCheck data-icon="inline-start" />
+                      {prepareCueGuardMutation.isPending
+                        ? "正在下载/自检模型..."
+                        : "初始化并自检 Cue-Guard"}
+                    </Button>
+                  </div>
                 </div>
 
                 {/* ASS Appearance Customizer + Live 16:9 Preview */}

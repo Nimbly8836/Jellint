@@ -377,7 +377,10 @@ pub struct SubtitleSettings {
     /// Strip hearing-impaired sound/music tags (preserving sung lyrics) before and during LLM translation.
     #[serde(default)]
     pub llm_omit_hi_cues: bool,
-    /// Optional local `bazarr-cue-guard` ONNX sidecar URL (e.g. `http://cue-guard:8088`) for offline EN->ZH displacement checks.
+    /// Enable built-in in-process ONNX Cue-Guard semantic displacement verifier (or external sidecar if `llm_cue_guard_url` is set).
+    #[serde(default)]
+    pub llm_cue_guard_enabled: bool,
+    /// Optional external `bazarr-cue-guard` ONNX sidecar URL (leave blank to use Jellint's built-in Rust ONNX Cue-Guard).
     #[serde(default)]
     pub llm_cue_guard_url: String,
     /// LLM output subtitle format: `"ass"` (styled bilingual ASS) or `"srt"`.
@@ -572,6 +575,7 @@ impl Default for SubtitleSettings {
             llm_target_language: default_llm_target_language(),
             llm_generate_traditional_opencc: false,
             llm_omit_hi_cues: false,
+            llm_cue_guard_enabled: false,
             llm_cue_guard_url: String::new(),
             llm_output_format: default_llm_output_format(),
             llm_ass_style: AssAppearanceConfig::default(),

@@ -163,6 +163,7 @@ export interface SubtitleSettings {
   llm_target_language?: string
   llm_generate_traditional_opencc?: boolean
   llm_omit_hi_cues?: boolean
+  llm_cue_guard_enabled?: boolean
   llm_cue_guard_url?: string
   llm_output_format?: "ass" | "srt" | string
   llm_ass_style?: AssAppearanceConfig
@@ -183,6 +184,24 @@ export interface SubhdSessionStatus {
   cookie_path: string
   using_proxy: boolean
   wechat2tg_verify_url: string
+}
+
+export interface CueGuardStatus {
+  enabled: boolean
+  mode: "disabled" | "embedded" | "external" | string
+  model_ready: boolean
+  model_dir: string
+  model_size_bytes: number
+  loaded_in_memory: boolean
+  external_url: string
+}
+
+export interface CueGuardPrepareResponse {
+  ok: boolean
+  mode: string
+  model_ready: boolean
+  selftest_passed: boolean
+  message: string
 }
 
 export interface UploadedSubtitleItem {
@@ -1215,6 +1234,11 @@ export const api = {
     request<SubhdSessionStatus>("/api/subtitles/subhd/cookies", {
       method: "POST",
       body: JSON.stringify({ cookies }),
+    }),
+  getCueGuardStatus: () => request<CueGuardStatus>("/api/subtitles/cue-guard/status"),
+  prepareCueGuard: () =>
+    request<CueGuardPrepareResponse>("/api/subtitles/cue-guard/prepare", {
+      method: "POST",
     }),
   uploadSubtitles: (
     mediaId: number,

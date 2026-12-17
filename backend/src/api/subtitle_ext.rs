@@ -915,6 +915,56 @@ pub async fn save_subhd_cookies(
     )))
 }
 
+// ---------------------------------------------------------------------------
+// 6. Built-in / External Cue-Guard Status & Self-Test API
+// ---------------------------------------------------------------------------
+
+pub async fn get_cue_guard_status(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::engine::cue_guard::CueGuardStatus>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let enabled = settings.subtitles.llm_cue_guard_enabled
+        || !settings.subtitles.llm_cue_guard_url.trim().is_empty();
+    Ok(Json(crate::engine::cue_guard::get_status(
+        enabled,
+        &settings.subtitles.llm_cue_guard_url,
+        &state.config.cache_dir(),
+    )))
+}
+
+pub async fn prepare_cue_guard(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::engine::cue_guard::CueGuardPrepareResponse>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let ext = settings.subtitles.llm_cue_guard_url.trim();
+    if !ext.is_empty() {
+        let health_url = format!("{}/health", ext.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        let resp = client.get(&health_url).send().await.map_err(|e| {
+            AppError::Upstream(format!("连接外部 Cue-Guard 失败 ({health_url}): {e}"))
+        })?;
+        let ok = resp.status().is_success();
+        return Ok(Json(crate::engine::cue_guard::CueGuardPrepareResponse {
+            ok,
+            mode: "external".to_string(),
+            model_ready: ok,
+            selftest_passed: ok,
+            message: if ok {
+                format!("外部 Cue-Guard 服务连接正常（{health_url}）")
+            } else {
+                format!("外部 Cue-Guard 返回 HTTP {}", resp.status())
+            },
+        }));
+    }
+
+    let res = crate::engine::cue_guard::prepare_and_selftest_embedded(&state.config.cache_dir())
+        .await?;
+    Ok(Json(res))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

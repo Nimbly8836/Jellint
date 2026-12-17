@@ -3972,6 +3972,7 @@ pub struct OpenAiSubtitleTranslator {
     settings: SubtitleSettings,
     rr_cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     db: Option<crate::db::Database>,
+    cache_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4015,11 +4016,17 @@ impl OpenAiSubtitleTranslator {
             settings,
             rr_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             db: None,
+            cache_dir: None,
         }
     }
 
     pub fn with_db(mut self, db: crate::db::Database) -> Self {
         self.db = Some(db);
+        self
+    }
+
+    pub fn with_cache_dir(mut self, cache_dir: std::path::PathBuf) -> Self {
+        self.cache_dir = Some(cache_dir);
         self
     }
 
@@ -4446,21 +4453,73 @@ impl OpenAiSubtitleTranslator {
             }
         }
 
-        // Optional offline ONNX `bazarr-cue-guard` check
+        // Offline ONNX Cue-Guard check: supports built-in in-process ONNX engine (default when
+        // `llm_cue_guard_enabled` is true) AND optional external sidecar URL (`llm_cue_guard_url`).
         let valid_snapshot: std::collections::HashMap<usize, String> = parsed
             .iter()
             .filter(|(idx, _)| !invalid_ids.contains(idx))
             .map(|(&k, v)| (k, v.clone()))
             .collect();
-        let mut displaced_ids = check_cue_guard_displaced(
-            &self.settings.llm_cue_guard_url,
-            &ctx.source_lang,
-            &ctx.target_lang,
-            targets,
-            surrounding_context,
-            &valid_snapshot,
-        )
-        .await;
+        let ext_url = self.settings.llm_cue_guard_url.trim();
+        let mut displaced_ids: std::collections::HashSet<usize> = if !ext_url.is_empty() {
+            check_cue_guard_displaced(
+                ext_url,
+                &ctx.source_lang,
+                &ctx.target_lang,
+                targets,
+                surrounding_context,
+                &valid_snapshot,
+            )
+            .await
+        } else if self.settings.llm_cue_guard_enabled {
+            let src_is_en = ctx.source_lang.to_ascii_lowercase().starts_with("en");
+            let tgt_is_zh = crate::engine::translation_quality::is_chinese_target(&ctx.target_lang);
+            if src_is_en && tgt_is_zh && !valid_snapshot.is_empty() {
+                if let Some(ref cache_dir) = self.cache_dir {
+                    let mut nearby: std::collections::HashSet<usize> =
+                        std::collections::HashSet::new();
+                    for &idx in valid_snapshot.keys() {
+                        for delta in -4isize..=4isize {
+                            if let Ok(n) = usize::try_from((idx as isize) + delta) {
+                                nearby.insert(n);
+                            }
+                        }
+                    }
+                    let mut source_map: std::collections::BTreeMap<usize, String> =
+                        std::collections::BTreeMap::new();
+                    for cue in surrounding_context.iter().chain(targets.iter()) {
+                        if nearby.contains(&cue.index) && !cue.original_text.trim().is_empty() {
+                            source_map.insert(cue.index, cue.original_text.trim().to_string());
+                        }
+                    }
+                    let mut trans_vec: Vec<(usize, String)> = valid_snapshot
+                        .iter()
+                        .filter(|(id, t)| {
+                            source_map.contains_key(id)
+                                && !t.trim().is_empty()
+                                && t.as_str() != crate::engine::translation_quality::OMIT_HI_CUE
+                        })
+                        .map(|(&id, t)| (id, t.trim().to_string()))
+                        .collect();
+                    trans_vec.sort_by_key(|(id, _)| *id);
+                    let sources_vec: Vec<(usize, String)> = source_map.into_iter().collect();
+                    crate::engine::cue_guard::check_displaced_cues_embedded(
+                        cache_dir,
+                        &sources_vec,
+                        &trans_vec,
+                    )
+                    .await
+                    .into_iter()
+                    .collect()
+                } else {
+                    std::collections::HashSet::new()
+                }
+            } else {
+                std::collections::HashSet::new()
+            }
+        } else {
+            std::collections::HashSet::new()
+        };
 
         if !displaced_ids.is_empty()
             && targets.len() == 1

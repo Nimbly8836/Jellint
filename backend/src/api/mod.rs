@@ -1052,6 +1052,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/subtitles/translate", post(translate_subtitle))
         .route("/subtitles/subhd/status", get(subtitle_ext::get_subhd_status))
         .route("/subtitles/subhd/cookies", post(subtitle_ext::save_subhd_cookies))
+        .route(
+            "/subtitles/cue-guard/status",
+            get(subtitle_ext::get_cue_guard_status),
+        )
+        .route(
+            "/subtitles/cue-guard/prepare",
+            post(subtitle_ext::prepare_cue_guard),
+        )
         .route("/llm/usage", get(get_llm_usage).delete(clear_llm_usage))
         .route("/unmatched", get(list_unmatched))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -1688,6 +1696,12 @@ async fn save_settings(
     state.db.save_app_settings(&payload).await?;
     // Immediately clear any quarantined/cooling LLM models so updated keys/models take effect at once
     llm_guard::reset_all_cooldowns();
+    // Reclaim embedded Cue-Guard ONNX RAM immediately if disabled or switched to external sidecar
+    if !payload.subtitles.llm_cue_guard_enabled
+        || !payload.subtitles.llm_cue_guard_url.trim().is_empty()
+    {
+        crate::engine::cue_guard::unload_embedded_session();
+    }
 
     // Recompute suggested_path & naming_compliant immediately so template changes take effect right away
     if let Ok(existing) = state.db.list_media().await {
@@ -11011,7 +11025,8 @@ async fn translate_single_video_to_ass(
     }
 
     let translator = OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles.clone())
-        .with_db(state.db.clone());
+        .with_db(state.db.clone())
+        .with_cache_dir(state.config.cache_dir());
     let total_cues = cues.len();
     for batch_idx in 0..total_batches {
         if let Some(reason) = should_skip_media_live(&state.db, media.id).await {
