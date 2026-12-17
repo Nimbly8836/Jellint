@@ -541,6 +541,27 @@ export interface MediaFilesResponse {
   duplicate_subtitle_samples: string[]
 }
 
+export interface EpisodeSubtitleItem {
+  season: number
+  episode: number
+  label: string
+  relative_path: string
+  filename: string
+  has_chinese_sub: boolean
+  has_llm_sub: boolean
+}
+
+export interface MediaSubtitleEpisodesResponse {
+  media_id: number
+  total_episodes: number
+  covered_episodes: number
+  missing_episodes: EpisodeSubtitleItem[]
+  all_episodes: EpisodeSubtitleItem[]
+  recommended_zh_query: string
+  recommended_en_query: string
+  effective_search_titles: string[]
+}
+
 export interface SubtitleIgnoreResponse {
   updated: number
   ignored: boolean
@@ -1037,6 +1058,8 @@ export const api = {
       body: JSON.stringify({ ids, delete_files: deleteFiles }),
     }),
   getMediaFiles: (id: number) => request<MediaFilesResponse>(`/api/media/${id}/files`),
+  getMediaSubtitleEpisodes: (id: number) =>
+    request<MediaSubtitleEpisodesResponse>(`/api/media/${id}/subtitle-episodes`),
   reviewMediaFiles: (id: number) =>
     request<LlmReviewVerdict>(`/api/media/${id}/review`, { method: "POST" }),
   cleanupMediaFiles: (
@@ -1318,6 +1341,7 @@ export const api = {
     }),
   autoGrabSubtitles: (payload?: {
     ids?: number[]
+    relative_paths?: string[]
     min_score?: number
     limit?: number
     background?: boolean

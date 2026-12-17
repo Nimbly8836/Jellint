@@ -26,8 +26,8 @@ use url::Url;
 use crate::domain::SubtitleSettings;
 use crate::error::{AppError, AppResult};
 use crate::providers::subtitle::{
-    normalize_lang_tag, parse_episode_key_from_filename, SubtitleCandidate, SubtitleProvider,
-    SubtitleSearchQuery,
+    chinese_season_label, normalize_lang_tag, parse_episode_key_from_filename, SubtitleCandidate,
+    SubtitleProvider, SubtitleSearchQuery,
 };
 
 pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -516,10 +516,22 @@ impl SubhdProvider {
     fn build_queries(query: &SubtitleSearchQuery) -> Vec<String> {
         let mut out = Vec::new();
         for t in query.chinese_first_titles().into_iter().take(4) {
+            let has_cjk = t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
             if let (Some(s), Some(e)) = (query.season, query.episode) {
                 out.push(format!("{t} S{s:02}E{e:02}"));
+                if has_cjk && s >= 2 {
+                    if let Some(cn_s) = chinese_season_label(s) {
+                        out.push(format!("{t} {cn_s} 第{e:02}集"));
+                        out.push(format!("{t} {cn_s}"));
+                    }
+                }
                 out.push(format!("{t} S{s:02}"));
             } else if let Some(s) = query.season {
+                if has_cjk && s >= 2 {
+                    if let Some(cn_s) = chinese_season_label(s) {
+                        out.push(format!("{t} {cn_s}"));
+                    }
+                }
                 out.push(format!("{t} S{s:02}"));
             }
             out.push(t.to_string());
@@ -928,12 +940,27 @@ impl SubtitleProvider for AssrtProvider {
             if clean.is_empty() {
                 continue;
             }
+            let has_cjk = clean.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
             if let (Some(s), Some(e)) = (query.season, query.episode) {
                 queries.push(format!("{clean} S{s:02}E{e:02}"));
+                if has_cjk && s >= 2 {
+                    if let Some(cn_s) = chinese_season_label(s) {
+                        queries.push(format!("{clean} {cn_s}"));
+                    }
+                }
+            } else if let Some(s) = query.season {
+                if has_cjk && s >= 2 {
+                    if let Some(cn_s) = chinese_season_label(s) {
+                        queries.push(format!("{clean} {cn_s}"));
+                    }
+                }
             }
             // Bare-title fallback captures anime season packs cleanly
-            queries.push(clean);
+            if !queries.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+                queries.push(clean);
+            }
         }
+        queries.truncate(5);
 
         let mut results = Vec::new();
         let mut seen = HashSet::new();
@@ -999,7 +1026,7 @@ impl SubtitleProvider for AssrtProvider {
                     rejection_source: None,
                 });
             }
-            if !results.is_empty() {
+            if results.iter().filter(|c| c.score >= 82).count() >= 3 {
                 break;
             }
         }
@@ -1091,8 +1118,31 @@ impl SubtitleProvider for ZimukuProvider {
         let mut results = Vec::new();
         let mut seen = HashSet::new();
 
+        let mut search_terms: Vec<String> = Vec::new();
         for title in query.chinese_first_titles().into_iter().take(2) {
-            let encoded = urlencoding_encode(title);
+            let has_cjk = title.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            if let (Some(s), Some(e)) = (query.season, query.episode) {
+                search_terms.push(format!("{title} S{s:02}E{e:02}"));
+                if has_cjk && s >= 2 {
+                    if let Some(cn_s) = chinese_season_label(s) {
+                        search_terms.push(format!("{title} {cn_s}"));
+                    }
+                }
+            } else if let Some(s) = query.season {
+                if has_cjk && s >= 2 {
+                    if let Some(cn_s) = chinese_season_label(s) {
+                        search_terms.push(format!("{title} {cn_s}"));
+                    }
+                }
+            }
+            if !search_terms.iter().any(|x| x.eq_ignore_ascii_case(title)) {
+                search_terms.push(title.to_string());
+            }
+        }
+        search_terms.truncate(4);
+
+        for q_term in search_terms {
+            let encoded = urlencoding_encode(&q_term);
             let url = format!("{ZIMUKU_BASE}/search?q={encoded}");
             let Ok(resp) = self
                 .http
@@ -1125,9 +1175,22 @@ impl SubtitleProvider for ZimukuProvider {
                 } else {
                     "zh-Hans"
                 };
+                let (cand_s, cand_e) = parse_episode_key_from_filename(&name);
+                let ep_bonus = match (query.episode, cand_e) {
+                    (Some(want_e), Some(got_e)) if want_e == got_e => 18,
+                    (Some(_), Some(_)) => -24,
+                    _ => 0,
+                };
+                let season_bonus = match (query.season, cand_s) {
+                    (Some(want_s), Some(got_s)) if want_s == got_s => 6,
+                    (Some(_), Some(_)) => -18,
+                    _ => 0,
+                };
                 let score = (60 + rel / 4
+                    + ep_bonus
+                    + season_bonus
                     + if lower.contains("双语") || lower.contains("中英") { 12 } else { 0 })
-                .clamp(20, 95);
+                .clamp(15, 98);
                 results.push(SubtitleCandidate {
                     id: path.clone(),
                     provider: "zimuku".to_string(),
@@ -1143,7 +1206,7 @@ impl SubtitleProvider for ZimukuProvider {
                     break;
                 }
             }
-            if !results.is_empty() {
+            if results.iter().filter(|c| c.score >= 82).count() >= 3 {
                 break;
             }
         }
@@ -1328,7 +1391,7 @@ impl SubtitleProvider for SubtitleCatProvider {
                     }
                 }
             }
-            if !results.is_empty() {
+            if results.iter().filter(|c| c.score >= 82).count() >= 3 {
                 break;
             }
         }

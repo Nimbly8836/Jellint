@@ -81,6 +81,88 @@ fn is_latin_title(s: &str) -> bool {
     latin >= 3 && latin >= non_ascii * 2
 }
 
+/// Converts a 1-based season number (1..=12) into its standard Chinese label (e.g. `2 -> "第二季"`).
+pub fn chinese_season_label(season: i32) -> Option<&'static str> {
+    match season {
+        1 => Some("第一季"),
+        2 => Some("第二季"),
+        3 => Some("第三季"),
+        4 => Some("第四季"),
+        5 => Some("第五季"),
+        6 => Some("第六季"),
+        7 => Some("第七季"),
+        8 => Some("第八季"),
+        9 => Some("第九季"),
+        10 => Some("第十季"),
+        11 => Some("第十一季"),
+        12 => Some("第十二季"),
+        _ => None,
+    }
+}
+
+/// Normalizes a raw media title into clean subtitle-engine search variants:
+/// 1. Strips trailing `(YYYY)` / `（YYYY）` / `[tmdbid-...]` metadata suffixes.
+/// 2. Produces punctuation-cleaned variants (`?`/`!` removed; `:`/`：`/`；`/`;`/`・`/`，`/`,` -> space;
+///    `&` -> `and` for Latin titles) so strict keyword searchers (SubHD/Zimuku/Assrt/Xunlei/Tosho) don't miss.
+/// 3. Extracts a distinctive main prefix before `:` / `：` when >= 3 CJK chars (e.g. `秘密内幕：女警的反击` -> `秘密内幕`).
+pub fn clean_subtitle_search_variants(raw: &str) -> Vec<String> {
+    static RE_META_TAIL: OnceLock<Regex> = OnceLock::new();
+    let re_tail = RE_META_TAIL.get_or_init(|| {
+        Regex::new(r"(?i)(?:\s*(?:\[\s*tmdbid[-_]\d+\s*\]|\(\s*(?:19|20)\d{2}\s*\)|（\s*(?:19|20)\d{2}\s*）))+\s*$")
+            .unwrap()
+    });
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push_clean = |s: &str| {
+        let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = collapsed.trim();
+        if trimmed.chars().count() >= 2
+            && !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    let stripped = re_tail.replace(raw.trim(), "").trim().to_string();
+    if stripped.is_empty() {
+        return out;
+    }
+    push_clean(&stripped);
+
+    // Replace ampersand with "and" for Latin titles (e.g. "Love, Death & Robots" -> "Love Death and Robots")
+    let amp_expanded = if is_latin_title(&stripped) && stripped.contains('&') {
+        stripped.replace('&', " and ")
+    } else {
+        stripped.clone()
+    };
+
+    // Strip terminal/noisy punctuation (?, !, quotes) and turn separators (:, ；, ;, ，, ,, ・, —) into spaces
+    let de_punct: String = amp_expanded
+        .chars()
+        .map(|c| match c {
+            ':' | '：' | ';' | '；' | ',' | '，' | '・' | '·' | '—' | '–' | '/' => ' ',
+            '?' | '？' | '!' | '！' | '"' | '“' | '”' | '「' | '」' | '『' | '』' => ' ',
+            _ => c,
+        })
+        .collect();
+    push_clean(&de_punct);
+
+    // If there's a subtitle after colon (e.g. `秘密内幕：女警的反击` or `宇宙战舰大和号：完结篇`),
+    // also offer the main CJK franchise prefix when >= 3 CJK chars
+    if let Some(idx) = stripped.find([':', '：']) {
+        let head = stripped[..idx].trim();
+        let cjk_len = head
+            .chars()
+            .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+            .count();
+        if cjk_len >= 3 || (is_latin_title(head) && head.split_whitespace().count() >= 2) {
+            push_clean(head);
+        }
+    }
+
+    out
+}
+
 impl SubtitleSearchQuery {
     /// Returns all unique non-empty title variants (`title` + `alt_titles`).
     pub fn all_titles(&self) -> Vec<&str> {

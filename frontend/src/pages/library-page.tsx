@@ -924,6 +924,72 @@ export function LibraryPage() {
     queryFn: api.listUnmatched,
   })
   const [hideRejectedSubs, setHideRejectedSubs] = useState(false)
+  const [subSeasonModeExplicit, setSubSeasonModeExplicit] = useState(false)
+
+  const subTargetEpisodesQuery = useQuery({
+    queryKey: ["subtitle-episodes", subTarget?.id],
+    queryFn: () => api.getMediaSubtitleEpisodes(subTarget!.id),
+    enabled: subTarget !== null,
+    staleTime: 20_000,
+  })
+
+  // Auto-target the first missing episode when opening a TV series that only lacks specific episodes
+  useEffect(() => {
+    if (!subTarget || subTarget.media_type !== "tv") return
+    if (subSeasonModeExplicit || subEpisodeTarget !== null) return
+    const epData = subTargetEpisodesQuery.data
+    if (!epData || epData.media_id !== subTarget.id) return
+    const missing = epData.missing_episodes
+    if (
+      missing.length >= 1 &&
+      missing.length <= 6 &&
+      (epData.covered_episodes > 0 || epData.total_episodes <= 6)
+    ) {
+      const first = missing[0]
+      setSubEpisodeTarget({
+        season: first.season,
+        episode: first.episode,
+        relativePath: first.relative_path,
+        label: first.label,
+      })
+    }
+  }, [
+    subTarget,
+    subSeasonModeExplicit,
+    subEpisodeTarget,
+    subTargetEpisodesQuery.data,
+  ])
+
+  // Sync recommended clean search title when TMDB multilingual resolution arrives or subLang flips
+  useEffect(() => {
+    if (!subTarget) return
+    const epData = subTargetEpisodesQuery.data
+    if (!epData || epData.media_id !== subTarget.id) return
+    const rec =
+      subLang === "en"
+        ? epData.recommended_en_query
+        : epData.recommended_zh_query
+    if (!rec) return
+    // Only auto-replace if user hasn't manually typed a different custom search string
+    const rawCandidates = [
+      subTarget.title,
+      subTarget.original_title ?? "",
+      epData.recommended_zh_query,
+      epData.recommended_en_query,
+    ].map((s) => s.replace(/\s*(?:\(\d{4}\)|（\d{4}）|\[tmdbid-\d+\])\s*$/i, "").trim())
+    if (
+      rawCandidates.some(
+        (c) =>
+          c.toLowerCase() === subInput.trim().toLowerCase() ||
+          subInput.trim() === subTarget.title ||
+          subInput.trim() === (subTarget.original_title ?? "")
+      ) &&
+      subQuery !== rec
+    ) {
+      setSubInput(rec)
+      setSubQuery(rec)
+    }
+  }, [subLang, subTarget, subTargetEpisodesQuery.data])
 
   const subtitlesQuery = useQuery({
     queryKey: [
@@ -970,10 +1036,32 @@ export function LibraryPage() {
     onSuccess: (res, vars) => {
       queryClient.invalidateQueries({ queryKey: ["media"] })
       queryClient.invalidateQueries({ queryKey: ["media-files"] })
+      queryClient.invalidateQueries({ queryKey: ["subtitle-episodes"] })
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
       if (vars.auto_translate) {
         queryClient.invalidateQueries({ queryKey: ["tasks"] })
         queryClient.invalidateQueries({ queryKey: ["tasks-running"] })
+      }
+      // If we just downloaded a targeted missing episode, automatically advance to the next missing episode!
+      const missingList = subTargetEpisodesQuery.data?.missing_episodes ?? []
+      if (vars.relative_path && missingList.length > 1) {
+        const remaining = missingList.filter(
+          (e) => e.relative_path !== vars.relative_path
+        )
+        if (remaining.length > 0) {
+          const next = remaining[0]
+          setSubEpisodeTarget({
+            season: next.season,
+            episode: next.episode,
+            relativePath: next.relative_path,
+            label: next.label,
+          })
+          setBanner({
+            ok: true,
+            text: `${res.message}（已自动切换到下一集缺字分集 ${next.label}，剩余 ${remaining.length} 集）`,
+          })
+          return
+        }
       }
       setBanner({ ok: true, text: res.message })
     },
@@ -1105,10 +1193,14 @@ export function LibraryPage() {
   )
 
   const autoGrabSubMutation = useMutation({
-    mutationFn: (opts?: { ids?: number[] }) =>
+    mutationFn: (opts?: { ids?: number[]; relative_paths?: string[] }) =>
       api.autoGrabSubtitles(
         opts?.ids && opts.ids.length > 0
-          ? { ids: opts.ids, background: true }
+          ? {
+              ids: opts.ids,
+              relative_paths: opts.relative_paths,
+              background: true,
+            }
           : { limit: 15, background: true }
       ),
     onSuccess: (res) => {
@@ -1247,8 +1339,11 @@ export function LibraryPage() {
       const target = allMedia.find((m) => m.id === Number(subMediaParam))
       if (target) {
         setSubTarget(target)
+        setSubSeasonModeExplicit(false)
         setSubEpisodeTarget(null)
-        const term = target.original_title || target.title
+        const term = target.title
+          .replace(/\s*(?:\(\d{4}\)|（\d{4}）|\[tmdbid-\d+\])\s*$/i, "")
+          .trim()
         setSubInput(term)
         setSubQuery(term)
         setActiveTab("subtitles")
@@ -1447,10 +1542,21 @@ export function LibraryPage() {
     })
   }
 
+  function cleanDefaultSearchTerm(item: MediaItem) {
+    const raw =
+      subLang === "en" && item.original_title && /[A-Za-z]{3,}/.test(item.original_title)
+        ? item.original_title
+        : item.title
+    return raw
+      .replace(/\s*(?:\(\d{4}\)|（\d{4}）|\[tmdbid-\d+\])\s*$/i, "")
+      .trim()
+  }
+
   function jumpToSubtitleSearch(item: MediaItem) {
     setSubTarget(item)
+    setSubSeasonModeExplicit(false)
     setSubEpisodeTarget(null)
-    const searchTerm = item.original_title || item.title
+    const searchTerm = cleanDefaultSearchTerm(item)
     setSubInput(searchTerm)
     setSubQuery(searchTerm)
     setActiveTab("subtitles")
@@ -1459,13 +1565,14 @@ export function LibraryPage() {
   function jumpToEpisodeSubtitleSearch(item: MediaItem, relativePath: string) {
     const parsed = parseEpisodeFromRelPath(relativePath)
     setSubTarget(item)
+    setSubSeasonModeExplicit(false)
     setSubEpisodeTarget({
       season: parsed.season,
       episode: parsed.episode,
       relativePath,
       label: parsed.label,
     })
-    const searchTerm = item.original_title || item.title
+    const searchTerm = cleanDefaultSearchTerm(item)
     setSubInput(searchTerm)
     setSubQuery(searchTerm)
     setInspectMediaId(null)
@@ -2408,7 +2515,8 @@ export function LibraryPage() {
         <TabsContent value="subtitles" className="flex flex-col gap-4 pt-2">
           {subTarget && (
             <Card className="bg-muted/30">
-              <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
+              <CardContent className="flex flex-col gap-3 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-col gap-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-medium">
@@ -2422,7 +2530,10 @@ export function LibraryPage() {
                           type="button"
                           className="ml-0.5 rounded-sm opacity-70 hover:opacity-100"
                           title="清除单集限定，切回整季搜刮/拆包模式"
-                          onClick={() => setSubEpisodeTarget(null)}
+                          onClick={() => {
+                            setSubSeasonModeExplicit(true)
+                            setSubEpisodeTarget(null)
+                          }}
                         >
                           <X className="size-3" />
                         </button>
@@ -2490,6 +2601,7 @@ export function LibraryPage() {
                     variant="ghost"
                     onClick={() => {
                       setSubTarget(null)
+                      setSubSeasonModeExplicit(false)
                       setSubEpisodeTarget(null)
                     }}
                   >
@@ -2497,6 +2609,91 @@ export function LibraryPage() {
                     解绑目标
                   </Button>
                 </div>
+                </div>
+
+                {/* Missing Episodes Quick Picker Strip for TV Series */}
+                {subTarget.media_type === "tv" &&
+                  subTargetEpisodesQuery.data &&
+                  subTargetEpisodesQuery.data.missing_episodes.length > 0 && (
+                    <div className="flex flex-col gap-2 rounded-xl border border-border/75 bg-background/60 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-foreground">
+                          缺中字分集（
+                          <span className="tabular-nums text-destructive">
+                            {subTargetEpisodesQuery.data.missing_episodes.length}
+                          </span>{" "}
+                          /{" "}
+                          <span className="tabular-nums">
+                            {subTargetEpisodesQuery.data.total_episodes}
+                          </span>{" "}
+                          集 · 点击单集定向搜索，或切换整季包）：
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 rounded-lg px-2.5 text-xs"
+                          disabled={autoGrabSubMutation.isPending}
+                          onClick={() =>
+                            autoGrabSubMutation.mutate({
+                              ids: [subTarget.id],
+                              relative_paths:
+                                subTargetEpisodesQuery.data!.missing_episodes.map(
+                                  (e) => e.relative_path
+                                ),
+                            })
+                          }
+                        >
+                          <Subtitles data-icon="inline-start" />
+                          后台只抓这 {subTargetEpisodesQuery.data.missing_episodes.length} 集缺字
+                        </Button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {subTargetEpisodesQuery.data.missing_episodes.map((ep) => {
+                          const isSelected =
+                            subEpisodeTarget?.relativePath === ep.relative_path
+                          return (
+                            <button
+                              key={ep.relative_path}
+                              type="button"
+                              title={ep.filename}
+                              onClick={() => {
+                                setSubSeasonModeExplicit(false)
+                                setSubEpisodeTarget({
+                                  season: ep.season,
+                                  episode: ep.episode,
+                                  relativePath: ep.relative_path,
+                                  label: ep.label,
+                                })
+                              }}
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono text-xs font-medium tabular-nums transition-colors",
+                                isSelected
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-border/80 bg-card text-foreground hover:border-primary/60 hover:text-primary"
+                              )}
+                            >
+                              {ep.label}
+                            </button>
+                          )
+                        })}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubSeasonModeExplicit(true)
+                            setSubEpisodeTarget(null)
+                          }}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                            subEpisodeTarget === null
+                              ? "border-primary/65 bg-primary/12 text-primary"
+                              : "border-dashed border-border/80 bg-background/50 text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          搜整季压缩包
+                        </button>
+                      </div>
+                    </div>
+                  )}
               </CardContent>
             </Card>
           )}
@@ -2610,6 +2807,19 @@ export function LibraryPage() {
                 </Button>
               )}
             </div>
+            {subTarget &&
+              subTargetEpisodesQuery.data &&
+              subTargetEpisodesQuery.data.effective_search_titles.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <span>实际并发多语言检索词：</span>
+                  {subTargetEpisodesQuery.data.effective_search_titles.map((t) => (
+                    <Badge key={t} variant="outline" className="text-[11px] font-normal">
+                      {t}
+                      {subEpisodeTarget ? ` ${subEpisodeTarget.label}` : ""}
+                    </Badge>
+                  ))}
+                </div>
+              )}
           </form>
 
           <Card>
@@ -4677,6 +4887,15 @@ export function LibraryPage() {
         onClose={() => setDetailMediaId(null)}
         onInspectFiles={(item) => setInspectMediaId(item.id)}
         onSearchSubtitles={(item) => jumpToSubtitleSearch(item)}
+        onSearchEpisodeSubtitle={(item, ep) =>
+          jumpToEpisodeSubtitleSearch(item, ep.relative_path)
+        }
+        onAutoGrabMissingEpisodes={(item, relativePaths) =>
+          autoGrabSubMutation.mutate({
+            ids: [item.id],
+            relative_paths: relativePaths,
+          })
+        }
         onTranslate={(item) => translateSubMutation.mutate({ mediaId: item.id })}
         onPreviewRename={(item) => previewRenameMutation.mutate(item)}
         onToggleIgnore={(item) =>

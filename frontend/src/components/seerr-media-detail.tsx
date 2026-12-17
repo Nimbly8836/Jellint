@@ -43,6 +43,7 @@ import {
   tmdbBackdropUrl,
   tmdbPosterUrl,
   tmdbProfileUrl,
+  type EpisodeSubtitleItem,
   type MediaItem,
 } from "@/lib/api"
 
@@ -112,6 +113,8 @@ export function SeerrMediaDetailDialog({
   onClose,
   onInspectFiles,
   onSearchSubtitles,
+  onSearchEpisodeSubtitle,
+  onAutoGrabMissingEpisodes,
   onTranslate,
   onPreviewRename,
   onToggleIgnore,
@@ -122,6 +125,8 @@ export function SeerrMediaDetailDialog({
   onClose: () => void
   onInspectFiles?: (item: MediaItem) => void
   onSearchSubtitles?: (item: MediaItem) => void
+  onSearchEpisodeSubtitle?: (item: MediaItem, ep: EpisodeSubtitleItem) => void
+  onAutoGrabMissingEpisodes?: (item: MediaItem, relativePaths: string[]) => void
   onTranslate?: (item: MediaItem) => void
   onPreviewRename?: (item: MediaItem) => void
   onToggleIgnore?: (item: MediaItem) => void
@@ -151,6 +156,17 @@ export function SeerrMediaDetailDialog({
       api.discoverItemRecommendations(media!.media_type, media!.tmdb_id),
     enabled: media !== null && media.tmdb_id > 0,
     staleTime: 300_000,
+  })
+
+  const subEpisodesQuery = useQuery({
+    queryKey: ["subtitle-episodes", media?.id],
+    queryFn: () => api.getMediaSubtitleEpisodes(media!.id),
+    enabled:
+      media !== null &&
+      media.media_type === "tv" &&
+      Boolean(media.library_path) &&
+      media.subtitle_status === "missing",
+    staleTime: 30_000,
   })
 
   const detail = detailQuery.data
@@ -289,6 +305,65 @@ export function SeerrMediaDetailDialog({
                         </span>
                       )}
                     </div>
+
+                    {/* Missing-episode quick pills for TV shows */}
+                    {subEpisodesQuery.data &&
+                      subEpisodesQuery.data.missing_episodes.length > 0 && (
+                        <div className="flex flex-col gap-2 rounded-xl border border-destructive/25 bg-destructive/8 p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-foreground">
+                              缺中字分集明细（
+                              <span className="tabular-nums text-destructive">
+                                {subEpisodesQuery.data.missing_episodes.length}
+                              </span>{" "}
+                              /{" "}
+                              <span className="tabular-nums">
+                                {subEpisodesQuery.data.total_episodes}
+                              </span>{" "}
+                              集，点击单集直接定向搜字幕）：
+                            </span>
+                            {onAutoGrabMissingEpisodes && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="h-7 rounded-lg px-2.5 text-xs"
+                                onClick={() => {
+                                  const paths =
+                                    subEpisodesQuery.data!.missing_episodes.map(
+                                      (e) => e.relative_path
+                                    )
+                                  onClose()
+                                  onAutoGrabMissingEpisodes(media, paths)
+                                }}
+                              >
+                                <Subtitles data-icon="inline-start" />
+                                只自动补这 {subEpisodesQuery.data.missing_episodes.length} 集
+                              </Button>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {subEpisodesQuery.data.missing_episodes.map((ep) => (
+                              <button
+                                key={ep.relative_path}
+                                type="button"
+                                title={`点击定向搜索 ${ep.label} (${ep.filename})`}
+                                onClick={() => {
+                                  onClose()
+                                  if (onSearchEpisodeSubtitle) {
+                                    onSearchEpisodeSubtitle(media, ep)
+                                  } else if (onSearchSubtitles) {
+                                    onSearchSubtitles(media)
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-destructive/35 bg-background/80 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground tabular-nums transition-colors hover:border-primary hover:bg-primary/10 hover:text-primary"
+                              >
+                                <span>{ep.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                     <div className="flex flex-wrap items-center gap-2">
                       {playUrl && (
                         <Button
