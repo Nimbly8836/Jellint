@@ -9,6 +9,12 @@ pub enum AppError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -41,6 +47,8 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = match &self {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Upstream(_) | AppError::Http(_) => StatusCode::BAD_GATEWAY,
             AppError::Database(_)

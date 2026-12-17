@@ -20,6 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let db = Database::connect(&config.db_path).await?;
+    jellint_server::api::auth::ensure_env_bootstrap_user(&db).await;
     let http = Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent(format!("Jellint/{}", env!("CARGO_PKG_VERSION")))

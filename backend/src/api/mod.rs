@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod subtitle_ext;
 
 use std::collections::{HashMap, HashSet};
@@ -946,8 +947,15 @@ pub struct TasksOverview {
 pub struct ApiDoc;
 
 pub fn build_router(state: AppState) -> Router {
-    let api = Router::new()
+    let public_api = Router::new()
         .route("/health", get(health))
+        .route("/auth/status", get(auth::auth_status))
+        .route("/auth/setup", post(auth::auth_setup))
+        .route("/auth/login", post(auth::auth_login))
+        .route("/auth/logout", post(auth::auth_logout));
+
+    let protected_api = Router::new()
+        .route("/auth/change-password", post(auth::auth_change_password))
         .route("/dashboard/stats", get(dashboard_stats))
         .route("/openapi.json", get(openapi_json))
         .route("/settings", get(get_settings).put(save_settings))
@@ -1045,7 +1053,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/subtitles/subhd/status", get(subtitle_ext::get_subhd_status))
         .route("/subtitles/subhd/cookies", post(subtitle_ext::save_subhd_cookies))
         .route("/llm/usage", get(get_llm_usage).delete(clear_llm_usage))
-        .route("/unmatched", get(list_unmatched));
+        .route("/unmatched", get(list_unmatched))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_auth,
+        ));
+
+    let api = public_api.merge(protected_api);
 
     let mut router = Router::new()
         .nest("/api", api)

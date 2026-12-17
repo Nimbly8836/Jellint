@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
   Activity,
@@ -13,8 +13,10 @@ import {
   Film,
   FolderKanban,
   HelpCircle,
+  KeyRound,
   LayoutDashboard,
   Library,
+  LogOut,
   Moon,
   Palette,
   Search,
@@ -23,18 +25,23 @@ import {
   Subtitles,
   Sun,
   Tv,
+  User,
 } from "lucide-react"
 
 import { CommandPalette } from "@/components/command-palette"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
 import { api } from "@/lib/api"
 import {
@@ -65,11 +72,52 @@ const MOBILE_NAV = [
 export function AppShell() {
   const navigate = useNavigate()
   const location = useLocation()
+  const queryClient = useQueryClient()
   const [prefs, setPrefs] = useState<ThemePreferences>(loadThemePreferences)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [themeOpen, setThemeOpen] = useState(false)
+  const [passwordOpen, setPasswordOpen] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState("")
+  const [newPassword, setNewPassword] = useState("")
+  const [confirmNewPassword, setConfirmNewPassword] = useState("")
+  const [passwordMsg, setPasswordMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [librariesOpen, setLibrariesOpen] = useState(true)
   const [filtersOpen, setFiltersOpen] = useState(true)
+
+  const authQuery = useQuery({
+    queryKey: ["auth-status"],
+    queryFn: api.authStatus,
+    staleTime: 60_000,
+  })
+
+  const logoutMutation = useMutation({
+    mutationFn: api.authLogout,
+    onSuccess: () => {
+      queryClient.setQueryData(["auth-status"], {
+        setup_required: false,
+        authenticated: false,
+        username: null,
+      })
+      queryClient.clear()
+      queryClient.invalidateQueries({ queryKey: ["auth-status"] })
+    },
+  })
+
+  const changePasswordMutation = useMutation({
+    mutationFn: () => api.authChangePassword(currentPassword, newPassword),
+    onSuccess: (res) => {
+      setCurrentPassword("")
+      setNewPassword("")
+      setConfirmNewPassword("")
+      setPasswordMsg({ ok: true, text: res.message })
+    },
+    onError: (err) => {
+      setPasswordMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "修改密码失败",
+      })
+    },
+  })
 
   const healthQuery = useQuery({
     queryKey: ["health"],
@@ -433,6 +481,48 @@ export function AppShell() {
 
         {/* Bottom Utility Dock */}
         <div className="flex flex-col gap-2 px-3 py-3">
+          {authQuery.data?.username && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-sidebar-border/80 bg-background/40 px-2.5 py-1.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <div className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
+                  <User className="size-3.5" />
+                </div>
+                <span
+                  title={authQuery.data.username}
+                  className="truncate text-xs font-medium text-foreground"
+                >
+                  {authQuery.data.username}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => {
+                    setPasswordMsg(null)
+                    setCurrentPassword("")
+                    setNewPassword("")
+                    setConfirmNewPassword("")
+                    setPasswordOpen(true)
+                  }}
+                  aria-label="修改密码"
+                  title="修改管理员密码"
+                >
+                  <KeyRound />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={logoutMutation.isPending}
+                  onClick={() => logoutMutation.mutate()}
+                  aria-label="退出登录"
+                  title="退出登录"
+                >
+                  <LogOut />
+                </Button>
+              </div>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-1 rounded-xl border border-sidebar-border bg-background/40 p-1">
             <Button
               variant="ghost"
@@ -555,6 +645,16 @@ export function AppShell() {
             aria-label="系统设置"
           >
             <Settings />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={logoutMutation.isPending}
+            onClick={() => logoutMutation.mutate()}
+            aria-label="退出登录"
+            title="退出登录"
+          >
+            <LogOut />
           </Button>
         </div>
       </header>
@@ -715,6 +815,90 @@ export function AppShell() {
               </div>
             </div>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Change Password Dialog */}
+      <Dialog open={passwordOpen} onOpenChange={setPasswordOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>修改管理员密码</DialogTitle>
+            <DialogDescription>
+              修改成功后将自动刷新当前会话并让其他设备的旧登录态失效。
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              setPasswordMsg(null)
+              if (!currentPassword) {
+                setPasswordMsg({ ok: false, text: "请输入当前密码" })
+                return
+              }
+              if (newPassword.length < 6) {
+                setPasswordMsg({ ok: false, text: "新密码长度至少需要 6 位" })
+                return
+              }
+              if (newPassword !== confirmNewPassword) {
+                setPasswordMsg({ ok: false, text: "两次输入的新密码不一致" })
+                return
+              }
+              changePasswordMutation.mutate()
+            }}
+            className="flex flex-col gap-4"
+          >
+            {passwordMsg && (
+              <Alert variant={passwordMsg.ok ? "default" : "destructive"}>
+                <AlertDescription>{passwordMsg.text}</AlertDescription>
+              </Alert>
+            )}
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="curr-pw">当前密码</FieldLabel>
+                <Input
+                  id="curr-pw"
+                  type="password"
+                  autoComplete="current-password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="new-pw">新密码</FieldLabel>
+                <Input
+                  id="new-pw"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="至少 6 位字符"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="confirm-new-pw">确认新密码</FieldLabel>
+                <Input
+                  id="confirm-new-pw"
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmNewPassword}
+                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                />
+              </Field>
+            </FieldGroup>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setPasswordOpen(false)}
+              >
+                关闭
+              </Button>
+              <Button type="submit" disabled={changePasswordMutation.isPending}>
+                <KeyRound data-icon="inline-start" />
+                {changePasswordMutation.isPending ? "正在更新..." : "保存新密码"}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
     </div>

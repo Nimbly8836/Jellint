@@ -9,6 +9,18 @@ export interface HealthResponse {
   apple_videotoolbox?: boolean
 }
 
+export interface AuthStatusResponse {
+  setup_required: boolean
+  authenticated: boolean
+  username: string | null
+}
+
+export interface AuthActionResponse {
+  ok: boolean
+  username: string | null
+  message: string
+}
+
 export interface ConnectionTestResponse {
   ok: boolean
   message: string
@@ -831,6 +843,7 @@ export interface DashboardStatsResponse {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
@@ -838,6 +851,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      !path.startsWith("/api/auth/login") &&
+      !path.startsWith("/api/auth/setup")
+    ) {
+      window.dispatchEvent(new CustomEvent("jellint:unauthorized"))
+    }
     let message = `HTTP ${res.status}`
     try {
       const data = (await res.json()) as { error?: string }
@@ -853,9 +873,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 async function requestFormData<T>(path: string, body: FormData): Promise<T> {
   const res = await fetch(path, {
     method: "POST",
+    credentials: "same-origin",
     body,
   })
   if (!res.ok) {
+    if (res.status === 401) {
+      window.dispatchEvent(new CustomEvent("jellint:unauthorized"))
+    }
     let message = `HTTP ${res.status}`
     try {
       const data = (await res.json()) as { error?: string }
@@ -870,6 +894,26 @@ async function requestFormData<T>(path: string, body: FormData): Promise<T> {
 
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
+  authStatus: () => request<AuthStatusResponse>("/api/auth/status"),
+  authSetup: (username: string, password: string) =>
+    request<AuthActionResponse>("/api/auth/setup", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogin: (username: string, password: string) =>
+    request<AuthActionResponse>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogout: () =>
+    request<AuthActionResponse>("/api/auth/logout", {
+      method: "POST",
+    }),
+  authChangePassword: (current_password: string, new_password: string) =>
+    request<AuthActionResponse>("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
   dashboardStats: (scope: DashboardScope = "all", refresh = false) =>
     request<DashboardStatsResponse>(
       `/api/dashboard/stats?scope=${encodeURIComponent(scope)}${
