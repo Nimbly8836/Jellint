@@ -890,6 +890,38 @@ impl Database {
         Ok(res.rows_affected())
     }
 
+    pub async fn update_media_subtitle_status(
+        &self,
+        media_id: i64,
+        subtitle_status: &str,
+        subtitle_summary: Option<&str>,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE media_items SET subtitle_status = ?, subtitle_summary = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(subtitle_status)
+        .bind(subtitle_summary)
+        .bind(media_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_single_subtitle_rejection(
+        &self,
+        media_id: i64,
+        candidate_key: &str,
+    ) -> AppResult<u64> {
+        let res = sqlx::query(
+            "DELETE FROM subtitle_rejections WHERE media_id = ? AND candidate_key = ?",
+        )
+        .bind(media_id)
+        .bind(candidate_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn record_llm_usage(
         &self,

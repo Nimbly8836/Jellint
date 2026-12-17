@@ -1,6 +1,12 @@
 export interface HealthResponse {
   status: string
   version: string
+  arch?: string
+  os?: string
+  ffmpeg_bin?: string
+  hwaccels?: string[]
+  active_hwaccel?: string | null
+  apple_videotoolbox?: boolean
 }
 
 export interface ConnectionTestResponse {
@@ -60,6 +66,58 @@ export interface LlmModelProfile {
   enabled: boolean
 }
 
+export interface AssAppearanceConfig {
+  chinese_font_name: string
+  chinese_font_size: number
+  chinese_primary_color: string
+  chinese_outline_color: string
+  chinese_bold: boolean
+  chinese_outline: number
+  chinese_shadow: number
+  original_font_name: string
+  original_font_size: number
+  original_primary_color: string
+  original_outline_color: string
+  original_bold: boolean
+  original_outline: number
+  original_shadow: number
+  bilingual_margin_v: number
+  note_font_name: string
+  note_font_size: number
+  note_primary_color: string
+  note_outline_color: string
+  note_bold: boolean
+  note_outline: number
+  note_shadow: number
+  note_margin_v: number
+}
+
+export const DEFAULT_ASS_APPEARANCE: AssAppearanceConfig = {
+  chinese_font_name: "Noto Sans CJK SC",
+  chinese_font_size: 64,
+  chinese_primary_color: "#FFFF80",
+  chinese_outline_color: "#000000",
+  chinese_bold: true,
+  chinese_outline: 3,
+  chinese_shadow: 2,
+  original_font_name: "Arial",
+  original_font_size: 46,
+  original_primary_color: "#FFFFFF",
+  original_outline_color: "#000000",
+  original_bold: false,
+  original_outline: 2,
+  original_shadow: 1,
+  bilingual_margin_v: 24,
+  note_font_name: "Noto Sans CJK SC",
+  note_font_size: 46,
+  note_primary_color: "#E6F4FF",
+  note_outline_color: "#000000",
+  note_bold: true,
+  note_outline: 3,
+  note_shadow: 2,
+  note_margin_v: 30,
+}
+
 export interface SubtitleSettings {
   languages: string[]
   auto_download: boolean
@@ -67,6 +125,19 @@ export interface SubtitleSettings {
   skip_if_embedded_chinese: boolean
   subdl_api_key: string
   opensubtitles_api_key: string
+  assrt_token?: string
+  subhd_enabled?: boolean
+  subhd_proxy_url?: string
+  subhd_cookie_dir?: string
+  subhd_notice_url?: string
+  subhd_notice_key?: string
+  subhd_wechat2tg_verify_url?: string
+  r3sub_proxy_url?: string
+  r3sub_username?: string
+  r3sub_password?: string
+  zimuku_enabled?: boolean
+  subtitlecat_enabled?: boolean
+  local_sibling_enabled?: boolean
   convert_trad_to_simp: boolean
   llm_enabled: boolean
   llm_base_url: string
@@ -76,6 +147,14 @@ export interface SubtitleSettings {
   llm_routing_strategy: "failover" | "round_robin" | string
   llm_bilingual_ass: boolean
   llm_cultural_notes: boolean
+  llm_context_lines?: number
+  llm_target_language?: string
+  llm_generate_traditional_opencc?: boolean
+  llm_omit_hi_cues?: boolean
+  llm_cue_guard_url?: string
+  llm_output_format?: "ass" | "srt" | string
+  llm_ass_style?: AssAppearanceConfig
+  llm_notify_webhook_url?: string
   llm_review_enabled: boolean
   llm_auto_accept_score: number
   llm_review_min_score: number
@@ -84,6 +163,58 @@ export interface SubtitleSettings {
   llm_min_interval_ms: number
   timing_validation_enabled: boolean
   timing_auto_shift: boolean
+  timing_fail_closed?: boolean
+}
+
+export interface SubhdSessionStatus {
+  has_cookie_file: boolean
+  cookie_path: string
+  using_proxy: boolean
+  wechat2tg_verify_url: string
+}
+
+export interface UploadedSubtitleItem {
+  original_filename: string
+  detected_language: string
+  season: number | null
+  episode: number | null
+  saved_path: string | null
+  overwritten: boolean
+  status: "saved" | "skipped" | "failed" | string
+  message: string
+}
+
+export interface UploadSubtitlesResponse {
+  saved_count: number
+  skipped_count: number
+  items: UploadedSubtitleItem[]
+  message: string
+}
+
+export interface SeasonReplacePlanItem {
+  archive_member: string
+  season: number | null
+  episode: number | null
+  language: string
+  target_video: string | null
+  target_subtitle: string | null
+  will_overwrite: boolean
+  existing_sha256: string | null
+  status: "ready" | "unmatched" | string
+}
+
+export interface SeasonReplacePreviewResponse {
+  ready_count: number
+  unmatched_count: number
+  items: SeasonReplacePlanItem[]
+  message: string
+}
+
+export interface SeasonReplaceApplyResponse {
+  replaced_count: number
+  rolled_back: boolean
+  backed_up_count: number
+  message: string
 }
 
 export interface AutopilotSettings {
@@ -719,6 +850,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T
 }
 
+async function requestFormData<T>(path: string, body: FormData): Promise<T> {
+  const res = await fetch(path, {
+    method: "POST",
+    body,
+  })
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`
+    try {
+      const data = (await res.json()) as { error?: string }
+      if (data.error) message = data.error
+    } catch {
+      // ignore non-json error bodies
+    }
+    throw new Error(message)
+  }
+  return (await res.json()) as T
+}
+
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
   dashboardStats: (scope: DashboardScope = "all", refresh = false) =>
@@ -970,19 +1119,23 @@ export const api = {
     episode?: number,
     mediaType?: string,
     mediaId?: number,
-    relativePath?: string
-  ) =>
-    request<SubtitleCandidate[]>(
-      `/api/subtitles/search?title=${encodeURIComponent(title)}${
-        tmdbId ? `&tmdb_id=${tmdbId}` : ""
-      }${mediaId ? `&media_id=${mediaId}` : ""}${
-        mediaType ? `&media_type=${encodeURIComponent(mediaType)}` : ""
-      }${
-        relativePath ? `&relative_path=${encodeURIComponent(relativePath)}` : ""
-      }&lang=${encodeURIComponent(lang)}${
-        season !== undefined ? `&season=${season}` : ""
-      }${episode !== undefined ? `&episode=${episode}` : ""}`
-    ),
+    relativePath?: string,
+    providers?: string[],
+    keyword?: string
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set("title", title)
+    if (tmdbId) qs.set("tmdb_id", String(tmdbId))
+    if (mediaId) qs.set("media_id", String(mediaId))
+    if (mediaType) qs.set("media_type", mediaType)
+    if (relativePath) qs.set("relative_path", relativePath)
+    qs.set("lang", lang)
+    if (season !== undefined) qs.set("season", String(season))
+    if (episode !== undefined) qs.set("episode", String(episode))
+    if (providers && providers.length > 0) qs.set("providers", providers.join(","))
+    if (keyword && keyword.trim()) qs.set("keyword", keyword.trim())
+    return request<SubtitleCandidate[]>(`/api/subtitles/search?${qs.toString()}`)
+  },
   rejectSubtitle: (payload: {
     media_id: number
     provider: string
@@ -1000,15 +1153,61 @@ export const api = {
   clearSubtitleRejections: (
     mediaId: number,
     relativePath?: string,
-    episode?: number
+    episode?: number,
+    candidateKey?: string
   ) => {
     const qs = new URLSearchParams()
     if (relativePath) qs.set("relative_path", relativePath)
     if (episode !== undefined) qs.set("episode", String(episode))
+    if (candidateKey) qs.set("candidate_key", candidateKey)
     const q = qs.toString()
     return request<RejectSubtitleResponse>(
       `/api/subtitles/rejections/${mediaId}${q ? `?${q}` : ""}`,
       { method: "DELETE" }
+    )
+  },
+  getSubhdStatus: () => request<SubhdSessionStatus>("/api/subtitles/subhd/status"),
+  saveSubhdCookies: (cookies: string) =>
+    request<SubhdSessionStatus>("/api/subtitles/subhd/cookies", {
+      method: "POST",
+      body: JSON.stringify({ cookies }),
+    }),
+  uploadSubtitles: (
+    mediaId: number,
+    files: File[],
+    overrides?: Array<{
+      filename: string
+      language?: string
+      season?: number | null
+      episode?: number | null
+    }>
+  ) => {
+    const fd = new FormData()
+    if (overrides && overrides.length > 0) {
+      fd.append("overrides", JSON.stringify(overrides))
+    }
+    for (const file of files) {
+      fd.append("file", file, file.name)
+    }
+    return requestFormData<UploadSubtitlesResponse>(
+      `/api/media/${mediaId}/subtitles/upload`,
+      fd
+    )
+  },
+  previewSeasonReplace: (mediaId: number, archive: File) => {
+    const fd = new FormData()
+    fd.append("file", archive, archive.name)
+    return requestFormData<SeasonReplacePreviewResponse>(
+      `/api/media/${mediaId}/subtitles/season-replace/preview`,
+      fd
+    )
+  },
+  applySeasonReplace: (mediaId: number, archive: File) => {
+    const fd = new FormData()
+    fd.append("file", archive, archive.name)
+    return requestFormData<SeasonReplaceApplyResponse>(
+      `/api/media/${mediaId}/subtitles/season-replace/apply`,
+      fd
     )
   },
   downloadSubtitle: (payload: {
@@ -1322,6 +1521,20 @@ export function jellyfinPlayUrl(
   const itemId = jellyfinItemId?.trim()
   if (!base || !itemId) return null
   return `${base}/web/index.html#!/details?id=${encodeURIComponent(itemId)}`
+}
+
+export function canonicalSubtitleRejectionKey(
+  provider: string,
+  id: string,
+  downloadUrl: string
+): string {
+  const prov = provider.trim().toLowerCase()
+  const trimmedId = id.trim()
+  if (trimmedId && !trimmedId.startsWith("http")) {
+    return `${prov}:${trimmedId}`
+  }
+  const baseUrl = (downloadUrl.split("?")[0] ?? downloadUrl).trim()
+  return `${prov}:${baseUrl}`
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

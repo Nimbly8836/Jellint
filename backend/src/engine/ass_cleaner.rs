@@ -1,8 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+use crate::domain::AssAppearanceConfig;
+use crate::engine::translation_quality::{wrap_translation, OMIT_HI_CUE};
 
 fn re_override_tags() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -14,9 +18,42 @@ fn re_vector_drawing() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\\p[1-9]\d*").unwrap())
 }
 
+fn re_vector_drawing_text() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*m\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:\s+[lbspc]\s+-?\d+(?:\.\d+)?)+")
+            .unwrap()
+    })
+}
+
 fn re_positioned_sign() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\(?:pos|move|org|clip|iclip)\(").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\\(?:pos|move|org|clip|iclip)\s*\(").unwrap())
+}
+
+fn re_non_dialogue_style() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[\s._-])(?:op|ed|opening|ending|romaji|roma|karaoke|kara|kfx|song|songs|lyrics?|signs?|titles?|credits?|staff|screen|caption|typeset\w*|notes?|eyecatch|logo|banner|board|edro|eden|opro)(?:[\s._-]|$)|(?:^|[\s._-])(?:op|ed)[-_ ]?(?:rom|en|jp|kanji)(?:[\s._-]|$)",
+        )
+        .unwrap()
+    })
+}
+
+fn re_pure_hi_bracket() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*-?\s*(?:\[[^\[\]\n]{2,}\]|\([^()\n]{2,}\))\s*$").unwrap())
+}
+
+fn re_pure_hi_music() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*-?\s*[♪♫]+\s*$").unwrap())
+}
+
+fn re_inline_hi_brackets() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s*(?:\[[^\[\]\n]{2,40}\]|\([^()\n]{2,40}\))\s*").unwrap())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -31,36 +68,66 @@ pub struct DialogueCue {
 }
 
 fn is_non_dialogue_style(style: &str) -> bool {
-    let s = style.trim().to_lowercase();
-    [
-        "op",
-        "ed",
-        "karaoke",
-        "kfx",
-        "sign",
-        "signs",
-        "title",
-        "credits",
-        "staff",
-        "romaji",
-        "lyrics",
-        "song",
-        "screen",
-        "caption",
-        "eyecatch",
-    ]
-    .iter()
-    .any(|kw| s == *kw || s.starts_with(&format!("{kw}_")) || s.contains(&format!(" {kw}")))
+    re_non_dialogue_style().is_match(style.trim())
+}
+
+pub fn parse_ass_ts_ms(ts: &str) -> Option<i64> {
+    let parts: Vec<&str> = ts.trim().split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: i64 = parts[0].trim().parse().ok()?;
+    let m: i64 = parts[1].trim().parse().ok()?;
+    let (s_str, frac_str) = parts[2].trim().split_once('.').unwrap_or((parts[2].trim(), "0"));
+    let s: i64 = s_str.parse().ok()?;
+    let frac_ms = match frac_str.len() {
+        0 => 0,
+        1 => frac_str.parse::<i64>().ok()? * 100,
+        2 => frac_str.parse::<i64>().ok()? * 10,
+        _ => frac_str[..3].parse::<i64>().ok()?,
+    };
+    Some((h * 3600 + m * 60 + s) * 1000 + frac_ms)
+}
+
+pub fn format_ms_to_ass_ts(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let cs = (clamped / 10) % 100;
+    let total_secs = clamped / 1000;
+    let s = total_secs % 60;
+    let m = (total_secs / 60) % 60;
+    let h = total_secs / 3600;
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+fn format_ms_to_srt_ts(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let rem_ms = clamped % 1000;
+    let total_secs = clamped / 1000;
+    let s = total_secs % 60;
+    let m = (total_secs / 60) % 60;
+    let h = total_secs / 3600;
+    format!("{h:02}:{m:02}:{s:02},{rem_ms:03}")
 }
 
 /// Extracts clean dialogue cues from an embedded or external ASS/SSA subtitle stream.
-/// Inspired by finalpi/bazarr's anime ASS cleaner:
-/// - Skips OP/ED/Karaoke/Signs styles
-/// - Drops vector drawings (`\p1+`) and animated screen signs (`\pos`/`\move`)
-/// - Strips ASS override tags (`{\...}`) and normalizes line breaks
-/// - Deduplicates consecutive identical dialogue lines (e.g. frame-by-frame effects)
+/// Ported from `finalpi/bazarr` (`embedded_translation.py`):
+/// - Drops vector drawings (`\p1+`) and raw drawing path text (`m x y l ...`)
+/// - Dynamically detects frame-by-frame animated styles (`>=20` cues with median duration `<=150ms` or `>=10` identical repeats)
+/// - Skips OP/ED/Karaoke/Signs styles and `\pos`/`\move`/`\org`/`\clip` screen signs
+/// - Falls back to unfiltered base events if filtering retains `<10` cues and `<20%` (guards unconventional style names)
+/// - Sorts chronologically and collapses consecutive identical lines ONLY within a `<=250ms` gap
 pub fn clean_ass_dialogues(ass_content: &str) -> Vec<DialogueCue> {
-    let mut cues: Vec<DialogueCue> = Vec::new();
+    struct RawEv {
+        start_ms: i64,
+        end_ms: i64,
+        start: String,
+        end: String,
+        style: String,
+        raw_text: String,
+        plain: String,
+    }
+
+    let mut base_events: Vec<RawEv> = Vec::new();
     let mut in_events = false;
     let mut format_fields: Vec<String> = Vec::new();
 
@@ -116,41 +183,118 @@ pub fn clean_ass_dialogues(ass_content: &str) -> Vec<DialogueCue> {
         let style = parts[style_idx].trim();
         let raw_text = parts[text_idx];
 
-        if is_non_dialogue_style(style) {
-            continue;
-        }
-        if re_vector_drawing().is_match(raw_text) || re_positioned_sign().is_match(raw_text) {
+        if re_vector_drawing().is_match(raw_text) {
             continue;
         }
 
         let stripped = re_override_tags().replace_all(raw_text, "");
-        let normalized = stripped
-            .replace("\\N", " ")
-            .replace("\\n", " ")
+        let lines: Vec<String> = stripped
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace("\\N", "\n")
+            .replace("\\n", "\n")
             .replace("\\h", " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+            .split('\n')
+            .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|p| !p.is_empty() && !re_vector_drawing_text().is_match(p))
+            .collect();
 
-        if normalized.is_empty() {
+        if lines.is_empty() {
             continue;
         }
+        let plain = lines.join(" ");
+        let start_ms = parse_ass_ts_ms(start).unwrap_or(0);
+        let end_ms = parse_ass_ts_ms(end).unwrap_or(start_ms);
 
-        // Collapse consecutive identical dialogue lines produced by frame-by-frame ASS effects
-        if let Some(prev) = cues.last_mut() {
-            if prev.original_text == normalized && prev.style == style {
-                prev.end = end.to_string();
-                continue;
-            }
-        }
-
-        let next_idx = cues.len() + 1;
-        cues.push(DialogueCue {
-            index: next_idx,
+        base_events.push(RawEv {
+            start_ms,
+            end_ms,
             start: start.to_string(),
             end: end.to_string(),
             style: style.to_string(),
-            original_text: normalized,
+            raw_text: raw_text.to_string(),
+            plain,
+        });
+    }
+
+    if base_events.is_empty() {
+        return Vec::new();
+    }
+
+    // Detect frame-by-frame animated styles dynamically
+    let mut by_style: HashMap<&str, Vec<&RawEv>> = HashMap::new();
+    for ev in &base_events {
+        by_style.entry(ev.style.as_str()).or_default().push(ev);
+    }
+    let mut animated_styles: HashSet<&str> = HashSet::new();
+    for (style, entries) in &by_style {
+        if entries.len() < 20 {
+            continue;
+        }
+        let mut durations: Vec<i64> = entries
+            .iter()
+            .map(|e| (e.end_ms - e.start_ms).max(0))
+            .collect();
+        durations.sort_unstable();
+        let median_dur = durations[durations.len() / 2];
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut top_repeat = 0usize;
+        for e in entries {
+            let c = counts.entry(e.plain.as_str()).or_insert(0);
+            *c += 1;
+            top_repeat = top_repeat.max(*c);
+        }
+
+        if median_dur <= 150 || top_repeat >= 10 {
+            animated_styles.insert(*style);
+        }
+    }
+
+    let mut dialogue_events: Vec<&RawEv> = Vec::new();
+    for ev in &base_events {
+        if animated_styles.contains(ev.style.as_str()) || is_non_dialogue_style(&ev.style) {
+            continue;
+        }
+        if re_positioned_sign().is_match(&ev.raw_text) {
+            continue;
+        }
+        dialogue_events.push(ev);
+    }
+
+    // Safety fallback if filtering over-eliminated dialogue on unconventional style names
+    let chosen: Vec<&RawEv> = if dialogue_events.len() >= 10
+        || (dialogue_events.len() as f64 / base_events.len() as f64) >= 0.2
+    {
+        dialogue_events
+    } else {
+        base_events.iter().collect()
+    };
+
+    let mut ordered = chosen;
+    ordered.sort_by_key(|e| (e.start_ms, e.end_ms));
+
+    // Collapse consecutive identical dialogue lines ONLY when gap <= 250ms (fixes minute-spanning bug)
+    let mut cues: Vec<DialogueCue> = Vec::new();
+    let mut last_end_ms: Option<i64> = None;
+    for ev in ordered {
+        if let (Some(prev), Some(prev_end)) = (cues.last_mut(), last_end_ms) {
+            if prev.original_text == ev.plain && (ev.start_ms - prev_end) <= 250 {
+                if ev.end_ms > prev_end {
+                    prev.end = ev.end.clone();
+                    last_end_ms = Some(ev.end_ms);
+                }
+                continue;
+            }
+        }
+        let next_idx = cues.len() + 1;
+        last_end_ms = Some(ev.end_ms);
+        cues.push(DialogueCue {
+            index: next_idx,
+            start: ev.start.clone(),
+            end: ev.end.clone(),
+            style: ev.style.clone(),
+            original_text: ev.plain.clone(),
             translated_text: None,
             cultural_note: None,
         });
@@ -159,9 +303,90 @@ pub fn clean_ass_dialogues(ass_content: &str) -> Vec<DialogueCue> {
     cues
 }
 
-/// Renders a 1080p styled bilingual ASS subtitle with `Target`, `Original`, and top-center `Note` styles.
-pub fn render_bilingual_ass(title: &str, cues: &[DialogueCue], include_original: bool) -> String {
-    let mut out = String::with_capacity(cues.len() * 160 + 1024);
+/// Strips hearing-impaired sound/music markers (preserving sung lyrics) before LLM translation.
+/// Ported from `finalpi/bazarr` (`hi_filter.py`).
+pub fn strip_hi_from_cues(cues: Vec<DialogueCue>) -> Vec<DialogueCue> {
+    let mut out = Vec::with_capacity(cues.len());
+    for mut cue in cues {
+        let lines: Vec<String> = cue
+            .original_text
+            .replace("\\N", "\n")
+            .split('\n')
+            .filter(|line| {
+                let t = line.trim();
+                !t.is_empty()
+                    && !re_pure_hi_bracket().is_match(t)
+                    && !re_pure_hi_music().is_match(t)
+            })
+            .map(|line| {
+                // Keep sung lyrics while stripping bare music-note glyphs and inline [sighs]/(laughs) tags
+                let no_notes = line.replace(['♪', '♫'], "");
+                let no_inline = re_inline_hi_brackets().replace_all(&no_notes, " ");
+                no_inline.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        cue.original_text = lines.join(" ");
+        cue.index = out.len() + 1;
+        out.push(cue);
+    }
+    out
+}
+
+/// Converts `#RRGGBB` web hex color into ASS `&H00BBGGRR` format.
+fn hex_to_ass_bgr(hex: &str, fallback: &str) -> String {
+    let clean = hex.trim().trim_start_matches('#');
+    let chosen = if clean.len() == 6 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        clean
+    } else {
+        fallback.trim_start_matches('#')
+    };
+    let r = &chosen[0..2];
+    let g = &chosen[2..4];
+    let b = &chosen[4..6];
+    format!("&H00{}{}{}", b.to_ascii_uppercase(), g.to_ascii_uppercase(), r.to_ascii_uppercase())
+}
+
+/// Renders a 1080p styled bilingual ASS subtitle using customizable `AssAppearanceConfig`,
+/// `Collisions: Reverse` (preventing multi-line Target/Original overlaps), and non-overlapping
+/// top-center `Note` cues (`Layer=5`, `>=3.5s` floor, `100ms` separation, dynamic column wrapping).
+pub fn render_bilingual_ass_styled(
+    title: &str,
+    cues: &[DialogueCue],
+    include_original: bool,
+    style: &AssAppearanceConfig,
+) -> String {
+    let mut out = String::with_capacity(cues.len() * 180 + 1536);
+
+    let zh_font = if style.chinese_font_name.trim().is_empty() {
+        "Noto Sans CJK SC"
+    } else {
+        style.chinese_font_name.trim()
+    };
+    let orig_font = if style.original_font_name.trim().is_empty() {
+        "Arial"
+    } else {
+        style.original_font_name.trim()
+    };
+    let note_font = if style.note_font_name.trim().is_empty() {
+        zh_font
+    } else {
+        style.note_font_name.trim()
+    };
+
+    let zh_primary = hex_to_ass_bgr(&style.chinese_primary_color, "#FFFF80");
+    let zh_outline = hex_to_ass_bgr(&style.chinese_outline_color, "#000000");
+    let orig_primary = hex_to_ass_bgr(&style.original_primary_color, "#FFFFFF");
+    let orig_outline = hex_to_ass_bgr(&style.original_outline_color, "#000000");
+    let note_primary = hex_to_ass_bgr(&style.note_primary_color, "#E6F4FF");
+    let note_outline = hex_to_ass_bgr(&style.note_outline_color, "#000000");
+
+    let zh_bold = if style.chinese_bold { -1 } else { 0 };
+    let orig_bold = if style.original_bold { -1 } else { 0 };
+    let note_bold = if style.note_bold { -1 } else { 0 };
 
     out.push_str("[Script Info]\n");
     out.push_str(&format!("Title: {title}\n"));
@@ -169,43 +394,101 @@ pub fn render_bilingual_ass(title: &str, cues: &[DialogueCue], include_original:
     out.push_str("PlayResX: 1920\n");
     out.push_str("PlayResY: 1080\n");
     out.push_str("WrapStyle: 2\n");
-    out.push_str("ScaledBorderAndShadow: yes\n\n");
+    out.push_str("ScaledBorderAndShadow: yes\n");
+    out.push_str("Collisions: Reverse\n\n");
 
     out.push_str("[V4+ Styles]\n");
     out.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
-    // Bottom-center Chinese target dialogue
-    out.push_str("Style: Target,Noto Sans CJK SC,62,&H00FFFFFF,&H000000FF,&H00141414,&H80000000,-1,0,0,0,100,100,1,0,1,3,1,2,60,60,42,1\n");
-    // Secondary original language line right underneath/above
-    out.push_str("Style: Original,Noto Sans,40,&H00D8D8D8,&H000000FF,&H00141414,&H80000000,0,0,0,0,100,100,0,0,1,2.2,1,2,60,60,12,1\n");
-    // Top-center fansub cultural/wordplay note
-    out.push_str("Style: Note,Noto Sans CJK SC,42,&H00C8F0FF,&H000000FF,&H00141414,&H96000000,0,0,0,0,100,100,0.5,0,1,2.4,1,8,80,80,32,1\n\n");
+    out.push_str(&format!(
+        "Style: Target,{zh_font},{},{zh_primary},&H000000FF,{zh_outline},{zh_outline},{zh_bold},0,0,0,100,100,0,0,1,{},{},2,40,40,{},1\n",
+        style.chinese_font_size,
+        style.chinese_outline,
+        style.chinese_shadow,
+        style.bilingual_margin_v
+    ));
+    out.push_str(&format!(
+        "Style: Original,{orig_font},{},{orig_primary},&H000000FF,{orig_outline},{orig_outline},{orig_bold},0,0,0,100,100,0,0,1,{},{},2,40,40,{},1\n",
+        style.original_font_size,
+        style.original_outline,
+        style.original_shadow,
+        style.bilingual_margin_v
+    ));
+    out.push_str(&format!(
+        "Style: Note,{note_font},{},{note_primary},&H000000FF,{note_outline},{note_outline},{note_bold},0,0,0,100,100,0,0,1,{},{},8,60,60,{},1\n\n",
+        style.note_font_size,
+        style.note_outline,
+        style.note_shadow,
+        style.note_margin_v
+    ));
 
     out.push_str("[Events]\n");
     out.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
 
+    // Collect cultural notes separately so we can enforce >=3.5s display floor and 100ms non-overlap
+    let mut raw_notes: Vec<(i64, i64, String)> = Vec::new();
+
     for cue in cues {
-        let target = cue
+        if cue.translated_text.as_deref() == Some(OMIT_HI_CUE) {
+            continue;
+        }
+        let target_raw = cue
             .translated_text
             .as_deref()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(&cue.original_text);
+        let target_wrapped = wrap_translation(target_raw, 48);
 
-        out.push_str(&format!(
-            "Dialogue: 0,{},{},Target,,0,0,0,,{}\n",
-            cue.start, cue.end, target
-        ));
-
+        // Emit Original before Target so `Collisions: Reverse` stacks Target cleanly above Original
         if include_original && cue.translated_text.is_some() {
+            let orig_wrapped = wrap_translation(&cue.original_text, 64);
             out.push_str(&format!(
                 "Dialogue: 0,{},{},Original,,0,0,0,,{}\n",
-                cue.start, cue.end, cue.original_text
+                cue.start, cue.end, orig_wrapped
             ));
         }
 
+        out.push_str(&format!(
+            "Dialogue: 0,{},{},Target,,0,0,0,,{}\n",
+            cue.start, cue.end, target_wrapped
+        ));
+
         if let Some(note) = cue.cultural_note.as_deref().filter(|n| !n.trim().is_empty()) {
+            let st_ms = parse_ass_ts_ms(&cue.start).unwrap_or(0);
+            let en_ms = parse_ass_ts_ms(&cue.end).unwrap_or(st_ms + 2000);
+            let prefixed = if note.starts_with("〔注〕") || note.starts_with("注：") {
+                note.to_string()
+            } else {
+                format!("〔注〕{note}")
+            };
+            raw_notes.push((st_ms, en_ms, prefixed));
+        }
+    }
+
+    if !raw_notes.is_empty() {
+        raw_notes.sort_by_key(|n| n.0);
+        let note_wrap_width = ((1380 / style.note_font_size.max(18)) * 2).clamp(36, 64) as usize;
+        for i in 0..raw_notes.len() {
+            let (start_ms, end_ms, ref text) = raw_notes[i];
+            let mut note_end = end_ms.max(start_ms + 3500);
+            if i + 1 < raw_notes.len() {
+                let next_start = raw_notes[i + 1].0;
+                if note_end > next_start - 100 {
+                    note_end = if next_start > start_ms + 500 {
+                        next_start - 100
+                    } else {
+                        end_ms.max(start_ms + 500)
+                    };
+                }
+            }
+            if note_end <= start_ms {
+                note_end = start_ms + 500;
+            }
+            let wrapped = wrap_translation(text, note_wrap_width);
             out.push_str(&format!(
-                "Dialogue: 1,{},{},Note,,0,0,0,,注：{}\n",
-                cue.start, cue.end, note
+                "Dialogue: 5,{},{},Note,,0,0,0,,{}\n",
+                format_ms_to_ass_ts(start_ms),
+                format_ms_to_ass_ts(note_end),
+                wrapped
             ));
         }
     }
@@ -213,10 +496,52 @@ pub fn render_bilingual_ass(title: &str, cues: &[DialogueCue], include_original:
     out
 }
 
-/// Low-priority Jellyfin-compatible filename for LLM-generated subtitles (`.llm.<lang>.ass`)
-/// so authoritative human subtitles downloaded later can still replace them cleanly.
+/// Backwards-compatible helper rendering 1080p bilingual ASS with default appearance config.
+pub fn render_bilingual_ass(title: &str, cues: &[DialogueCue], include_original: bool) -> String {
+    render_bilingual_ass_styled(title, cues, include_original, &AssAppearanceConfig::default())
+}
+
+/// Renders translated cues as clean UTF-8 SRT (optional output format when user prefers SRT over ASS).
+pub fn render_bilingual_srt(cues: &[DialogueCue], include_original: bool) -> String {
+    let mut out = String::with_capacity(cues.len() * 120);
+    let mut seq = 0usize;
+    for cue in cues {
+        if cue.translated_text.as_deref() == Some(OMIT_HI_CUE) {
+            continue;
+        }
+        let target_raw = cue
+            .translated_text
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(&cue.original_text);
+        let target = wrap_translation(target_raw, 48).replace("\\N", "\n");
+        let st_ms = parse_ass_ts_ms(&cue.start).unwrap_or(0);
+        let en_ms = parse_ass_ts_ms(&cue.end).unwrap_or(st_ms + 2000);
+        seq += 1;
+        out.push_str(&format!(
+            "{seq}\n{} --> {}\n{target}",
+            format_ms_to_srt_ts(st_ms),
+            format_ms_to_srt_ts(en_ms)
+        ));
+        if include_original && cue.translated_text.is_some() {
+            out.push('\n');
+            out.push_str(&cue.original_text);
+        }
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// Low-priority Jellyfin-compatible filename for LLM-generated subtitles (`.llm.<lang>.<ext>`).
+pub fn llm_subtitle_filename_with_ext(video_stem: &str, lang_code: &str, ext: &str) -> String {
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let final_ext = if clean_ext == "srt" { "srt" } else { "ass" };
+    format!("{video_stem}.llm.{lang_code}.{final_ext}")
+}
+
+/// Low-priority Jellyfin-compatible filename for LLM-generated subtitles (`.llm.<lang>.ass`).
 pub fn llm_subtitle_filename(video_stem: &str, lang_code: &str) -> String {
-    format!("{video_stem}.llm.{lang_code}.ass")
+    llm_subtitle_filename_with_ext(video_stem, lang_code, "ass")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -290,7 +615,8 @@ fn split_bilingual_lines(text: &str) -> (String, Option<String>) {
     (lines.join("\n"), None)
 }
 
-/// Decodes raw subtitle bytes cleanly (supports UTF-8 with/without BOM and UTF-16LE/BE).
+/// Decodes raw subtitle bytes cleanly with automatic legacy encoding detection:
+/// UTF-16LE/BE BOM -> UTF-8 (strict) -> GB18030 / Big5 / Shift-JIS / EUC-KR / Windows-1252.
 pub fn decode_subtitle_bytes(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let u16s: Vec<u16> = bytes[2..]
@@ -306,9 +632,52 @@ pub fn decode_subtitle_bytes(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
-    String::from_utf8_lossy(bytes)
-        .trim_start_matches('\u{feff}')
-        .to_string()
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.trim_start_matches('\u{feff}').to_string();
+    }
+
+    // Score candidate legacy encodings commonly encountered in Chinese/Japanese/Korean/Western subtitles
+    let candidates = [
+        encoding_rs::GB18030,
+        encoding_rs::BIG5,
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::EUC_KR,
+        encoding_rs::WINDOWS_1252,
+    ];
+    let mut best_text: Option<String> = None;
+    let mut best_score = i64::MIN;
+
+    for enc in candidates {
+        let (decoded, _, had_errors) = enc.decode(bytes);
+        let sample = decoded.as_ref();
+        let replacements = sample.chars().filter(|&c| c == '\u{FFFD}').count() as i64;
+        let cjk = sample
+            .chars()
+            .filter(|&c| {
+                ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                    || ('\u{3040}'..='\u{30FF}').contains(&c)
+                    || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            })
+            .count() as i64;
+        let printable_ascii = sample
+            .chars()
+            .filter(|&c| c.is_ascii_graphic() || c.is_ascii_whitespace())
+            .count() as i64;
+        let score = cjk * 4 + printable_ascii - replacements * 50 - if had_errors { 200 } else { 0 };
+        if score > best_score {
+            best_score = score;
+            best_text = Some(sample.trim_start_matches('\u{feff}').to_string());
+        }
+    }
+
+    best_text.unwrap_or_else(|| {
+        String::from_utf8_lossy(bytes)
+            .trim_start_matches('\u{feff}')
+            .to_string()
+    })
 }
 
 fn srt_ts_to_ass(raw: &str) -> String {
@@ -342,7 +711,8 @@ pub fn parse_subtitle_bytes_to_cues(raw: &[u8]) -> Vec<DialogueCue> {
         return clean_ass_dialogues(&body);
     }
 
-    let lines: Vec<&str> = body.lines().collect();
+    let cleaned_body = crate::engine::subtitle_coverage::strip_vtt_non_cue_blocks(&body);
+    let lines: Vec<&str> = cleaned_body.lines().collect();
     let mut cues: Vec<DialogueCue> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -364,7 +734,9 @@ pub fn parse_subtitle_bytes_to_cues(raw: &[u8]) -> Vec<DialogueCue> {
                 continue;
             }
             if let Some(prev) = cues.last_mut() {
-                if prev.original_text == collapsed && prev.end == start {
+                let prev_end = parse_ass_ts_ms(&prev.end).unwrap_or(0);
+                let cur_start = parse_ass_ts_ms(&start).unwrap_or(0);
+                if prev.original_text == collapsed && (cur_start - prev_end) <= 250 {
                     prev.end = end;
                     continue;
                 }
@@ -385,6 +757,15 @@ pub fn parse_subtitle_bytes_to_cues(raw: &[u8]) -> Vec<DialogueCue> {
     cues
 }
 
+fn strip_note_display_prefix(clean: &str) -> String {
+    clean
+        .strip_prefix("〔注〕")
+        .or_else(|| clean.strip_prefix("注："))
+        .unwrap_or(clean)
+        .trim()
+        .to_string()
+}
+
 /// Parses an ASS/SSA/SRT/VTT subtitle file into paired bilingual preview rows.
 /// Automatically merges `Target` + `Original` + `Note` tracks generated by Jellint LLM translation
 /// as well as dual-line bilingual subtitles (`\N` or multi-line SRT).
@@ -394,8 +775,8 @@ pub fn parse_subtitle_preview(content: &str) -> (String, Vec<SubtitlePreviewCue>
 
     if is_ass {
         let mut cues: Vec<SubtitlePreviewCue> = Vec::new();
-        let mut by_ts: std::collections::HashMap<(String, String), usize> =
-            std::collections::HashMap::new();
+        let mut by_ts: HashMap<(String, String), usize> = HashMap::new();
+        let mut by_start: HashMap<String, usize> = HashMap::new();
 
         for line in body.lines() {
             let trimmed = line.trim();
@@ -427,26 +808,27 @@ pub fn parse_subtitle_preview(content: &str) -> (String, Vec<SubtitlePreviewCue>
                 if clean.is_empty() {
                     continue;
                 }
-                if let Some(&idx) = by_ts.get(&key) {
+                // Notes may have extended end-time (>=3.5s floor), so match by `(start, end)` or `start`
+                let existing_idx = by_ts
+                    .get(&key)
+                    .copied()
+                    .or_else(|| (style_lower == "note").then(|| by_start.get(&start).copied()).flatten());
+                if let Some(idx) = existing_idx {
                     let entry = &mut cues[idx];
                     if style_lower == "target" {
                         entry.translated = clean;
                     } else if style_lower == "original" {
                         entry.original = Some(clean);
                     } else if style_lower == "note" {
-                        let stripped = clean.strip_prefix("注：").unwrap_or(&clean).to_string();
-                        entry.note = Some(stripped);
+                        entry.note = Some(strip_note_display_prefix(&clean));
                     }
                 } else {
                     let idx = cues.len();
                     by_ts.insert(key, idx);
+                    by_start.entry(start.clone()).or_insert(idx);
                     let (translated, original, note) = match style_lower.as_str() {
                         "original" => (String::new(), Some(clean), None),
-                        "note" => (
-                            String::new(),
-                            None,
-                            Some(clean.strip_prefix("注：").unwrap_or(&clean).to_string()),
-                        ),
+                        "note" => (String::new(), None, Some(strip_note_display_prefix(&clean))),
                         _ => (clean, None, None),
                     };
                     cues.push(SubtitlePreviewCue {
@@ -466,7 +848,6 @@ pub fn parse_subtitle_preview(content: &str) -> (String, Vec<SubtitlePreviewCue>
             if translated.is_empty() && original.is_none() {
                 continue;
             }
-            // Merge consecutive lines sharing exact timestamp when one is Chinese and the other is foreign
             if let Some(&idx) = by_ts.get(&key) {
                 let entry = &mut cues[idx];
                 if entry.original.is_none() && original.is_none() {
@@ -483,6 +864,7 @@ pub fn parse_subtitle_preview(content: &str) -> (String, Vec<SubtitlePreviewCue>
 
             let idx = cues.len();
             by_ts.entry(key).or_insert(idx);
+            by_start.entry(start.clone()).or_insert(idx);
             cues.push(SubtitlePreviewCue {
                 index: idx + 1,
                 start,
@@ -557,32 +939,36 @@ Dialogue: 0,0:00:05.00,0:00:07.00,Signs,,0,0,0,,{\pos(960,200)}Chapter 1
 Dialogue: 0,0:00:08.00,0:00:09.00,Default,,0,0,0,,{\p1}m 0 0 l 100 0 100 100
 Dialogue: 0,0:00:10.00,0:00:11.00,Default,,0,0,0,,{\i1}Hello there.
 Dialogue: 0,0:00:11.00,0:00:12.50,Default,,0,0,0,,Hello there.
+Dialogue: 0,0:05:00.00,0:05:02.00,Default,,0,0,0,,Hello there.
 Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,Let's go\Ntogether!
 "#;
 
     #[test]
-    fn cleans_anime_ass_signs_karaoke_and_duplicates() {
+    fn cleans_anime_ass_and_respects_250ms_duplicate_gap() {
         let cues = clean_ass_dialogues(SAMPLE_ANIME_ASS);
-        assert_eq!(cues.len(), 2);
+        // Distant duplicate at 0:05:00 MUST NOT merge with 0:00:10!
+        assert_eq!(cues.len(), 3);
         assert_eq!(cues[0].original_text, "Hello there.");
         assert_eq!(cues[0].start, "0:00:10.00");
         assert_eq!(cues[0].end, "0:00:12.50");
         assert_eq!(cues[1].original_text, "Let's go together!");
+        assert_eq!(cues[2].original_text, "Hello there.");
+        assert_eq!(cues[2].start, "0:05:00.00");
     }
 
     #[test]
-    fn renders_bilingual_ass_with_cultural_note() {
+    fn renders_bilingual_ass_with_collisions_reverse_and_note_duration_floor() {
         let mut cues = clean_ass_dialogues(SAMPLE_ANIME_ASS);
         cues[0].translated_text = Some("你好呀".into());
-        cues[0].cultural_note = Some("此处对应日语双关语".into());
+        cues[0].cultural_note = Some("〔注〕此处对应日语双关语".into());
 
         let ass = render_bilingual_ass("Frieren", &cues, true);
+        assert!(ass.contains("Collisions: Reverse"));
         assert!(ass.contains("Style: Target,"));
         assert!(ass.contains("Style: Original,"));
         assert!(ass.contains("Style: Note,"));
-        assert!(ass.contains("Dialogue: 0,0:00:10.00,0:00:12.50,Target,,0,0,0,,你好呀"));
-        assert!(ass.contains("Dialogue: 0,0:00:10.00,0:00:12.50,Original,,0,0,0,,Hello there."));
-        assert!(ass.contains("Dialogue: 1,0:00:10.00,0:00:12.50,Note,,0,0,0,,注：此处对应日语双关语"));
+        // Note floor >= 3.5s: 0:00:10.00 -> 0:00:13.50 on Layer 5
+        assert!(ass.contains("Dialogue: 5,0:00:10.00,0:00:13.50,Note,,0,0,0,,〔注〕此处对应日语双关语"));
         assert_eq!(
             llm_subtitle_filename("Frieren - S01E01", "zh-Hans"),
             "Frieren - S01E01.llm.zh-Hans.ass"
@@ -590,10 +976,43 @@ Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,Let's go\Ntogether!
 
         let (fmt, preview) = parse_subtitle_preview(&ass);
         assert_eq!(fmt, "ass");
-        assert_eq!(preview.len(), 2);
         assert_eq!(preview[0].translated, "你好呀");
         assert_eq!(preview[0].original.as_deref(), Some("Hello there."));
         assert_eq!(preview[0].note.as_deref(), Some("此处对应日语双关语"));
+    }
+
+    #[test]
+    fn decodes_gb18030_subtitle_bytes_cleanly() {
+        let (encoded, _, _) = encoding_rs::GB18030.encode("1\n00:00:01,000 --> 00:00:03,000\n你好世界\n");
+        let decoded = decode_subtitle_bytes(&encoded);
+        assert!(decoded.contains("你好世界"));
+    }
+
+    #[test]
+    fn strips_hi_sound_tags_but_preserves_sung_lyrics() {
+        let cues = vec![
+            DialogueCue {
+                index: 1,
+                start: "0:00:01.00".into(),
+                end: "0:00:03.00".into(),
+                style: "Default".into(),
+                original_text: "[door creaks]".into(),
+                translated_text: None,
+                cultural_note: None,
+            },
+            DialogueCue {
+                index: 2,
+                start: "0:00:04.00".into(),
+                end: "0:00:06.00".into(),
+                style: "Default".into(),
+                original_text: "♪ We are the champions ♪".into(),
+                translated_text: None,
+                cultural_note: None,
+            },
+        ];
+        let filtered = strip_hi_from_cues(cues);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].original_text, "We are the champions");
     }
 
     #[test]

@@ -7,19 +7,28 @@
 //! - Two-stage fast pass (0-offset early exit) -> FPS/offset search -> piecewise step-jump detection
 //!   with binary-search cut-point refinement snapped to the longest silent gap!
 
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 
+use crate::engine::reference_align::{align_against_embedded_english, MIN_OFFSET_CORRECTION};
+use crate::engine::subtitle_coverage::evaluate_subtitle_coverage;
 use crate::error::{AppError, AppResult};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
+const MAX_CACHE_ENTRIES: usize = 512;
+const FAILURE_BACKOFF_SECS: u64 = 300;
+const FFPROBE_TIMEOUT_SECS: u64 = 20;
+const FFMPEG_TIMEOUT_SECS: u64 = 40;
 const HZ: usize = 10; // 100 ms bins
 const MAX_OFFSET_SECS: f64 = 120.0;
 const FRACTIONS_LONG: &[f64] = &[0.10, 0.23, 0.36, 0.50, 0.64, 0.77, 0.90];
@@ -40,7 +49,7 @@ const MONO_SPEECH_FILTER: &str = "highpass=f=200,lowpass=f=3400";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimingReference {
     pub version: u32,
-    pub source: String, // "embedded_pgs" | "audio_vad"
+    pub source: String, // "embedded_text_sub" | "embedded_pgs" | "audio_vad_5_1_fc" | "audio_vad_mono"
     pub duration_secs: f64,
     pub window_secs: f64,
     pub hz: usize,
@@ -48,6 +57,14 @@ pub struct TimingReference {
     pub use_center_channel: bool,
     pub bitmap_stream_index: Option<usize>,
     pub bitmap_codec: Option<String>,
+    /// Optional embedded English/text subtitle stream index for secondary text-anchor verification.
+    #[serde(default)]
+    pub embedded_text_stream_index: Option<usize>,
+    /// Optional embedded bitmap (PGS/VobSub) stream retained for cascade fallback when audio VAD is inconclusive.
+    #[serde(default)]
+    pub fallback_bitmap_stream_index: Option<usize>,
+    #[serde(default)]
+    pub fallback_bitmap_codec: Option<String>,
     pub format_start_time: f64,
     pub starts: Vec<f64>,
     pub windows: Vec<Vec<f32>>,
@@ -64,6 +81,10 @@ pub struct TimingSegment {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TimingVerdict {
     pub accepted: bool,
+    /// True when verification could not reach a definitive mismatch (e.g., <3 informative windows).
+    /// Inconclusive verdicts MUST NOT be permanently blacklisted in `subtitle_rejections`.
+    #[serde(default)]
+    pub inconclusive: bool,
     pub method: String,
     pub score: f64,
     pub peak_z: f64,
@@ -217,21 +238,23 @@ pub fn parse_subtitle_intervals(text: &str) -> Vec<(f64, f64)> {
     intervals
 }
 
-fn transform_timestamp(t: f64, segments: &[TimingSegment]) -> f64 {
+fn transform_timestamp_raw(t: f64, segments: &[TimingSegment]) -> f64 {
     for seg in segments {
         if t >= seg.start_secs && t < seg.end_secs {
-            return (t * seg.rate + seg.offset_secs).max(0.0);
+            return t * seg.rate + seg.offset_secs;
         }
     }
     if let Some(last) = segments.last() {
-        (t * last.rate + last.offset_secs).max(0.0)
+        t * last.rate + last.offset_secs
     } else {
-        t.max(0.0)
+        t
     }
 }
 
 /// Applies global or piecewise `(rate, offset_secs)` timestamp transforms while preserving
 /// 100% of ASS headers/styles/bilingual tags or SRT cue formatting.
+/// Cues shifted completely before `0.0s` (`raw_end <= 0.0`) are dropped cleanly instead of
+/// piling up at `00:00:00.00 -> 00:00:00.05`.
 pub fn apply_timing_segments(text: &str, segments: &[TimingSegment]) -> String {
     if segments.is_empty() {
         return text.to_string();
@@ -242,13 +265,18 @@ pub fn apply_timing_segments(text: &str, segments: &[TimingSegment]) -> String {
     let is_ass = body.contains("[Events]") || body.contains("Dialogue:");
 
     let mut out = Vec::new();
-    for line in body.lines() {
-        if is_ass {
+    if is_ass {
+        for line in body.lines() {
             if let Some(caps) = re_ass_dialogue().captures(line) {
                 let start = parse_hms_ms(&caps[2], &caps[3], &caps[4], &caps[5]);
                 let end = parse_hms_ms(&caps[6], &caps[7], &caps[8], &caps[9]);
-                let new_start = transform_timestamp(start, segments);
-                let new_end = transform_timestamp(end, segments).max(new_start + 0.05);
+                let raw_start = transform_timestamp_raw(start, segments);
+                let raw_end = transform_timestamp_raw(end, segments);
+                if raw_end <= 0.0 {
+                    continue;
+                }
+                let new_start = raw_start.max(0.0);
+                let new_end = raw_end.max(new_start + 0.05);
                 out.push(format!(
                     "{}{},{}{}",
                     &caps[1],
@@ -258,20 +286,77 @@ pub fn apply_timing_segments(text: &str, segments: &[TimingSegment]) -> String {
                 ));
                 continue;
             }
-        } else if let Some(caps) = re_srt_timing().captures(line.trim()) {
-            let start = parse_hms_ms(&caps[1], &caps[2], &caps[3], &caps[4]);
-            let end = parse_hms_ms(&caps[5], &caps[6], &caps[7], &caps[8]);
-            let new_start = transform_timestamp(start, segments);
-            let new_end = transform_timestamp(end, segments).max(new_start + 0.05);
-            out.push(format!(
-                "{} --> {}{}",
-                format_srt_ts(new_start),
-                format_srt_ts(new_end),
-                &caps[9]
-            ));
-            continue;
+            out.push(line.to_string());
         }
-        out.push(line.to_string());
+    } else {
+        let lines: Vec<&str> = body.lines().collect();
+        let mut i = 0usize;
+        while i < lines.len() {
+            // Check whether current line (or next line after numeric SRT index) is a timing line
+            let timing_here = re_srt_timing().captures(lines[i].trim());
+            if timing_here.is_none()
+                && lines[i].trim().chars().all(|c| c.is_ascii_digit())
+                && !lines[i].trim().is_empty()
+                && i + 1 < lines.len()
+            {
+                if let Some(caps) = re_srt_timing().captures(lines[i + 1].trim()) {
+                    let start = parse_hms_ms(&caps[1], &caps[2], &caps[3], &caps[4]);
+                    let end = parse_hms_ms(&caps[5], &caps[6], &caps[7], &caps[8]);
+                    let raw_start = transform_timestamp_raw(start, segments);
+                    let raw_end = transform_timestamp_raw(end, segments);
+                    if raw_end <= 0.0 {
+                        // Drop entire pre-zero SRT cue block
+                        i += 2;
+                        while i < lines.len() && !lines[i].trim().is_empty() {
+                            i += 1;
+                        }
+                        if i < lines.len() && lines[i].trim().is_empty() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    let new_start = raw_start.max(0.0);
+                    let new_end = raw_end.max(new_start + 0.05);
+                    out.push(lines[i].to_string());
+                    out.push(format!(
+                        "{} --> {}{}",
+                        format_srt_ts(new_start),
+                        format_srt_ts(new_end),
+                        &caps[9]
+                    ));
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(caps) = timing_here {
+                let start = parse_hms_ms(&caps[1], &caps[2], &caps[3], &caps[4]);
+                let end = parse_hms_ms(&caps[5], &caps[6], &caps[7], &caps[8]);
+                let raw_start = transform_timestamp_raw(start, segments);
+                let raw_end = transform_timestamp_raw(end, segments);
+                if raw_end <= 0.0 {
+                    i += 1;
+                    while i < lines.len() && !lines[i].trim().is_empty() {
+                        i += 1;
+                    }
+                    if i < lines.len() && lines[i].trim().is_empty() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                let new_start = raw_start.max(0.0);
+                let new_end = raw_end.max(new_start + 0.05);
+                out.push(format!(
+                    "{} --> {}{}",
+                    format_srt_ts(new_start),
+                    format_srt_ts(new_end),
+                    &caps[9]
+                ));
+                i += 1;
+                continue;
+            }
+            out.push(lines[i].to_string());
+            i += 1;
+        }
     }
 
     let joined = out.join(line_ending);
@@ -538,6 +623,174 @@ struct RawPacket {
     size: Option<String>,
 }
 
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> AppResult<Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("启动外部命令失败: {e}")))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(AppError::Upstream(format!(
+                        "外部媒体命令执行超时（>{}s）",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(AppError::Internal(format!("等待外部命令失败: {e}")));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn ref_lock_slot(key: &str) -> &'static tokio::sync::Mutex<()> {
+    static LOCKS: OnceLock<Vec<tokio::sync::Mutex<()>>> = OnceLock::new();
+    let slots = LOCKS.get_or_init(|| (0..16).map(|_| tokio::sync::Mutex::new(())).collect());
+    let mut h: usize = 0;
+    for b in key.as_bytes() {
+        h = h.wrapping_mul(31).wrapping_add(*b as usize);
+    }
+    &slots[h % slots.len()]
+}
+
+fn failure_cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
+    static FAILURES: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_audio_lang_iso3(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let code = lower.split(['-', '_']).next().unwrap_or("");
+    match code {
+        "en" | "eng" | "english" | "英语" | "英文" => Some("eng"),
+        "ja" | "jpn" | "japanese" | "日语" | "日文" => Some("jpn"),
+        "zh" | "zho" | "chi" | "cmn" | "chinese" | "国语" | "普通话" | "中文" => Some("zho"),
+        "yue" | "cantonese" | "粤语" => Some("yue"),
+        "ko" | "kor" | "korean" | "韩语" | "韩文" => Some("kor"),
+        "fr" | "fra" | "fre" | "french" | "法语" => Some("fra"),
+        "de" | "deu" | "ger" | "german" | "德语" => Some("deu"),
+        "es" | "spa" | "spanish" | "西班牙语" => Some("spa"),
+        "ru" | "rus" | "russian" | "俄语" => Some("rus"),
+        "it" | "ita" | "italian" | "意大利语" => Some("ita"),
+        "pt" | "por" | "portuguese" | "葡萄牙语" => Some("por"),
+        _ => None,
+    }
+}
+
+fn is_excluded_audio_title(title: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\bcomment(?:ary|aries)?\b|\baudio[ -]*description\b|\bdescriptive[ -]*audio\b|\bdub(?:bed|bing)?\b|解说|解說|评论|評論|口述影像|视障|視障|描述音轨|描述音軌|配音|译制|譯製",
+        )
+        .unwrap()
+    });
+    re.is_match(title)
+}
+
+fn is_original_audio_title(title: &str) -> bool {
+    static RE_ORIG: OnceLock<Regex> = OnceLock::new();
+    static RE_NOT_ORIG: OnceLock<Regex> = OnceLock::new();
+    let orig = RE_ORIG.get_or_init(|| Regex::new(r"(?i)\boriginal\b|\bnative\b|原声|原聲|原音").unwrap());
+    let not_orig = RE_NOT_ORIG
+        .get_or_init(|| Regex::new(r"(?i)\b(?:not|non)[ -]+original\b|非原声|非原聲|非原音").unwrap());
+    orig.is_match(title) && !not_orig.is_match(title)
+}
+
+/// Selects the best original-dialogue audio track (ported from Bazarr `audio_reference.py`):
+/// excludes commentary, visual-impaired audio description, and dubbed tracks, prioritizes
+/// `original_lang` match -> explicit "original/原声" title -> default flag -> earliest index.
+fn select_original_audio_stream(
+    audio_streams: &[&ProbeStream],
+    original_lang: Option<&str>,
+) -> Option<(usize, bool)> {
+    let wanted = original_lang.and_then(normalize_audio_lang_iso3);
+    let eligible: Vec<(usize, &ProbeStream, Option<&'static str>, bool, bool)> = audio_streams
+        .iter()
+        .enumerate()
+        .filter_map(|(audio_idx, s)| {
+            let disp_excl = s.disposition.get("comment").copied().unwrap_or(0) != 0
+                || s.disposition.get("visual_impaired").copied().unwrap_or(0) != 0
+                || s.disposition.get("dub").copied().unwrap_or(0) != 0;
+            let title = s.tags.get("title").map(String::as_str).unwrap_or("");
+            if disp_excl || is_excluded_audio_title(title) {
+                return None;
+            }
+            let lang = s
+                .tags
+                .get("language")
+                .and_then(|v| normalize_audio_lang_iso3(v));
+            let is_orig = is_original_audio_title(title);
+            let is_def = s.disposition.get("default").copied().unwrap_or(0) != 0;
+            Some((audio_idx, *s, lang, is_orig, is_def))
+        })
+        .collect();
+
+    if eligible.is_empty() {
+        return audio_streams.first().map(|s| (0, has_center_channel(s)));
+    }
+
+    if let Some(w) = wanted {
+        let matching: Vec<_> = eligible
+            .iter()
+            .filter(|(_, _, lang, _, _)| {
+                lang.is_some_and(|l| l == w || (w == "zho" && l == "yue"))
+            })
+            .collect();
+        if let Some(best) = matching
+            .into_iter()
+            .min_by_key(|(idx, _, _, is_orig, is_def)| (!*is_orig, !*is_def, *idx))
+        {
+            return Some((best.0, has_center_channel(best.1)));
+        }
+    }
+
+    let best = eligible
+        .iter()
+        .min_by_key(|(idx, _, _, is_orig, is_def)| (!*is_orig, !*is_def, *idx))
+        .unwrap();
+    Some((best.0, has_center_channel(best.1)))
+}
+
 fn has_center_channel(stream: &ProbeStream) -> bool {
     let layout = stream
         .channel_layout
@@ -680,21 +933,21 @@ fn extract_single_bitmap_window_sync(
     let begin = (origin + (start_secs - 15.0).max(0.0)).max(0.0);
     let end = origin + start_secs + window_secs + 15.0;
     let interval_arg = format!("{begin:.3}%{end:.3}");
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            &stream_index.to_string(),
-            "-read_intervals",
-            &interval_arg,
-            "-show_entries",
-            "packet=pts_time,duration_time,size",
-            "-of",
-            "json",
-        ])
-        .arg(video_path)
-        .output()
+    let mut cmd = Command::new(crate::config::ffprobe_bin());
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        &stream_index.to_string(),
+        "-read_intervals",
+        &interval_arg,
+        "-show_entries",
+        "packet=pts_time,duration_time,size",
+        "-of",
+        "json",
+    ])
+    .arg(video_path);
+    let out = run_command_with_timeout(cmd, Duration::from_secs(25))
         .map_err(|e| AppError::Internal(format!("ffprobe PGS 抽样失败: {e}")))?;
 
     if !out.status.success() {
@@ -718,7 +971,7 @@ fn extract_single_audio_window_sync(
     window_secs: usize,
 ) -> AppResult<Vec<f32>> {
     let run_ffmpeg = |filter: &str, force_mono: bool| -> AppResult<Vec<u8>> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(crate::config::ffmpeg_bin());
         cmd.args([
             "-nostdin",
             "-v",
@@ -742,8 +995,7 @@ fn extract_single_audio_window_sync(
         }
         cmd.args(["-ar", "16000", "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1"]);
 
-        let out = cmd
-            .output()
+        let out = run_command_with_timeout(cmd, Duration::from_secs(FFMPEG_TIMEOUT_SECS))
             .map_err(|e| AppError::Internal(format!("ffmpeg 音频抽样失败: {e}")))?;
         if !out.status.success() || out.stdout.len() < window_secs * 16_000 {
             return Err(AppError::Internal("ffmpeg 音频抽样数据不足".into()));
@@ -761,12 +1013,35 @@ fn extract_single_audio_window_sync(
 }
 
 /// Extracts or loads the cached multi-window reference timeline for `video_path`
-/// using up to 4 concurrent `ffprobe`/`ffmpeg` workers (NAS-friendly parallelism).
+/// using up to 4 concurrent `ffprobe`/`ffmpeg` workers (NAS-friendly parallelism),
+/// with 16-slot per-video locking, 300s failure backoff, and 512-entry LRU disk eviction.
 pub async fn extract_or_load_reference(
     video_path: &Path,
     cache_dir: &Path,
 ) -> AppResult<TimingReference> {
-    let cache_path = cache_dir.join(cache_key_for_video(video_path));
+    extract_or_load_reference_with_lang(video_path, cache_dir, None).await
+}
+
+pub async fn extract_or_load_reference_with_lang(
+    video_path: &Path,
+    cache_dir: &Path,
+    original_lang: Option<&str>,
+) -> AppResult<TimingReference> {
+    let cache_key = cache_key_for_video(video_path);
+    let cache_path = cache_dir.join(&cache_key);
+
+    // Check failure backoff first to avoid repeatedly stalling on broken media files
+    if let Ok(mut guard) = failure_cache().lock() {
+        if let Some((at, msg)) = guard.get(&cache_key) {
+            if at.elapsed() < Duration::from_secs(FAILURE_BACKOFF_SECS) {
+                return Err(AppError::BadRequest(msg.clone()));
+            }
+            guard.remove(&cache_key);
+        }
+    }
+
+    let _slot_guard = ref_lock_slot(&cache_key).lock().await;
+
     if let Ok(raw) = std::fs::read_to_string(&cache_path) {
         if let Ok(saved) = serde_json::from_str::<TimingReference>(&raw) {
             if saved.version == CACHE_VERSION && !saved.windows.is_empty() {
@@ -775,19 +1050,38 @@ pub async fn extract_or_load_reference(
         }
     }
 
+    let res = extract_reference_uncached(video_path, original_lang).await;
+    match res {
+        Ok(reference) => {
+            save_reference_cache(&cache_path, &reference);
+            Ok(reference)
+        }
+        Err(err) => {
+            if let Ok(mut guard) = failure_cache().lock() {
+                guard.insert(cache_key, (Instant::now(), err.to_string()));
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn extract_reference_uncached(
+    video_path: &Path,
+    original_lang: Option<&str>,
+) -> AppResult<TimingReference> {
     let video_owned = video_path.to_path_buf();
     let probe: ProbeResult = tokio::task::spawn_blocking(move || -> AppResult<ProbeResult> {
-        let out = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration,start_time:stream=index,codec_type,codec_name,channels,channel_layout:stream_disposition=default,comment,forced,hearing_impaired:stream_tags=language,title",
-                "-of",
-                "json",
-            ])
-            .arg(&video_owned)
-            .output()
+        let mut cmd = Command::new(crate::config::ffprobe_bin());
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration,start_time:stream=index,codec_type,codec_name,channels,channel_layout:stream_disposition=default,comment,forced,hearing_impaired,visual_impaired,dub:stream_tags=language,title",
+            "-of",
+            "json",
+        ])
+        .arg(&video_owned);
+        let out = run_command_with_timeout(cmd, Duration::from_secs(FFPROBE_TIMEOUT_SECS))
             .map_err(|e| AppError::Internal(format!("ffprobe 检测视频信息失败: {e}")))?;
         if !out.status.success() {
             return Err(AppError::Internal("ffprobe 无法读取视频元信息".into()));
@@ -818,7 +1112,6 @@ pub async fn extract_or_load_reference(
     let is_large_remux = file_size_bytes >= 15 * 1024 * 1024 * 1024; // >= 15 GB 4K Remux
 
     let (window_secs, fractions) = if is_large_remux && duration_secs >= 2400.0 {
-        // 6 x 90s windows keeps 50GB+ UHD Remux extraction under ~15s over Gigabit NFS
         (90.0, FRACTIONS_REMUX)
     } else if duration_secs >= 2400.0 {
         (120.0, FRACTIONS_LONG)
@@ -830,79 +1123,116 @@ pub async fn extract_or_load_reference(
         .map(|f| (((duration_secs - window_secs).max(0.0)) * f * 10.0).round() / 10.0)
         .collect();
 
-    // Pick best original audio track (avoid commentary)
+    // Pick best original-dialogue audio track (avoiding commentary, dub, visual-impaired)
     let audio_streams: Vec<&ProbeStream> = probe
         .streams
         .iter()
         .filter(|s| s.codec_type.as_deref() == Some("audio"))
         .collect();
-    let (audio_idx, use_center) = audio_streams
+    let (audio_idx, use_center) =
+        select_original_audio_stream(&audio_streams, original_lang).unwrap_or((0, false));
+
+    // Identify best embedded text subtitle stream & bitmap (PGS/VobSub) stream up front so cascade fallback always knows them
+    let best_text_stream = probe
+        .streams
         .iter()
-        .enumerate()
-        .find(|(_, s)| s.disposition.get("comment").copied().unwrap_or(0) == 0)
-        .or_else(|| audio_streams.first().map(|s| (0, s)))
-        .map(|(idx, s)| (idx, has_center_channel(s)))
-        .unwrap_or((0, false));
+        .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
+        .filter(|s| {
+            matches!(
+                s.codec_name.as_deref().unwrap_or(""),
+                "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "mov_text"
+            )
+        })
+        .filter(|s| {
+            if s.disposition.get("forced").copied().unwrap_or(0) != 0
+                || s.disposition.get("comment").copied().unwrap_or(0) != 0
+            {
+                return false;
+            }
+            let title = s
+                .tags
+                .get("title")
+                .map(|v| v.to_lowercase())
+                .unwrap_or_default();
+            !(title.contains("forced")
+                || title.contains("signs")
+                || title.contains("songs")
+                || title.contains("commentary")
+                || title.contains("karaoke"))
+        })
+        .max_by_key(|s| {
+            let lang = s
+                .tags
+                .get("language")
+                .and_then(|v| normalize_audio_lang_iso3(v))
+                .unwrap_or("");
+            let lang_score = if lang == "eng" {
+                30i64
+            } else if original_lang
+                .and_then(normalize_audio_lang_iso3)
+                .is_some_and(|w| w == lang)
+            {
+                28
+            } else if lang == "jpn" {
+                25
+            } else if lang == "zho" {
+                20
+            } else {
+                15
+            };
+            let is_default = s.disposition.get("default").copied().unwrap_or(0);
+            (lang_score, is_default, -(s.index as i64))
+        });
+    let embedded_text_stream_index = best_text_stream.map(|s| s.index);
+
+    let bitmap_stream = probe
+        .streams
+        .iter()
+        .filter(|s| {
+            s.codec_type.as_deref() == Some("subtitle")
+                && matches!(
+                    s.codec_name.as_deref().unwrap_or(""),
+                    "hdmv_pgs_subtitle" | "dvd_subtitle"
+                )
+                && s.disposition.get("forced").copied().unwrap_or(0) == 0
+                && s.disposition.get("comment").copied().unwrap_or(0) == 0
+                && !is_excluded_bitmap_title(
+                    s.tags.get("title").map(String::as_str).unwrap_or(""),
+                )
+        })
+        .min_by_key(|s| {
+            let sdh = s.disposition.get("hearing_impaired").copied().unwrap_or(0);
+            let lang = s
+                .tags
+                .get("language")
+                .and_then(|v| normalize_audio_lang_iso3(v));
+            let pref_rank = if original_lang
+                .and_then(normalize_audio_lang_iso3)
+                .is_some_and(|w| lang == Some(w))
+            {
+                0
+            } else if lang == Some("eng") {
+                1
+            } else {
+                2
+            };
+            (pref_rank, sdh, s.index)
+        });
+    let fallback_bitmap_stream_index = bitmap_stream.map(|s| s.index);
+    let fallback_bitmap_codec = bitmap_stream.and_then(|s| s.codec_name.clone());
 
     let sem = Arc::new(Semaphore::new(4));
 
-    // Priority 0: Embedded text subtitle track (ASS/SRT) as a zero-noise, 0.2s ground-truth
-    // timeline reference for non-Remux files (< 15 GB). Completely immune to BGM/jazz/action
-    // masking in 2.0 stereo mixes (works regardless of embedded subtitle language!).
+    // Priority 0: Embedded text subtitle track (ASS/SRT) as a zero-noise ground-truth
+    // timeline reference for non-Remux files (< 15 GB).
     if !is_large_remux {
-        let best_text_stream = probe
-            .streams
-            .iter()
-            .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
-            .filter(|s| {
-                matches!(
-                    s.codec_name.as_deref().unwrap_or(""),
-                    "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "mov_text"
-                )
-            })
-            .filter(|s| {
-                if s.disposition.get("forced").copied().unwrap_or(0) != 0
-                    || s.disposition.get("comment").copied().unwrap_or(0) != 0
-                {
-                    return false;
-                }
-                let title = s
-                    .tags
-                    .get("title")
-                    .map(|v| v.to_lowercase())
-                    .unwrap_or_default();
-                !(title.contains("forced")
-                    || title.contains("signs")
-                    || title.contains("songs")
-                    || title.contains("commentary")
-                    || title.contains("karaoke"))
-            })
-            .max_by_key(|s| {
-                let lang = s
-                    .tags
-                    .get("language")
-                    .map(|v| v.to_lowercase())
-                    .unwrap_or_default();
-                let lang_score = if matches!(lang.as_str(), "eng" | "en") {
-                    30i64
-                } else if matches!(lang.as_str(), "jpn" | "ja") {
-                    25
-                } else if matches!(lang.as_str(), "chi" | "zho" | "zh") {
-                    20
-                } else {
-                    15
-                };
-                let is_default = s.disposition.get("default").copied().unwrap_or(0);
-                (lang_score, is_default, -(s.index as i64))
-            });
-
         if let Some(sub_stream) = best_text_stream {
             let vpath = video_path.to_path_buf();
             let s_idx = sub_stream.index;
             let starts_c = starts.clone();
             let extracted_wins = tokio::task::spawn_blocking(move || -> Option<Vec<Vec<f32>>> {
-                let out = Command::new("ffmpeg")
-                    .args(["-nostdin", "-v", "error", "-i"])
+                let mut cmd = Command::new(crate::config::ffmpeg_bin());
+                cmd.args(["-nostdin", "-v", "error", "-i"])
                     .arg(&vpath)
                     .args([
                         "-vn",
@@ -913,13 +1243,12 @@ pub async fn extract_or_load_reference(
                         "-f",
                         "ass",
                         "pipe:1",
-                    ])
-                    .output()
-                    .ok()?;
+                    ]);
+                let out = run_command_with_timeout(cmd, Duration::from_secs(FFMPEG_TIMEOUT_SECS)).ok()?;
                 if !out.status.success() {
                     return None;
                 }
-                let text = String::from_utf8_lossy(&out.stdout);
+                let text = crate::engine::ass_cleaner::decode_subtitle_bytes(&out.stdout);
                 let intervals = parse_subtitle_intervals(&text);
                 if intervals.len() < 40 {
                     return None;
@@ -948,7 +1277,7 @@ pub async fn extract_or_load_reference(
             if let Some(windows) = extracted_wins {
                 let informative = windows.iter().filter(|w| is_window_informative(w)).count();
                 if informative >= 3 {
-                    let reference = TimingReference {
+                    return Ok(TimingReference {
                         version: CACHE_VERSION,
                         source: "embedded_text_sub".to_string(),
                         duration_secs,
@@ -958,19 +1287,19 @@ pub async fn extract_or_load_reference(
                         use_center_channel: use_center,
                         bitmap_stream_index: None,
                         bitmap_codec: None,
+                        embedded_text_stream_index,
+                        fallback_bitmap_stream_index,
+                        fallback_bitmap_codec,
                         format_start_time,
                         starts,
                         windows,
-                    };
-                    save_reference_cache(&cache_path, &reference);
-                    return Ok(reference);
+                    });
                 }
             }
         }
     }
 
     // Priority 1: Parallel 5.1 center-channel / mono speech VAD via fast `ffmpeg -ss` keyframe seek
-    // (15x faster than `ffprobe -read_intervals` on large MKV files over NFS!)
     if !audio_streams.is_empty() {
         let mut handles = Vec::with_capacity(starts.len());
         let win_usize = window_secs.round() as usize;
@@ -1002,7 +1331,7 @@ pub async fn extract_or_load_reference(
 
         let informative = windows.iter().filter(|w| is_window_informative(w)).count();
         if ok_all && informative >= 3 {
-            let reference = TimingReference {
+            return Ok(TimingReference {
                 version: CACHE_VERSION,
                 source: if use_center {
                     "audio_vad_5_1_fc".to_string()
@@ -1016,72 +1345,31 @@ pub async fn extract_or_load_reference(
                 use_center_channel: use_center,
                 bitmap_stream_index: None,
                 bitmap_codec: None,
+                embedded_text_stream_index,
+                fallback_bitmap_stream_index,
+                fallback_bitmap_codec,
                 format_start_time,
                 starts,
                 windows,
-            };
-            save_reference_cache(&cache_path, &reference);
-            return Ok(reference);
+            });
         }
     }
 
-    // Priority 2: Fallback to embedded bitmap subtitle (PGS/VobSub) packet timestamps if audio is unavailable/silent
-    let bitmap_stream = probe
-        .streams
-        .iter()
-        .filter(|s| {
-            s.codec_type.as_deref() == Some("subtitle")
-                && matches!(
-                    s.codec_name.as_deref().unwrap_or(""),
-                    "hdmv_pgs_subtitle" | "dvd_subtitle"
-                )
-                && s.disposition.get("forced").copied().unwrap_or(0) == 0
-                && s.disposition.get("comment").copied().unwrap_or(0) == 0
-                && !is_excluded_bitmap_title(
-                    s.tags.get("title").map(String::as_str).unwrap_or(""),
-                )
-        })
-        .min_by_key(|s| {
-            let sdh = s.disposition.get("hearing_impaired").copied().unwrap_or(0);
-            (sdh, s.index)
-        });
+    // Priority 2: Fallback to embedded bitmap subtitle (PGS/VobSub) packet timestamps
+    if let (Some(bm_index), Some(bm_codec)) =
+        (fallback_bitmap_stream_index, fallback_bitmap_codec.clone())
+    {
+        let windows = extract_bitmap_windows_parallel(
+            video_path,
+            bm_index,
+            &bm_codec,
+            format_start_time,
+            &starts,
+            window_secs,
+        )
+        .await?;
 
-    if let Some(bm) = bitmap_stream {
-        let bm_index = bm.index;
-        let bm_codec = bm.codec_name.clone().unwrap_or_default();
-        let mut handles = Vec::with_capacity(starts.len());
-        for &st in &starts {
-            let sem_c = sem.clone();
-            let vpath = video_path.to_path_buf();
-            let codec_c = bm_codec.clone();
-            handles.push(tokio::spawn(async move {
-                let _permit = sem_c.acquire().await.ok()?;
-                tokio::task::spawn_blocking(move || {
-                    extract_single_bitmap_window_sync(
-                        &vpath,
-                        bm_index,
-                        &codec_c,
-                        format_start_time,
-                        st,
-                        window_secs,
-                    )
-                })
-                .await
-                .ok()?
-                .ok()
-            }));
-        }
-
-        let mut windows = Vec::with_capacity(starts.len());
-        for h in handles {
-            let w = h
-                .await
-                .map_err(|e| AppError::Internal(format!("并发 PGS 抽样异常: {e}")))?
-                .ok_or_else(|| AppError::Internal("PGS 字幕抽样失败".into()))?;
-            windows.push(w);
-        }
-
-        let reference = TimingReference {
+        return Ok(TimingReference {
             version: CACHE_VERSION,
             source: "embedded_pgs".to_string(),
             duration_secs,
@@ -1091,12 +1379,13 @@ pub async fn extract_or_load_reference(
             use_center_channel: use_center,
             bitmap_stream_index: Some(bm_index),
             bitmap_codec: Some(bm_codec),
+            embedded_text_stream_index,
+            fallback_bitmap_stream_index,
+            fallback_bitmap_codec,
             format_start_time,
             starts,
             windows,
-        };
-        save_reference_cache(&cache_path, &reference);
-        return Ok(reference);
+        });
     }
 
     Err(AppError::BadRequest(
@@ -1104,12 +1393,83 @@ pub async fn extract_or_load_reference(
     ))
 }
 
+async fn extract_bitmap_windows_parallel(
+    video_path: &Path,
+    bm_index: usize,
+    bm_codec: &str,
+    format_start_time: f64,
+    starts: &[f64],
+    window_secs: f64,
+) -> AppResult<Vec<Vec<f32>>> {
+    let sem = Arc::new(Semaphore::new(4));
+    let mut handles = Vec::with_capacity(starts.len());
+    for &st in starts {
+        let sem_c = sem.clone();
+        let vpath = video_path.to_path_buf();
+        let codec_c = bm_codec.to_string();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await.ok()?;
+            tokio::task::spawn_blocking(move || {
+                extract_single_bitmap_window_sync(
+                    &vpath,
+                    bm_index,
+                    &codec_c,
+                    format_start_time,
+                    st,
+                    window_secs,
+                )
+            })
+            .await
+            .ok()?
+            .ok()
+        }));
+    }
+
+    let mut windows = Vec::with_capacity(starts.len());
+    for h in handles {
+        let w = h
+            .await
+            .map_err(|e| AppError::Internal(format!("并发 PGS 抽样异常: {e}")))?
+            .ok_or_else(|| AppError::Internal("PGS 字幕抽样失败".into()))?;
+        windows.push(w);
+    }
+    Ok(windows)
+}
+
 fn save_reference_cache(cache_path: &Path, reference: &TimingReference) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        // Evict oldest cache entries beyond MAX_CACHE_ENTRIES (512)
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    let name = p.file_name()?.to_str()?;
+                    if name.starts_with("ref_") && name.ends_with(".json") {
+                        let mtime = e.metadata().ok()?.modified().ok()?;
+                        Some((mtime, p))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if files.len() >= MAX_CACHE_ENTRIES {
+                files.sort_by_key(|(mt, _)| *mt);
+                let to_remove = files.len().saturating_sub(MAX_CACHE_ENTRIES - 1);
+                for (_, old_path) in files.into_iter().take(to_remove) {
+                    let _ = std::fs::remove_file(old_path);
+                }
+            }
+        }
     }
     if let Ok(json) = serde_json::to_string(reference) {
-        let tmp = cache_path.with_extension("json.tmp");
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            cache_path.file_name().and_then(|n| n.to_str()).unwrap_or("ref"),
+            uuid::Uuid::new_v4().simple()
+        );
+        let tmp = cache_path.with_file_name(tmp_name);
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, cache_path);
         }
@@ -1441,13 +1801,18 @@ fn detect_single_step_jump(eval: &RateEval, window_secs: f64) -> Option<(f64, f6
     None
 }
 
-/// Finds the midpoint of the longest subtitle-free silent gap inside `[lo, hi]` so a piecewise
-/// cut never splits mid-sentence.
-fn snap_cut_to_silent_gap(intervals: &[(f64, f64)], lo: f64, hi: f64) -> f64 {
-    let search_lo = (lo - 15.0).max(0.0);
-    let search_hi = hi + 15.0;
+/// Finds the midpoint of the longest subtitle-free silent gap (`>= min_gap_secs`) inside
+/// `[sub_lo, sub_hi]` in **subtitle coordinates** so a piecewise cut never splits mid-sentence.
+fn snap_cut_to_silent_gap(
+    intervals: &[(f64, f64)],
+    sub_lo: f64,
+    sub_hi: f64,
+    min_gap_secs: f64,
+) -> Option<f64> {
+    let search_lo = (sub_lo - 15.0).max(0.0);
+    let search_hi = sub_hi + 15.0;
     let mut best_gap = -1.0f64;
-    let mut best_mid = (lo + hi) / 2.0;
+    let mut best_mid: Option<f64> = None;
 
     for pair in intervals.windows(2) {
         let gap_start = pair[0].1;
@@ -1455,13 +1820,13 @@ fn snap_cut_to_silent_gap(intervals: &[(f64, f64)], lo: f64, hi: f64) -> f64 {
         let mid = (gap_start + gap_end) / 2.0;
         if mid >= search_lo && mid <= search_hi && gap_end > gap_start {
             let len = gap_end - gap_start;
-            if len > best_gap {
+            if len >= min_gap_secs && len > best_gap {
                 best_gap = len;
-                best_mid = mid;
+                best_mid = Some(mid);
             }
         }
     }
-    (best_mid * 10.0).round() / 10.0
+    best_mid.map(|m| (m * 10.0).round() / 10.0)
 }
 
 fn score_probe_window_at_offset(
@@ -1504,8 +1869,9 @@ fn score_probe_window_at_offset(
     }
 }
 
-/// Refines a detected step-jump bracket `[lo, hi]` using up to 3 binary-search 60s probes
-/// from the video file, narrowing the cut point to ~30 seconds before snapping to a silent gap.
+/// Refines a detected step-jump bracket `[lo, hi]` (in video coordinates) using up to 3 binary-search
+/// 60s probes, converts back to subtitle coordinates `sub = video - left_offset`, and snaps to a
+/// confirmed `>=1.0s` silent gap (returning `(video_cut_secs, sub_cut_secs)`).
 async fn refine_cut_point_binary_search(
     video_path: Option<&Path>,
     reference: &TimingReference,
@@ -1514,53 +1880,71 @@ async fn refine_cut_point_binary_search(
     right_offset: f64,
     mut lo: f64,
     mut hi: f64,
-) -> f64 {
-    let Some(vpath) = video_path else {
-        return snap_cut_to_silent_gap(intervals, lo, hi);
-    };
+) -> Option<(f64, f64)> {
+    if let Some(vpath) = video_path {
+        let total_bins =
+            ((reference.duration_secs + MAX_OFFSET_SECS + 120.0).ceil() as usize) * HZ + 4;
+        let timeline = build_subtitle_timeline(intervals, 1.0, total_bins);
 
-    let total_bins =
-        ((reference.duration_secs + MAX_OFFSET_SECS + 120.0).ceil() as usize) * HZ + 4;
-    let timeline = build_subtitle_timeline(intervals, 1.0, total_bins);
-
-    for _ in 0..3 {
-        if hi - lo <= 45.0 {
-            break;
-        }
-        let mid = (lo + hi) / 2.0;
-        let probe_start = (mid - 30.0).max(0.0);
-        let vpath_owned = vpath.to_path_buf();
-        let bm_idx = reference.bitmap_stream_index;
-        let bm_codec = reference.bitmap_codec.clone();
-        let origin = reference.format_start_time;
-        let audio_idx = reference.audio_stream_index;
-        let use_center = reference.use_center_channel;
-
-        let probe_res = tokio::task::spawn_blocking(move || {
-            if let (Some(idx), Some(codec)) = (bm_idx, bm_codec) {
-                extract_single_bitmap_window_sync(&vpath_owned, idx, &codec, origin, probe_start, 60.0)
-            } else {
-                extract_single_audio_window_sync(&vpath_owned, audio_idx, use_center, probe_start, 60)
+        for _ in 0..3 {
+            if hi - lo <= 45.0 {
+                break;
             }
-        })
-        .await;
+            let mid = (lo + hi) / 2.0;
+            let probe_start = (mid - 30.0).max(0.0);
+            let vpath_owned = vpath.to_path_buf();
+            let bm_idx = reference.bitmap_stream_index;
+            let bm_codec = reference.bitmap_codec.clone();
+            let origin = reference.format_start_time;
+            let audio_idx = reference.audio_stream_index;
+            let use_center = reference.use_center_channel;
 
-        let Ok(Ok(probe_win)) = probe_res else {
-            break;
-        };
-        if !is_window_informative(&probe_win) {
-            break;
-        }
-        let s_left = score_probe_window_at_offset(&probe_win, probe_start, &timeline, left_offset);
-        let s_right = score_probe_window_at_offset(&probe_win, probe_start, &timeline, right_offset);
-        if s_left >= s_right {
-            lo = mid;
-        } else {
-            hi = mid;
+            let probe_res = tokio::task::spawn_blocking(move || {
+                if let (Some(idx), Some(codec)) = (bm_idx, bm_codec) {
+                    extract_single_bitmap_window_sync(
+                        &vpath_owned,
+                        idx,
+                        &codec,
+                        origin,
+                        probe_start,
+                        60.0,
+                    )
+                } else {
+                    extract_single_audio_window_sync(
+                        &vpath_owned,
+                        audio_idx,
+                        use_center,
+                        probe_start,
+                        60,
+                    )
+                }
+            })
+            .await;
+
+            let Ok(Ok(probe_win)) = probe_res else {
+                break;
+            };
+            if !is_window_informative(&probe_win) {
+                break;
+            }
+            let s_left =
+                score_probe_window_at_offset(&probe_win, probe_start, &timeline, left_offset);
+            let s_right =
+                score_probe_window_at_offset(&probe_win, probe_start, &timeline, right_offset);
+            if s_left >= s_right {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
     }
 
-    snap_cut_to_silent_gap(intervals, lo, hi)
+    // Properly convert video-timeline bracket `[lo, hi]` into candidate subtitle timeline before snapping
+    let sub_lo = (lo - left_offset).max(0.0);
+    let sub_hi = (hi - left_offset).max(sub_lo);
+    let sub_cut = snap_cut_to_silent_gap(intervals, sub_lo, sub_hi, 1.0)?;
+    let video_cut = (sub_cut + left_offset).max(0.0);
+    Some((video_cut, sub_cut))
 }
 
 fn format_mmss(secs: f64) -> String {
@@ -1568,42 +1952,19 @@ fn format_mmss(secs: f64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
-/// Validates a subtitle text against `reference`, optionally applying global (offset/FPS) or
-/// piecewise (step-jump) alignment when `auto_shift` is enabled.
-/// Returns `(TimingVerdict, Option<aligned_subtitle_text>)`.
-pub async fn validate_and_align_subtitle(
+async fn validate_against_single_reference(
     reference: &TimingReference,
     subtitle_text: &str,
+    intervals: &[(f64, f64)],
     auto_shift: bool,
     video_path_for_bisect: Option<&Path>,
 ) -> (TimingVerdict, Option<String>) {
-    let intervals = parse_subtitle_intervals(subtitle_text);
-    if intervals.len() < 25 {
-        return (
-            TimingVerdict {
-                accepted: false,
-                method: reference.source.clone(),
-                score: 0.0,
-                peak_z: 0.0,
-                offset_secs: 0.0,
-                rate: 1.0,
-                segmented: false,
-                cut_point_secs: None,
-                corrected: false,
-                segments: vec![],
-                window_offsets: vec![],
-                window_scores: vec![],
-                summary: format!("字幕有效对白条数过少（仅 {} 条），未通过覆盖校验", intervals.len()),
-            },
-            None,
-        );
-    }
-
     // Stage 1: Ultra-fast zero-offset check (rate = 1.0)
-    let Some(zero_eval) = evaluate_rate(reference, &intervals, 1.0, true) else {
+    let Some(zero_eval) = evaluate_rate(reference, intervals, 1.0, true) else {
         return (
             TimingVerdict {
                 accepted: false,
+                inconclusive: true,
                 method: reference.source.clone(),
                 score: 0.0,
                 peak_z: 0.0,
@@ -1625,6 +1986,7 @@ pub async fn validate_and_align_subtitle(
         return (
             TimingVerdict {
                 accepted: true,
+                inconclusive: false,
                 method: reference.source.clone(),
                 score: zero_eval.score,
                 peak_z: zero_eval.peak_z,
@@ -1653,7 +2015,7 @@ pub async fn validate_and_align_subtitle(
     // Stage 2: Search global offset (±120s) + 7 standard FPS ratios
     let mut rate_evals = Vec::with_capacity(RATES.len());
     for &rate in RATES {
-        if let Some(ev) = evaluate_rate(reference, &intervals, rate, false) {
+        if let Some(ev) = evaluate_rate(reference, intervals, rate, false) {
             rate_evals.push(ev);
         }
     }
@@ -1663,121 +2025,157 @@ pub async fn validate_and_align_subtitle(
         .cloned()
         .unwrap_or(zero_eval.clone());
 
-    if best_global.accepted && auto_shift {
-        let segs = vec![TimingSegment {
-            start_secs: 0.0,
-            end_secs: reference.duration_secs + 600.0,
-            rate: best_global.rate,
-            offset_secs: best_global.offset_secs,
-        }];
-        let shifted = apply_timing_segments(subtitle_text, &segs);
-        let shifted_intervals = parse_subtitle_intervals(&shifted);
-        if let Some(recheck) = evaluate_rate(reference, &shifted_intervals, 1.0, true) {
-            if recheck.accepted {
-                let fps_note = if (best_global.rate - 1.0).abs() > 1e-4 {
-                    format!("，帧率比 {:.5}", best_global.rate)
-                } else {
-                    String::new()
-                };
-                return (
-                    TimingVerdict {
-                        accepted: true,
-                        method: format!("{}_global_shift", reference.source),
-                        score: recheck.score,
-                        peak_z: recheck.peak_z,
-                        offset_secs: best_global.offset_secs,
-                        rate: best_global.rate,
-                        segmented: false,
-                        cut_point_secs: None,
-                        corrected: true,
-                        segments: segs,
-                        window_offsets: recheck.window_offsets,
-                        window_scores: recheck.window_scores,
-                        summary: format!(
-                            "已自动全局对齐（平移 {:+.1}s{}，复验相关 {:.2}，Z={:.1}）",
-                            best_global.offset_secs, fps_note, recheck.score, recheck.peak_z
-                        ),
-                    },
-                    Some(shifted),
-                );
+    if best_global.accepted {
+        // Leave already-aligned subtitles untouched when offset < MIN_OFFSET_CORRECTION (0.75s)
+        if best_global.offset_secs.abs() < MIN_OFFSET_CORRECTION
+            && (best_global.rate - 1.0).abs() < 1e-4
+        {
+            return (
+                TimingVerdict {
+                    accepted: true,
+                    inconclusive: false,
+                    method: reference.source.clone(),
+                    score: best_global.score,
+                    peak_z: best_global.peak_z,
+                    offset_secs: best_global.offset_secs,
+                    rate: 1.0,
+                    segmented: false,
+                    cut_point_secs: None,
+                    corrected: false,
+                    segments: vec![TimingSegment {
+                        start_secs: 0.0,
+                        end_secs: reference.duration_secs + 600.0,
+                        rate: 1.0,
+                        offset_secs: 0.0,
+                    }],
+                    window_offsets: best_global.window_offsets,
+                    window_scores: best_global.window_scores,
+                    summary: format!(
+                        "时间轴基本对齐（微小偏差 {:+.2}s < 0.75s，无需改写）",
+                        best_global.offset_secs
+                    ),
+                },
+                None,
+            );
+        }
+
+        if auto_shift {
+            let segs = vec![TimingSegment {
+                start_secs: 0.0,
+                end_secs: reference.duration_secs + 600.0,
+                rate: best_global.rate,
+                offset_secs: best_global.offset_secs,
+            }];
+            let shifted = apply_timing_segments(subtitle_text, &segs);
+            let shifted_intervals = parse_subtitle_intervals(&shifted);
+            if let Some(recheck) = evaluate_rate(reference, &shifted_intervals, 1.0, true) {
+                if recheck.accepted {
+                    let fps_note = if (best_global.rate - 1.0).abs() > 1e-4 {
+                        format!("，帧率比 {:.5}", best_global.rate)
+                    } else {
+                        String::new()
+                    };
+                    return (
+                        TimingVerdict {
+                            accepted: true,
+                            inconclusive: false,
+                            method: format!("{}_global_shift", reference.source),
+                            score: recheck.score,
+                            peak_z: recheck.peak_z,
+                            offset_secs: best_global.offset_secs,
+                            rate: best_global.rate,
+                            segmented: false,
+                            cut_point_secs: None,
+                            corrected: true,
+                            segments: segs,
+                            window_offsets: recheck.window_offsets,
+                            window_scores: recheck.window_scores,
+                            summary: format!(
+                                "已自动全局对齐（平移 {:+.1}s{}，复验相关 {:.2}，Z={:.1}）",
+                                best_global.offset_secs, fps_note, recheck.score, recheck.peak_z
+                            ),
+                        },
+                        Some(shifted),
+                    );
+                }
             }
         }
     }
 
-    // Stage 3: Piecewise step-jump detection + binary-search cut point (handles version edits!)
+    // Stage 3: Piecewise step-jump detection + coordinate-corrected binary-search cut point with silent-gap guard
     if auto_shift {
         if let Some(unit_eval) = rate_evals.iter().find(|e| (e.rate - 1.0).abs() < 1e-6) {
             if let Some((left_off, right_off, lo, hi)) =
                 detect_single_step_jump(unit_eval, reference.window_secs)
             {
-                let cut_secs = refine_cut_point_binary_search(
+                if let Some((video_cut_secs, sub_cut_secs)) = refine_cut_point_binary_search(
                     video_path_for_bisect,
                     reference,
-                    &intervals,
+                    intervals,
                     left_off,
                     right_off,
                     lo,
                     hi,
                 )
-                .await;
-
-                // Map cut_secs (in video timeline) back to candidate subtitle timeline
-                let sub_cut_secs = (cut_secs - left_off).max(0.0);
-                let segs = vec![
-                    TimingSegment {
-                        start_secs: 0.0,
-                        end_secs: sub_cut_secs,
-                        rate: 1.0,
-                        offset_secs: left_off,
-                    },
-                    TimingSegment {
-                        start_secs: sub_cut_secs,
-                        end_secs: reference.duration_secs + 600.0,
-                        rate: 1.0,
-                        offset_secs: right_off,
-                    },
-                ];
-                let shifted = apply_timing_segments(subtitle_text, &segs);
-                let shifted_intervals = parse_subtitle_intervals(&shifted);
-                if let Some(recheck) = evaluate_rate(reference, &shifted_intervals, 1.0, true) {
-                    if recheck.accepted {
-                        let jump = right_off - left_off;
-                        return (
-                            TimingVerdict {
-                                accepted: true,
-                                method: format!("{}_segmented_align", reference.source),
-                                score: recheck.score,
-                                peak_z: recheck.peak_z,
-                                offset_secs: right_off,
-                                rate: 1.0,
-                                segmented: true,
-                                cut_point_secs: Some(cut_secs),
-                                corrected: true,
-                                segments: segs,
-                                window_offsets: recheck.window_offsets,
-                                window_scores: recheck.window_scores,
-                                summary: format!(
-                                    "检测到约 {} 处版本剪辑跳变 ({:+.1}s → {:+.1}s，差 {:+.1}s)，已分段自动对齐并复验通过（相关 {:.2}，Z={:.1}）",
-                                    format_mmss(cut_secs),
-                                    left_off,
-                                    right_off,
-                                    jump,
-                                    recheck.score,
-                                    recheck.peak_z
-                                ),
-                            },
-                            Some(shifted),
-                        );
+                .await
+                {
+                    let segs = vec![
+                        TimingSegment {
+                            start_secs: 0.0,
+                            end_secs: sub_cut_secs,
+                            rate: 1.0,
+                            offset_secs: left_off,
+                        },
+                        TimingSegment {
+                            start_secs: sub_cut_secs,
+                            end_secs: reference.duration_secs + 600.0,
+                            rate: 1.0,
+                            offset_secs: right_off,
+                        },
+                    ];
+                    let shifted = apply_timing_segments(subtitle_text, &segs);
+                    let shifted_intervals = parse_subtitle_intervals(&shifted);
+                    if let Some(recheck) = evaluate_rate(reference, &shifted_intervals, 1.0, true) {
+                        if recheck.accepted {
+                            let jump = right_off - left_off;
+                            return (
+                                TimingVerdict {
+                                    accepted: true,
+                                    inconclusive: false,
+                                    method: format!("{}_segmented_align", reference.source),
+                                    score: recheck.score,
+                                    peak_z: recheck.peak_z,
+                                    offset_secs: right_off,
+                                    rate: 1.0,
+                                    segmented: true,
+                                    cut_point_secs: Some(video_cut_secs),
+                                    corrected: true,
+                                    segments: segs,
+                                    window_offsets: recheck.window_offsets,
+                                    window_scores: recheck.window_scores,
+                                    summary: format!(
+                                        "检测到约 {} 处版本剪辑跳变 ({:+.1}s → {:+.1}s，差 {:+.1}s)，已分段自动对齐并复验通过（相关 {:.2}，Z={:.1}）",
+                                        format_mmss(video_cut_secs),
+                                        left_off,
+                                        right_off,
+                                        jump,
+                                        recheck.score,
+                                        recheck.peak_z
+                                    ),
+                                },
+                                Some(shifted),
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    // Rejected — return rich diagnostic summary
     (
         TimingVerdict {
             accepted: false,
+            inconclusive: false,
             method: reference.source.clone(),
             score: best_global.score,
             peak_z: best_global.peak_z,
@@ -1796,6 +2194,223 @@ pub async fn validate_and_align_subtitle(
         },
         None,
     )
+}
+
+/// Validates a subtitle text against `reference`, running:
+/// 1. Coverage & parse-loss pre-check (`subtitle_coverage`)
+/// 2. Primary reference FFT validation & alignment
+/// 3. Cascade fallback when inconclusive/rejected:
+///    - Embedded English text-anchor alignment (supporting multi-segment nonlinear edits & 8 guards)
+///    - Embedded PGS/VobSub bitmap timeline secondary verification (especially for 4K Remux files)
+pub async fn validate_and_align_subtitle(
+    reference: &TimingReference,
+    subtitle_text: &str,
+    auto_shift: bool,
+    video_path_for_bisect: Option<&Path>,
+) -> (TimingVerdict, Option<String>) {
+    // Pre-check: structural integrity, parse retention & 10-bin coverage
+    let cov = evaluate_subtitle_coverage(subtitle_text, Some(reference.duration_secs), false, false);
+    if !cov.accepted {
+        return (
+            TimingVerdict {
+                accepted: false,
+                inconclusive: false,
+                method: format!("coverage_{}", cov.reason),
+                score: 0.0,
+                peak_z: 0.0,
+                offset_secs: 0.0,
+                rate: 1.0,
+                segmented: false,
+                cut_point_secs: None,
+                corrected: false,
+                segments: vec![],
+                window_offsets: vec![],
+                window_scores: vec![],
+                summary: format!(
+                    "字幕覆盖率/结构校验未通过（原因：{}，有效对白 {} 条）",
+                    cov.reason, cov.dialogue_cues
+                ),
+            },
+            None,
+        );
+    }
+
+    let intervals = parse_subtitle_intervals(subtitle_text);
+    if intervals.len() < 25 {
+        return (
+            TimingVerdict {
+                accepted: false,
+                inconclusive: false,
+                method: reference.source.clone(),
+                score: 0.0,
+                peak_z: 0.0,
+                offset_secs: 0.0,
+                rate: 1.0,
+                segmented: false,
+                cut_point_secs: None,
+                corrected: false,
+                segments: vec![],
+                window_offsets: vec![],
+                window_scores: vec![],
+                summary: format!("字幕有效对白条数过少（仅 {} 条），未通过覆盖校验", intervals.len()),
+            },
+            None,
+        );
+    }
+
+    let (primary_verdict, primary_aligned) = validate_against_single_reference(
+        reference,
+        subtitle_text,
+        &intervals,
+        auto_shift,
+        video_path_for_bisect,
+    )
+    .await;
+    if primary_verdict.accepted {
+        return (primary_verdict, primary_aligned);
+    }
+
+    // Cascade Fallback A: Embedded English text-anchor alignment (supports multi-segment nonlinear edits)
+    if let (Some(vpath), Some(text_idx)) = (video_path_for_bisect, reference.embedded_text_stream_index) {
+        let vpath_owned = vpath.to_path_buf();
+        let ref_text_opt = tokio::task::spawn_blocking(move || -> Option<String> {
+            let mut cmd = Command::new(crate::config::ffmpeg_bin());
+            cmd.args(["-nostdin", "-v", "error", "-i"])
+                .arg(&vpath_owned)
+                .args([
+                    "-vn",
+                    "-an",
+                    "-dn",
+                    "-map",
+                    &format!("0:{text_idx}"),
+                    "-f",
+                    "ass",
+                    "pipe:1",
+                ]);
+            let out = run_command_with_timeout(cmd, Duration::from_secs(FFMPEG_TIMEOUT_SECS)).ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(crate::engine::ass_cleaner::decode_subtitle_bytes(&out.stdout))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(ref_text) = ref_text_opt {
+            let anchor_res = align_against_embedded_english(
+                subtitle_text,
+                &ref_text,
+                reference.duration_secs,
+                auto_shift,
+            );
+            if anchor_res.accepted {
+                let first_seg = anchor_res.segments.first();
+                return (
+                    TimingVerdict {
+                        accepted: true,
+                        inconclusive: false,
+                        method: if anchor_res.segments.len() > 1 {
+                            "embedded_text_anchor_segmented".to_string()
+                        } else {
+                            "embedded_text_anchor".to_string()
+                        },
+                        score: 0.95,
+                        peak_z: 10.0,
+                        offset_secs: first_seg.map(|s| s.offset_secs).unwrap_or(0.0),
+                        rate: first_seg.map(|s| s.rate).unwrap_or(1.0),
+                        segmented: anchor_res.segments.len() > 1,
+                        cut_point_secs: (anchor_res.segments.len() > 1)
+                            .then(|| anchor_res.segments[0].end_secs),
+                        corrected: anchor_res.corrected,
+                        segments: anchor_res.segments,
+                        window_offsets: vec![],
+                        window_scores: vec![],
+                        summary: format!(
+                            "已通过内封英文字幕文本锚点校验（{} 个锚点，{}）",
+                            anchor_res.anchor_count, anchor_res.detail
+                        ),
+                    },
+                    anchor_res.aligned_text,
+                );
+            }
+            if anchor_res.authoritative_reject {
+                return (
+                    TimingVerdict {
+                        accepted: false,
+                        inconclusive: false,
+                        method: "embedded_text_anchor_reject".to_string(),
+                        score: primary_verdict.score,
+                        peak_z: primary_verdict.peak_z,
+                        offset_secs: primary_verdict.offset_secs,
+                        rate: primary_verdict.rate,
+                        segmented: false,
+                        cut_point_secs: None,
+                        corrected: false,
+                        segments: vec![],
+                        window_offsets: primary_verdict.window_offsets,
+                        window_scores: primary_verdict.window_scores,
+                        summary: format!(
+                            "内封英文字幕文本对白权威校验拒绝（{}，锚点仅 {} 个）",
+                            anchor_res.detail, anchor_res.anchor_count
+                        ),
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
+    // Cascade Fallback B: Embedded PGS/VobSub bitmap timing when audio VAD failed (crucial for 4K Remux)
+    if reference.source != "embedded_pgs" {
+        if let (Some(vpath), Some(bm_idx), Some(ref bm_codec)) = (
+            video_path_for_bisect,
+            reference.fallback_bitmap_stream_index,
+            &reference.fallback_bitmap_codec,
+        ) {
+            if let Ok(bm_windows) = extract_bitmap_windows_parallel(
+                vpath,
+                bm_idx,
+                bm_codec,
+                reference.format_start_time,
+                &reference.starts,
+                reference.window_secs,
+            )
+            .await
+            {
+                let bm_ref = TimingReference {
+                    version: reference.version,
+                    source: "embedded_pgs_fallback".to_string(),
+                    duration_secs: reference.duration_secs,
+                    window_secs: reference.window_secs,
+                    hz: reference.hz,
+                    audio_stream_index: reference.audio_stream_index,
+                    use_center_channel: reference.use_center_channel,
+                    bitmap_stream_index: Some(bm_idx),
+                    bitmap_codec: Some(bm_codec.clone()),
+                    embedded_text_stream_index: reference.embedded_text_stream_index,
+                    fallback_bitmap_stream_index: None,
+                    fallback_bitmap_codec: None,
+                    format_start_time: reference.format_start_time,
+                    starts: reference.starts.clone(),
+                    windows: bm_windows,
+                };
+                let (pgs_verdict, pgs_aligned) = validate_against_single_reference(
+                    &bm_ref,
+                    subtitle_text,
+                    &intervals,
+                    auto_shift,
+                    Some(vpath),
+                )
+                .await;
+                if pgs_verdict.accepted {
+                    return (pgs_verdict, pgs_aligned);
+                }
+            }
+        }
+    }
+
+    (primary_verdict, None)
 }
 
 #[cfg(test)]
@@ -1865,6 +2480,9 @@ mod tests {
             use_center_channel: false,
             bitmap_stream_index: None,
             bitmap_codec: None,
+            embedded_text_stream_index: None,
+            fallback_bitmap_stream_index: None,
+            fallback_bitmap_codec: None,
             format_start_time: 0.0,
             starts,
             windows,
@@ -1890,6 +2508,53 @@ mod tests {
         );
         assert!(shifted.contains("Dialogue: 0,0:00:12.50,0:00:16.00,Target"));
         assert!(shifted.contains("这是一句没有英文逗号的中文对白"));
+    }
+
+    #[test]
+    fn drops_cues_shifted_before_zero_instead_of_stacking_at_start() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\nToo early\n\n2\n00:00:20,000 --> 00:00:22,000\nKeep me\n";
+        let shifted = apply_timing_segments(
+            srt,
+            &[TimingSegment {
+                start_secs: 0.0,
+                end_secs: 1000.0,
+                rate: 1.0,
+                offset_secs: -10.0,
+            }],
+        );
+        assert!(!shifted.contains("Too early"));
+        assert!(shifted.contains("00:00:10,000 --> 00:00:12,000"));
+        assert!(shifted.contains("Keep me"));
+    }
+
+    #[test]
+    fn selects_original_audio_skipping_dub_and_commentary() {
+        let mut dub_tags = HashMap::new();
+        dub_tags.insert("language".into(), "chi".into());
+        dub_tags.insert("title".into(), "国语配音 5.1".into());
+        let dub = ProbeStream {
+            index: 1,
+            codec_type: Some("audio".into()),
+            codec_name: Some("aac".into()),
+            channels: Some(6),
+            channel_layout: Some("5.1".into()),
+            disposition: HashMap::new(),
+            tags: dub_tags,
+        };
+        let mut orig_tags = HashMap::new();
+        orig_tags.insert("language".into(), "eng".into());
+        orig_tags.insert("title".into(), "English Original 5.1".into());
+        let orig = ProbeStream {
+            index: 2,
+            codec_type: Some("audio".into()),
+            codec_name: Some("dts".into()),
+            channels: Some(6),
+            channel_layout: Some("5.1".into()),
+            disposition: HashMap::new(),
+            tags: orig_tags,
+        };
+        let selected = select_original_audio_stream(&[&dub, &orig], Some("en"));
+        assert_eq!(selected, Some((1, true)));
     }
 
     #[test]

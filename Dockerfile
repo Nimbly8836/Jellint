@@ -7,7 +7,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: Build Rust Backend
-FROM rust:1.86-slim-bookworm AS backend-builder
+FROM rust:1-slim-bookworm AS backend-builder
 WORKDIR /app/backend
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY backend/Cargo.toml backend/Cargo.lock* ./
@@ -18,7 +18,14 @@ RUN cargo build --release
 # Stage 3: Minimal Runtime
 FROM debian:bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    ffmpeg \
+    p7zip-full \
+    libarchive-tools \
+    xz-utils \
+    opencc \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=backend-builder /app/backend/target/release/jellint-server /usr/local/bin/jellint-server
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 

@@ -371,6 +371,54 @@ impl JellyfinClient {
         Ok(out)
     }
 
+    /// Triggers a targeted `Default` metadata/subtitle refresh on a single Jellyfin item
+    /// (serialized via process-wide lock so batch season uploads are never dropped by Jellyfin).
+    pub async fn refresh_item(&self, item_id: &str) -> AppResult<()> {
+        static REFRESH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = REFRESH_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let base = self.base_url()?;
+        let clean_id = item_id.trim();
+        if clean_id.is_empty() {
+            return self.refresh_library().await;
+        }
+        let resp = self
+            .http
+            .post(format!("{base}/Items/{clean_id}/Refresh"))
+            .header("X-Emby-Token", &self.settings.api_key)
+            .query(&[
+                ("Recursive", "true"),
+                ("MetadataRefreshMode", "Default"),
+                ("ImageRefreshMode", "Default"),
+                ("ReplaceAllMetadata", "false"),
+                ("ReplaceAllImages", "false"),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Upstream(format!(
+                "Jellyfin Item/{clean_id}/Refresh failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Prefers targeted item refresh when `jellyfin_item_id` is known, falling back to full library scan.
+    pub async fn refresh_item_or_library(&self, item_id: Option<&str>) -> AppResult<()> {
+        if let Some(id) = item_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if self.refresh_item(id).await.is_ok() {
+                return Ok(());
+            }
+        }
+        self.refresh_library().await
+    }
+
     pub async fn refresh_library(&self) -> AppResult<()> {
         let base = self.base_url()?;
         let resp = self

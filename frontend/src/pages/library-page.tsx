@@ -27,6 +27,7 @@ import {
   Sparkles,
   Subtitles,
   Trash2,
+  Upload,
   Wand2,
   X,
 } from "lucide-react"
@@ -90,6 +91,7 @@ import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { SeriesCompletionDialog } from "@/components/series-completion"
 import {
   api,
+  canonicalSubtitleRejectionKey,
   formatBytes,
   jellyfinPlayUrl,
   type AutoGrabSubtitlesResponse,
@@ -103,6 +105,7 @@ import {
   type LlmReviewVerdict,
   type MediaItem,
   type RenameMediaResponse,
+  type SeasonReplacePreviewResponse,
   type SplitPackPlanItem,
   type SplitPackPreviewResponse,
   type VerifySubtitleTimingResponse,
@@ -630,6 +633,9 @@ export function LibraryPage() {
 
   const [subInput, setSubInput] = useState("")
   const [subQuery, setSubQuery] = useState("")
+  const [subKeywordInput, setSubKeywordInput] = useState("")
+  const [subKeyword, setSubKeyword] = useState("")
+  const [subProviders, setSubProviders] = useState<string[]>([])
   const [subLang, setSubLang] = useState<"zh" | "en" | "all">("zh")
   const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
   const [subEpisodeTarget, setSubEpisodeTarget] = useState<{
@@ -638,6 +644,18 @@ export function LibraryPage() {
     relativePath: string
     label: string
   } | null>(null)
+  const [stagedUploadFiles, setStagedUploadFiles] = useState<
+    Array<{
+      file: File
+      language: string
+      season: string
+      episode: string
+    }>
+  >([])
+  const [isDragActive, setIsDragActive] = useState(false)
+  const [seasonReplacePreview, setSeasonReplacePreview] =
+    useState<SeasonReplacePreviewResponse | null>(null)
+  const [seasonReplaceArchive, setSeasonReplaceArchive] = useState<File | null>(null)
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
   const [renameTarget, setRenameTarget] = useState<MediaItem | null>(null)
   const [renamePreview, setRenamePreview] = useState<RenameMediaResponse | null>(null)
@@ -918,6 +936,8 @@ export function LibraryPage() {
       subEpisodeTarget?.season,
       subEpisodeTarget?.episode,
       subEpisodeTarget?.relativePath,
+      subProviders.join(","),
+      subKeyword,
     ],
     queryFn: () =>
       api.searchSubtitles(
@@ -928,7 +948,9 @@ export function LibraryPage() {
         subEpisodeTarget?.episode,
         subTarget?.media_type,
         subTarget?.id,
-        subEpisodeTarget?.relativePath
+        subEpisodeTarget?.relativePath,
+        subProviders.length > 0 ? subProviders : undefined,
+        subKeyword || undefined
       ),
     enabled: subQuery.trim().length > 0,
   })
@@ -980,13 +1002,78 @@ export function LibraryPage() {
   })
 
   const clearSubRejectionsMutation = useMutation({
-    mutationFn: (vars: { mediaId: number; relativePath?: string; episode?: number }) =>
-      api.clearSubtitleRejections(vars.mediaId, vars.relativePath, vars.episode),
+    mutationFn: (vars: {
+      mediaId: number
+      relativePath?: string
+      episode?: number
+      candidateKey?: string
+    }) =>
+      api.clearSubtitleRejections(
+        vars.mediaId,
+        vars.relativePath,
+        vars.episode,
+        vars.candidateKey
+      ),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["subtitle-search"] })
       setBanner({ ok: true, text: res.message })
     },
     onError: (err) => setBanner({ ok: false, text: `重置黑名单失败：${err.message}` }),
+  })
+
+  const uploadSubtitlesMutation = useMutation({
+    mutationFn: (vars: {
+      mediaId: number
+      items: Array<{
+        file: File
+        language: string
+        season: string
+        episode: string
+      }>
+    }) =>
+      api.uploadSubtitles(
+        vars.mediaId,
+        vars.items.map((it) => it.file),
+        vars.items.map((it) => ({
+          filename: it.file.name,
+          language: it.language || undefined,
+          season: it.season.trim() ? Number(it.season) : null,
+          episode: it.episode.trim() ? Number(it.episode) : null,
+        }))
+      ),
+    onSuccess: (res, vars) => {
+      setStagedUploadFiles([])
+      queryClient.invalidateQueries({ queryKey: ["media-files", vars.mediaId] })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: res.saved_count > 0, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `上传字幕失败：${err.message}` }),
+  })
+
+  const previewSeasonReplaceMutation = useMutation({
+    mutationFn: (vars: { mediaId: number; archive: File }) =>
+      api.previewSeasonReplace(vars.mediaId, vars.archive),
+    onSuccess: (res, vars) => {
+      setSeasonReplaceArchive(vars.archive)
+      setSeasonReplacePreview(res)
+    },
+    onError: (err) => setBanner({ ok: false, text: `整季包预览失败：${err.message}` }),
+  })
+
+  const applySeasonReplaceMutation = useMutation({
+    mutationFn: (vars: { mediaId: number; archive: File }) =>
+      api.applySeasonReplace(vars.mediaId, vars.archive),
+    onSuccess: (res, vars) => {
+      setSeasonReplacePreview(null)
+      setSeasonReplaceArchive(null)
+      setStagedUploadFiles([])
+      queryClient.invalidateQueries({ queryKey: ["media-files", vars.mediaId] })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      setBanner({ ok: !res.rolled_back && res.replaced_count > 0, text: res.message })
+    },
+    onError: (err) => setBanner({ ok: false, text: `整季安全替换失败：${err.message}` }),
   })
 
   const translateSubMutation = useMutation({
@@ -1310,6 +1397,54 @@ export function LibraryPage() {
   function handleSubSearch(e: React.FormEvent) {
     e.preventDefault()
     setSubQuery(subInput)
+    setSubKeyword(subKeywordInput.trim())
+  }
+
+  function guessUploadMeta(file: File): {
+    file: File
+    language: string
+    season: string
+    episode: string
+  } {
+    const lower = file.name.toLowerCase()
+    const tokens = lower.split(/[^a-z0-9-]+/).filter(Boolean)
+    const has = (list: string[]) => list.some((t) => tokens.includes(t))
+    let language = "zh-Hans"
+    if (has(["zh-hant", "cht", "tc", "big5"]) || lower.includes("繁")) {
+      language = "zh-Hant"
+    } else if (has(["zh-hans", "chs", "sc", "gb", "bilingual"]) || lower.includes("简") || lower.includes("双语")) {
+      language = "zh-Hans"
+    } else if (has(["ja", "jpn", "jp"]) || lower.includes("日")) {
+      language = "ja"
+    } else if (has(["ko", "kor", "kr"]) || lower.includes("韩")) {
+      language = "ko"
+    } else if (has(["en", "eng", "english"])) {
+      language = "en"
+    }
+
+    const sxe = file.name.match(/[sS](\d{1,2})[eE](\d{1,3})/)
+    const bracket = file.name.match(/[\[\(【\s_-](\d{1,3})(?:v\d)?[\]\)】\s._-]/)
+    const season = sxe ? String(Number(sxe[1])) : ""
+    const episode = sxe
+      ? String(Number(sxe[2]))
+      : bracket && Number(bracket[1]) > 0 && Number(bracket[1]) <= 300
+        ? String(Number(bracket[1]))
+        : ""
+    return { file, language, season, episode }
+  }
+
+  function appendUploadFiles(fileList: FileList | File[]) {
+    const incoming = Array.from(fileList).filter((f) =>
+      /\.(ass|ssa|srt|vtt|zip|rar|7z)$/i.test(f.name)
+    )
+    if (incoming.length === 0) return
+    setStagedUploadFiles((prev) => {
+      const existingNames = new Set(prev.map((x) => x.file.name))
+      const added = incoming
+        .filter((f) => !existingNames.has(f.name))
+        .map(guessUploadMeta)
+      return [...prev, ...added]
+    })
   }
 
   function jumpToSubtitleSearch(item: MediaItem) {
@@ -2366,42 +2501,115 @@ export function LibraryPage() {
             </Card>
           )}
 
-          <form onSubmit={handleSubSearch} className="flex flex-wrap gap-2">
-            <Input
-              className="min-w-0 flex-1 rounded-xl bg-card/85"
-              placeholder="输入中/英文片名搜索（TsukiHime + R3Sub + AnimeTosho 免 Key + OpenSubtitles + SubDL）..."
-              value={subInput}
-              onChange={(e) => setSubInput(e.target.value)}
-            />
-            <Select
-              value={subLang}
-              onValueChange={(v) => setSubLang((v ?? "zh") as "zh" | "en" | "all")}
-            >
-              <SelectTrigger className="w-36 rounded-xl bg-card/85">
-                <SelectValue>
-                  {subLang === "en"
-                    ? "英文字幕（供翻译）"
-                    : subLang === "all"
-                      ? "中文 + 英文"
-                      : "中文字幕"}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  <SelectItem value="zh">中文字幕</SelectItem>
-                  <SelectItem value="en">英文字幕（供翻译）</SelectItem>
-                  <SelectItem value="all">中文 + 英文</SelectItem>
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-            <Button
-              type="submit"
-              className="rounded-xl"
-              disabled={subtitlesQuery.isFetching}
-            >
-              <Search data-icon="inline-start" />
-              {subtitlesQuery.isFetching ? "搜索中..." : "搜字幕"}
-            </Button>
+          <form onSubmit={handleSubSearch} className="flex flex-col gap-2.5">
+            <div className="flex flex-wrap gap-2">
+              <Input
+                className="min-w-0 flex-1 rounded-xl bg-card/85"
+                placeholder="输入中/英文片名搜索（11 源并发：SubHD / 伪射手 / 字幕库 / R3Sub / TsukiHime / 迅雷 / SubDL / OpenSubtitles / AnimeTosho / SubtitleCat）..."
+                value={subInput}
+                onChange={(e) => setSubInput(e.target.value)}
+              />
+              <Input
+                className="w-48 rounded-xl bg-card/85"
+                placeholder="附加关键词（字幕组/版本）"
+                value={subKeywordInput}
+                onChange={(e) => setSubKeywordInput(e.target.value)}
+              />
+              <Select
+                value={subLang}
+                onValueChange={(v) => setSubLang((v ?? "zh") as "zh" | "en" | "all")}
+              >
+                <SelectTrigger className="w-36 rounded-xl bg-card/85">
+                  <SelectValue>
+                    {subLang === "en"
+                      ? "英文字幕（供翻译）"
+                      : subLang === "all"
+                        ? "中文 + 英文"
+                        : "中文字幕"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="zh">中文字幕</SelectItem>
+                    <SelectItem value="en">英文字幕（供翻译）</SelectItem>
+                    <SelectItem value="all">中文 + 英文</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <Button
+                type="submit"
+                className="rounded-xl"
+                disabled={subtitlesQuery.isFetching}
+              >
+                <Search data-icon="inline-start" />
+                {subtitlesQuery.isFetching ? "搜索中..." : "搜字幕"}
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs text-muted-foreground">字幕源筛选：</span>
+              <Button
+                type="button"
+                size="sm"
+                variant={subProviders.length === 0 ? "default" : "outline"}
+                className="h-7 rounded-lg px-2.5 text-xs"
+                onClick={() => setSubProviders([])}
+              >
+                全部 11 源
+              </Button>
+              {(
+                [
+                  ["subhd", "SubHD"],
+                  ["assrt", "伪射手"],
+                  ["zimuku", "字幕库"],
+                  ["r3sub", "R3Sub"],
+                  ["tsukihime", "TsukiHime"],
+                  ["xunlei", "迅雷"],
+                  ["subdl", "SubDL"],
+                  ["opensubtitles", "OpenSub"],
+                  ["opensubtitles_v3", "OSv3"],
+                  ["animetosho", "AnimeTosho"],
+                  ["subtitlecat", "SubtitleCat"],
+                ] as const
+              ).map(([id, label]) => {
+                const active = subProviders.includes(id)
+                return (
+                  <Button
+                    key={id}
+                    type="button"
+                    size="sm"
+                    variant={active ? "secondary" : "outline"}
+                    className="h-7 rounded-lg px-2 text-xs"
+                    onClick={() =>
+                      setSubProviders((prev) =>
+                        prev.includes(id)
+                          ? prev.filter((x) => x !== id)
+                          : [...prev, id]
+                      )
+                    }
+                  >
+                    {label}
+                  </Button>
+                )
+              })}
+              {settingsQuery.data?.subtitles.subhd_wechat2tg_verify_url?.trim() && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="ml-auto h-7 rounded-lg px-2 text-xs"
+                  render={
+                    <a
+                      href={settingsQuery.data.subtitles.subhd_wechat2tg_verify_url}
+                      target="_blank"
+                      rel="noreferrer"
+                    />
+                  }
+                >
+                  <ExternalLink data-icon="inline-start" />
+                  SubHD 微信验证页
+                </Button>
+              )}
+            </div>
           </form>
 
           <Card>
@@ -2572,7 +2780,7 @@ export function LibraryPage() {
                                   <Download data-icon="inline-start" />
                                   {sub.rejected ? "仍尝试下载" : "下载到媒体目录"}
                                 </Button>
-                                {!sub.rejected && (
+                                {!sub.rejected ? (
                                   <Button
                                     size="icon-sm"
                                     variant="ghost"
@@ -2593,6 +2801,27 @@ export function LibraryPage() {
                                     }
                                   >
                                     <Ban />
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    size="icon-sm"
+                                    variant="ghost"
+                                    className="rounded-lg"
+                                    aria-label={`解除拉黑 ${sub.filename}`}
+                                    title="仅解除此条字幕黑名单"
+                                    disabled={clearSubRejectionsMutation.isPending}
+                                    onClick={() =>
+                                      clearSubRejectionsMutation.mutate({
+                                        mediaId: subTarget.id,
+                                        candidateKey: canonicalSubtitleRejectionKey(
+                                          sub.provider,
+                                          sub.id,
+                                          sub.download_url
+                                        ),
+                                      })
+                                    }
+                                  >
+                                    <RotateCcw />
                                   </Button>
                                 )}
                               </>
@@ -3126,6 +3355,296 @@ export function LibraryPage() {
                   />
                 )}
 
+              {/* Smart Drag-and-Drop Subtitle Upload & Safe Whole-Season Replace */}
+              {inspectMediaId !== null && inspectFilesQuery.data.exists && (
+                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-sm font-medium text-foreground">
+                        智能拖放上传字幕 / 整季包安全替换
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        支持多选或拖放 .ass/.srt/.vtt 及 .zip/.rar/.7z 整季压缩包，自动识别简/繁/日/韩/英与集号（绝不覆盖 .llm 字幕）。
+                      </span>
+                    </div>
+                    <label className="cursor-pointer">
+                      <input
+                        type="file"
+                        multiple
+                        accept=".ass,.ssa,.srt,.vtt,.zip,.rar,.7z"
+                        className="hidden"
+                        onChange={(e) => {
+                          if (e.target.files) appendUploadFiles(e.target.files)
+                          e.target.value = ""
+                        }}
+                      />
+                      <span className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium hover:bg-accent">
+                        <Upload className="size-3.5" />
+                        选择字幕 / 压缩包
+                      </span>
+                    </label>
+                  </div>
+
+                  <div
+                    onDragEnter={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setIsDragActive(true)
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      if (!isDragActive) setIsDragActive(true)
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setIsDragActive(false)
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setIsDragActive(false)
+                      if (e.dataTransfer?.files?.length) {
+                        appendUploadFiles(e.dataTransfer.files)
+                      }
+                    }}
+                    className={cn(
+                      "flex flex-col items-center justify-center gap-1 rounded-lg border border-dashed px-4 py-4 text-center text-xs transition-colors",
+                      isDragActive
+                        ? "border-primary bg-primary/10 text-primary"
+                        : "border-border/80 bg-muted/20 text-muted-foreground"
+                    )}
+                  >
+                    <Upload className="size-4" />
+                    <span>将字幕文件或整季压缩包拖放到此处</span>
+                  </div>
+
+                  {stagedUploadFiles.length > 0 && (
+                    <div className="flex flex-col gap-2">
+                      <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto">
+                        {stagedUploadFiles.map((item, idx) => {
+                          const isArchive = /\.(zip|rar|7z)$/i.test(item.file.name)
+                          return (
+                            <div
+                              key={`${item.file.name}-${idx}`}
+                              className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-card/85 px-2.5 py-1.5 text-xs"
+                            >
+                              <span
+                                title={item.file.name}
+                                className="min-w-0 flex-1 truncate font-medium"
+                              >
+                                {item.file.name}
+                              </span>
+                              {!isArchive ? (
+                                <>
+                                  <Select
+                                    value={item.language}
+                                    onValueChange={(v) =>
+                                      setStagedUploadFiles((prev) =>
+                                        prev.map((x, i) =>
+                                          i === idx
+                                            ? { ...x, language: String(v ?? "zh-Hans") }
+                                            : x
+                                        )
+                                      )
+                                    }
+                                  >
+                                    <SelectTrigger className="h-7 w-24 text-xs">
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectGroup>
+                                        <SelectItem value="zh-Hans">zh-Hans</SelectItem>
+                                        <SelectItem value="zh-Hant">zh-Hant</SelectItem>
+                                        <SelectItem value="en">en</SelectItem>
+                                        <SelectItem value="ja">ja</SelectItem>
+                                        <SelectItem value="ko">ko</SelectItem>
+                                      </SelectGroup>
+                                    </SelectContent>
+                                  </Select>
+                                  {inspectFilesQuery.data.media_type === "tv" && (
+                                    <div className="flex items-center gap-1">
+                                      <Input
+                                        className="h-7 w-14 text-xs"
+                                        placeholder="季"
+                                        value={item.season}
+                                        onChange={(e) =>
+                                          setStagedUploadFiles((prev) =>
+                                            prev.map((x, i) =>
+                                              i === idx
+                                                ? { ...x, season: e.target.value }
+                                                : x
+                                            )
+                                          )
+                                        }
+                                      />
+                                      <Input
+                                        className="h-7 w-14 text-xs"
+                                        placeholder="集"
+                                        value={item.episode}
+                                        onChange={(e) =>
+                                          setStagedUploadFiles((prev) =>
+                                            prev.map((x, i) =>
+                                              i === idx
+                                                ? { ...x, episode: e.target.value }
+                                                : x
+                                            )
+                                          )
+                                        }
+                                      />
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <Badge variant="secondary">整季压缩包</Badge>
+                              )}
+                              {isArchive && inspectFilesQuery.data.media_type === "tv" && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 px-2 text-xs"
+                                  disabled={previewSeasonReplaceMutation.isPending}
+                                  onClick={() =>
+                                    previewSeasonReplaceMutation.mutate({
+                                      mediaId: inspectMediaId,
+                                      archive: item.file,
+                                    })
+                                  }
+                                >
+                                  <ShieldCheck data-icon="inline-start" />
+                                  安全替换预览
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                size="icon-sm"
+                                variant="ghost"
+                                aria-label="移除待上传文件"
+                                onClick={() =>
+                                  setStagedUploadFiles((prev) =>
+                                    prev.filter((_, i) => i !== idx)
+                                  )
+                                }
+                              >
+                                <X />
+                              </Button>
+                            </div>
+                          )
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setStagedUploadFiles([])
+                            setSeasonReplacePreview(null)
+                            setSeasonReplaceArchive(null)
+                          }}
+                        >
+                          清空列表
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={uploadSubtitlesMutation.isPending}
+                          onClick={() =>
+                            uploadSubtitlesMutation.mutate({
+                              mediaId: inspectMediaId,
+                              items: stagedUploadFiles,
+                            })
+                          }
+                        >
+                          <Upload data-icon="inline-start" />
+                          {uploadSubtitlesMutation.isPending
+                            ? "正在上传归位..."
+                            : `上传并自动归位 (${stagedUploadFiles.length})`}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {seasonReplacePreview && seasonReplaceArchive && (
+                    <div className="flex flex-col gap-2 rounded-lg border border-primary/40 bg-card/90 p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-foreground">
+                          {seasonReplacePreview.message}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs"
+                            onClick={() => {
+                              setSeasonReplacePreview(null)
+                              setSeasonReplaceArchive(null)
+                            }}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={
+                              seasonReplacePreview.ready_count === 0 ||
+                              applySeasonReplaceMutation.isPending
+                            }
+                            onClick={() =>
+                              applySeasonReplaceMutation.mutate({
+                                mediaId: inspectMediaId,
+                                archive: seasonReplaceArchive,
+                              })
+                            }
+                          >
+                            <ShieldCheck data-icon="inline-start" />
+                            {applySeasonReplaceMutation.isPending
+                              ? "正在安全替换..."
+                              : `确认替换 ${seasonReplacePreview.ready_count} 集（SHA-256 备份回滚）`}
+                          </Button>
+                        </div>
+                      </div>
+                      <div className="flex max-h-36 flex-col gap-1 overflow-y-auto">
+                        {seasonReplacePreview.items.map((plan, idx) => (
+                          <div
+                            key={`${plan.archive_member}-${idx}`}
+                            className="flex items-center justify-between gap-2 rounded border border-border/60 bg-background/50 px-2 py-1"
+                          >
+                            <span className="min-w-0 flex-1 truncate">
+                              {plan.archive_member}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {plan.episode !== null && (
+                                <Badge variant="outline" className="tabular-nums">
+                                  E{String(plan.episode).padStart(2, "0")}
+                                </Badge>
+                              )}
+                              <Badge variant="secondary">{plan.language}</Badge>
+                              <Badge
+                                variant={
+                                  plan.status === "ready" ? "default" : "outline"
+                                }
+                              >
+                                {plan.status === "ready"
+                                  ? plan.will_overwrite
+                                    ? "备份并覆盖"
+                                    : "新增写入"
+                                  : "未匹配集号"}
+                              </Badge>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-col gap-2">
                 <span className="text-xs font-medium text-muted-foreground">
                   目录下实际文件（共 {inspectFilesQuery.data.files.length} 个，按类型折叠）
@@ -3244,6 +3763,9 @@ export function LibraryPage() {
                 setFileReview(null)
                 setTimingCheck(null)
                 setPreviewSubPath(null)
+                setStagedUploadFiles([])
+                setSeasonReplacePreview(null)
+                setSeasonReplaceArchive(null)
               }}
             >
               关闭

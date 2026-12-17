@@ -12,9 +12,15 @@ use serde_json::{json, Value};
 use utoipa::ToSchema;
 
 use crate::domain::SubtitleSettings;
-use crate::engine::ass_cleaner::{clean_ass_dialogues, DialogueCue};
+use crate::engine::ass_cleaner::{clean_ass_dialogues, decode_subtitle_bytes, DialogueCue};
 use crate::engine::llm_guard;
 use crate::error::{AppError, AppResult};
+use crate::providers::sub_sources::{
+    build_proxy_client, detect_chinese_script_evidence, read_bounded_response,
+    set_site_using_proxy, site_using_proxy, validate_safe_http_url, ChineseScriptEvidence,
+    MAX_ARCHIVE_DEPTH, MAX_ARCHIVE_FILES, MAX_ARCHIVE_MEMBER_BYTES, MAX_ARCHIVE_TOTAL_BYTES,
+    MAX_DOWNLOAD_BYTES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -253,39 +259,68 @@ fn score_subtitle_entry_with_lang(
 
     if prefer_english {
         if is_en {
-            score += 50;
+            score += 180;
         } else if !is_zh {
-            score += 15;
+            score += 40;
         } else {
-            score += 5;
+            score += 10;
         }
     } else {
-        if is_chs {
-            score += 50;
+        let is_bilingual = lower.contains("双语")
+            || lower.contains("雙語")
+            || lower.contains("bilingual")
+            || lower.contains("简英")
+            || lower.contains("簡英")
+            || lower.contains("繁英")
+            || lower.contains("中英")
+            || lower.contains("chs&eng")
+            || lower.contains("cht&eng")
+            || lower.contains("chs_eng")
+            || lower.contains("cht_eng");
+        if is_bilingual {
+            score += 260;
+            if is_chs {
+                score += 60;
+            } else if is_cht {
+                score += 40;
+            }
+        } else if is_chs {
+            score += 180;
         } else if is_cht {
-            score += 35;
+            score += 140;
         } else if is_zh {
-            score += 30;
-        }
-        if lower.contains("双语") || lower.contains("bilingual") || lower.contains("简英") {
-            score += 15;
+            score += 120;
+        } else if is_en {
+            score -= 200;
         }
     }
 
     if lower.contains("signs") || lower.contains("songs") || lower.contains("commentary") {
-        score -= 25;
+        score -= 100;
     }
-    if lower.contains("forced") || lower.contains(".sdh") || lower.contains("sdh.") {
-        score -= 10;
+    if lower.contains("forced") {
+        score -= 120;
+    }
+    if lower.contains(".sdh") || lower.contains("sdh.") {
+        score -= 20;
     }
 
     if let Some(ep) = preferred_episode {
-        let ep2 = format!("{ep:02}");
-        if lower.contains(&format!("e{ep2}"))
-            || lower.contains(&format!("[{ep2}]"))
-            || lower.contains(&format!(" {ep2} "))
-        {
-            score += 80;
+        let (_, parsed_ep) = parse_episode_key_from_filename(&normalized);
+        if let Some(found_ep) = parsed_ep {
+            if found_ep != ep {
+                // Strictly reject entries belonging to a different episode (matches bazarr chinese.py)
+                return None;
+            }
+            score += 120;
+        } else {
+            let ep2 = format!("{ep:02}");
+            if lower.contains(&format!("e{ep2}"))
+                || lower.contains(&format!("[{ep2}]"))
+                || lower.contains(&format!(" {ep2} "))
+            {
+                score += 120;
+            }
         }
     }
     Some((score, ext))
@@ -295,119 +330,44 @@ fn score_subtitle_entry(name: &str, preferred_episode: Option<i32>) -> Option<(i
     score_subtitle_entry_with_lang(name, preferred_episode, false)
 }
 
-fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files_recursive(&path, out);
-        } else if path.is_file() {
-            out.push(path);
-        }
-    }
+fn is_nested_archive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".xz")
 }
 
-fn extract_external_archive(
-    raw: &[u8],
-    archive_ext: &str,
-    preferred_episode: Option<i32>,
-) -> AppResult<(String, Vec<u8>)> {
-    let work_dir = std::env::temp_dir().join(format!("jellint-sub-{}", uuid::Uuid::new_v4()));
-    let out_dir = work_dir.join("out");
-    std::fs::create_dir_all(&out_dir)?;
-    let _guard = TempDirGuard(work_dir.clone());
-
-    let archive_path = work_dir.join(format!("archive.{archive_ext}"));
-    std::fs::write(&archive_path, raw)?;
-
-    // Try 7z first (best RAR4/RAR5/7z/gzip support), fall back to bsdtar
-    let extracted = Command::new("7z")
-        .arg("x")
-        .arg("-y")
-        .arg("-bd")
-        .arg(format!("-o{}", out_dir.display()))
-        .arg(&archive_path)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-        || Command::new("bsdtar")
-            .arg("-xf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&out_dir)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-
-    if !extracted {
-        return Err(AppError::Upstream(format!(
-            "无法解压 .{archive_ext} 字幕压缩包（请确认本机已安装 7z 或 bsdtar）"
-        )));
+fn read_bounded_reader<R: Read>(reader: &mut R, limit: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((limit + 1) as u64);
+    if limited.read_to_end(&mut buf).is_err() || buf.is_empty() || buf.len() > limit {
+        return None;
     }
-
-    let mut files = Vec::new();
-    collect_files_recursive(&out_dir, &mut files);
-
-    let mut best: Option<(i32, String, Vec<u8>)> = None;
-    for path in &files {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let Some((score, ext)) = score_subtitle_entry(name, preferred_episode) else {
-            continue;
-        };
-        if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() {
-                let replace = best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true);
-                if replace {
-                    best = Some((score, ext.to_string(), bytes));
-                }
-            }
-        }
-    }
-
-    if let Some((_, ext, bytes)) = best {
-        return Ok((ext, bytes));
-    }
-
-    // Handle single-file gzip (e.g. `.ass.gz`) where extracted filename lacks extension
-    if files.len() == 1 {
-        if let Ok(bytes) = std::fs::read(&files[0]) {
-            if let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(512)]) {
-                if text.contains("[Script Info]") {
-                    return Ok(("ass".to_string(), bytes));
-                }
-                if text.contains("-->") {
-                    return Ok(("srt".to_string(), bytes));
-                }
-            }
-        }
-    }
-
-    Err(AppError::Upstream(format!(
-        ".{archive_ext} 压缩包中未找到 .ass / .srt 字幕文件"
-    )))
+    Some(buf)
 }
 
-/// If `raw` is a ZIP / RAR / 7z / GZIP archive, extracts the highest-scoring Chinese/matching
-/// `.ass`/`.srt` file. Otherwise returns the raw subtitle bytes along with its detected extension.
-pub fn extract_best_subtitle(
+fn extract_all_subtitles_bounded_recursive(
     raw: &[u8],
     fallback_filename: &str,
-    preferred_episode: Option<i32>,
-) -> AppResult<(String, Vec<u8>)> {
-    // ZIP magic header: PK\x03\x04
+    prefer_english: bool,
+    depth: usize,
+    total_bytes_budget: &mut usize,
+    files_budget: &mut usize,
+) -> AppResult<Vec<ExtractedSubtitleFile>> {
+    if depth > MAX_ARCHIVE_DEPTH || *files_budget == 0 || *total_bytes_budget == 0 {
+        return Ok(Vec::new());
+    }
+
     if raw.len() >= 4 && &raw[..4] == b"PK\x03\x04" {
         let reader = Cursor::new(raw);
         let mut archive = zip::ZipArchive::new(reader)
             .map_err(|e| AppError::Upstream(format!("failed to read subtitle ZIP archive: {e}")))?;
 
-        let mut best: Option<(i32, String, Vec<u8>)> = None;
-
-        for idx in 0..archive.len() {
+        let mut results = Vec::new();
+        let entry_cap = archive.len().min(*files_budget);
+        for idx in 0..entry_cap {
             let Ok(mut entry) = archive.by_index(idx) else {
                 continue;
             };
@@ -415,59 +375,144 @@ pub fn extract_best_subtitle(
                 continue;
             }
             let name = entry.name().to_string();
-            let Some((score, ext)) = score_subtitle_entry(&name, preferred_episode) else {
+            let member_limit = MAX_ARCHIVE_MEMBER_BYTES.min(*total_bytes_budget);
+            if member_limit == 0 {
+                break;
+            }
+
+            if depth < MAX_ARCHIVE_DEPTH && is_nested_archive_name(&name) {
+                if let Some(nested_raw) = read_bounded_reader(&mut entry, member_limit) {
+                    if let Ok(mut nested) = extract_all_subtitles_bounded_recursive(
+                        &nested_raw,
+                        &name,
+                        prefer_english,
+                        depth + 1,
+                        total_bytes_budget,
+                        files_budget,
+                    ) {
+                        let outer_stem = Path::new(&name)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        for item in &mut nested {
+                            if parse_episode_key_from_filename(&item.filename).1.is_none()
+                                && !outer_stem.is_empty()
+                            {
+                                item.filename = format!("{outer_stem}/{}", item.filename);
+                            }
+                        }
+                        results.extend(nested);
+                    }
+                }
+                continue;
+            }
+
+            let Some((score, ext)) = score_subtitle_entry_with_lang(&name, None, prefer_english)
+            else {
                 continue;
             };
-
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                let replace = best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true);
-                if replace {
-                    best = Some((score, ext.to_string(), buf));
-                }
+            let Some(buf) = read_bounded_reader(&mut entry, member_limit) else {
+                continue;
+            };
+            *total_bytes_budget = total_bytes_budget.saturating_sub(buf.len());
+            *files_budget = files_budget.saturating_sub(1);
+            results.push(ExtractedSubtitleFile {
+                filename: name,
+                ext: ext.to_string(),
+                bytes: buf,
+                score,
+            });
+            if *files_budget == 0 || *total_bytes_budget == 0 {
+                break;
             }
         }
 
-        if let Some((_, ext, bytes)) = best {
-            return Ok((ext, bytes));
+        if !results.is_empty() {
+            results.sort_by(|a, b| b.score.cmp(&a.score));
+            return Ok(results);
         }
         return Err(AppError::Upstream(
             "ZIP 压缩包中未找到 .ass / .srt 字幕文件".to_string(),
         ));
     }
 
-    // RAR4 / RAR5 magic header: "Rar!\x1a\x07"
     if raw.len() >= 6 && &raw[..6] == b"Rar!\x1a\x07" {
-        return extract_external_archive(raw, "rar", preferred_episode);
+        return extract_all_from_external_archive_recursive(
+            raw,
+            "rar",
+            prefer_english,
+            depth,
+            total_bytes_budget,
+            files_budget,
+        );
     }
-
-    // 7z magic header: 37 7A BC AF 27 1C
     if raw.len() >= 6 && &raw[..6] == b"7z\xbc\xaf\x27\x1c" {
-        return extract_external_archive(raw, "7z", preferred_episode);
+        return extract_all_from_external_archive_recursive(
+            raw,
+            "7z",
+            prefer_english,
+            depth,
+            total_bytes_budget,
+            files_budget,
+        );
     }
-
-    // GZIP magic header: 1F 8B (e.g. .ass.gz / .srt.gz / .tar.gz)
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        return extract_external_archive(raw, "gz", preferred_episode);
+        return extract_all_from_external_archive_recursive(
+            raw,
+            "gz",
+            prefer_english,
+            depth,
+            total_bytes_budget,
+            files_budget,
+        );
     }
-
-    // XZ magic header: FD 37 7A 58 5A 00 (used by TsukiHime & AnimeTosho attachments)
     if raw.len() >= 6 && &raw[..6] == b"\xfd7zXZ\x00" {
         if let Some(decompressed) = run_piped_command("xz", &["-dc"], raw) {
-            let ext = sniff_subtitle_ext(&decompressed, fallback_filename);
-            return Ok((ext.to_string(), decompressed));
+            if decompressed.len() <= MAX_ARCHIVE_MEMBER_BYTES {
+                let ext = sniff_subtitle_ext(&decompressed, fallback_filename);
+                let score = score_subtitle_entry_with_lang(fallback_filename, None, prefer_english)
+                    .map(|(s, _)| s)
+                    .unwrap_or(10);
+                return Ok(vec![ExtractedSubtitleFile {
+                    filename: fallback_filename.to_string(),
+                    ext: ext.to_string(),
+                    bytes: decompressed,
+                    score,
+                }]);
+            }
         }
-        return extract_external_archive(raw, "xz", preferred_episode);
+        return extract_all_from_external_archive_recursive(
+            raw,
+            "xz",
+            prefer_english,
+            depth,
+            total_bytes_budget,
+            files_budget,
+        );
     }
 
+    if raw.len() > MAX_ARCHIVE_MEMBER_BYTES {
+        return Err(AppError::Upstream("字幕文件超过 32 MiB 安全体积上限".into()));
+    }
     let ext = sniff_subtitle_ext(raw, fallback_filename);
-    Ok((ext.to_string(), raw.to_vec()))
+    let score = score_subtitle_entry_with_lang(fallback_filename, None, prefer_english)
+        .map(|(s, _)| s)
+        .unwrap_or(10);
+    Ok(vec![ExtractedSubtitleFile {
+        filename: fallback_filename.to_string(),
+        ext: ext.to_string(),
+        bytes: raw.to_vec(),
+        score,
+    }])
 }
 
-fn extract_all_from_external_archive(
+fn extract_all_from_external_archive_recursive(
     raw: &[u8],
     archive_ext: &str,
     prefer_english: bool,
+    depth: usize,
+    total_bytes_budget: &mut usize,
+    files_budget: &mut usize,
 ) -> AppResult<Vec<ExtractedSubtitleFile>> {
     let work_dir = std::env::temp_dir().join(format!("jellint-sub-{}", uuid::Uuid::new_v4()));
     let out_dir = work_dir.join("out");
@@ -503,6 +548,7 @@ fn extract_all_from_external_archive(
 
     let mut files = Vec::new();
     collect_files_recursive(&out_dir, &mut files);
+    files.truncate(*files_budget);
 
     let mut results = Vec::new();
     for path in &files {
@@ -510,12 +556,42 @@ fn extract_all_from_external_archive(
             .strip_prefix(&out_dir)
             .unwrap_or(path)
             .to_string_lossy()
-            .to_string();
+            .replace('\\', "/");
+        let meta_len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+        if meta_len == 0 || meta_len > MAX_ARCHIVE_MEMBER_BYTES || meta_len > *total_bytes_budget {
+            continue;
+        }
+        if depth < MAX_ARCHIVE_DEPTH && is_nested_archive_name(&rel) {
+            if let Ok(nested_raw) = std::fs::read(path) {
+                if let Ok(mut nested) = extract_all_subtitles_bounded_recursive(
+                    &nested_raw,
+                    &rel,
+                    prefer_english,
+                    depth + 1,
+                    total_bytes_budget,
+                    files_budget,
+                ) {
+                    let outer_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    for item in &mut nested {
+                        if parse_episode_key_from_filename(&item.filename).1.is_none()
+                            && !outer_stem.is_empty()
+                        {
+                            item.filename = format!("{outer_stem}/{}", item.filename);
+                        }
+                    }
+                    results.extend(nested);
+                }
+            }
+            continue;
+        }
+
         let Some((score, ext)) = score_subtitle_entry_with_lang(&rel, None, prefer_english) else {
             continue;
         };
         if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() {
+            if !bytes.is_empty() && bytes.len() <= MAX_ARCHIVE_MEMBER_BYTES {
+                *total_bytes_budget = total_bytes_budget.saturating_sub(bytes.len());
+                *files_budget = files_budget.saturating_sub(1);
                 results.push(ExtractedSubtitleFile {
                     filename: rel,
                     ext: ext.to_string(),
@@ -523,6 +599,9 @@ fn extract_all_from_external_archive(
                     score,
                 });
             }
+        }
+        if *files_budget == 0 || *total_bytes_budget == 0 {
+            break;
         }
     }
 
@@ -533,10 +612,11 @@ fn extract_all_from_external_archive(
 
     if files.len() == 1 {
         if let Ok(bytes) = std::fs::read(&files[0]) {
-            if let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(512)]) {
-                let ext = if text.contains("[Script Info]") {
+            if bytes.len() <= MAX_ARCHIVE_MEMBER_BYTES {
+                let sample = decode_subtitle_bytes(&bytes[..bytes.len().min(1024)]);
+                let ext = if sample.contains("[Script Info]") {
                     Some("ass")
-                } else if text.contains("-->") {
+                } else if sample.contains("-->") {
                     Some("srt")
                 } else {
                     None
@@ -563,92 +643,76 @@ fn extract_all_from_external_archive(
     )))
 }
 
-/// Extracts ALL valid subtitle files from a ZIP / RAR / 7z / GZIP / XZ archive or raw subtitle payload.
-/// Sorted descending by quality/language score.
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// If `raw` is a ZIP / RAR / 7z / GZIP / XZ archive (including up to 3 levels of nested archives),
+/// extracts the highest-scoring Chinese/matching `.ass`/`.srt` file with strict wrong-episode
+/// rejection, bilingual preference, content-level Simplified/Traditional scoring, and Zip-Bomb limits.
+pub fn extract_best_subtitle(
+    raw: &[u8],
+    fallback_filename: &str,
+    preferred_episode: Option<i32>,
+) -> AppResult<(String, Vec<u8>)> {
+    let all = extract_all_subtitles(raw, fallback_filename, false)?;
+    let mut best: Option<(i32, String, Vec<u8>)> = None;
+
+    for item in all {
+        let Some((base_score, ext)) = score_subtitle_entry(&item.filename, preferred_episode)
+        else {
+            continue;
+        };
+        let preview = decode_subtitle_bytes(&item.bytes[..item.bytes.len().min(8192)]);
+        let (script, has_han) = detect_chinese_script_evidence(&preview);
+        let content_bonus = match (script, has_han) {
+            (ChineseScriptEvidence::Simplified, true) => 35,
+            (ChineseScriptEvidence::Mixed, true) => 20,
+            (ChineseScriptEvidence::Traditional, true) => 15,
+            (_, true) => 10,
+            (_, false) => -60,
+        };
+        let total = base_score + content_bonus;
+        if best.as_ref().is_none_or(|(s, _, _)| total > *s) {
+            best = Some((total, ext.to_string(), item.bytes));
+        }
+    }
+
+    if let Some((_, ext, bytes)) = best {
+        return Ok((ext, bytes));
+    }
+    Err(AppError::Upstream(
+        "压缩包中未找到匹配目标集数的有效 .ass / .srt 字幕文件".to_string(),
+    ))
+}
+
+/// Extracts ALL valid subtitle files from a ZIP / RAR / 7z / GZIP / XZ archive (recursively up to
+/// 3 levels deep) or raw subtitle payload, enforcing strict total-byte and file-count safety ceilings.
 pub fn extract_all_subtitles(
     raw: &[u8],
     fallback_filename: &str,
     prefer_english: bool,
 ) -> AppResult<Vec<ExtractedSubtitleFile>> {
-    // ZIP magic header: PK\x03\x04
-    if raw.len() >= 4 && &raw[..4] == b"PK\x03\x04" {
-        let reader = Cursor::new(raw);
-        let mut archive = zip::ZipArchive::new(reader)
-            .map_err(|e| AppError::Upstream(format!("failed to read subtitle ZIP archive: {e}")))?;
-
-        let mut results = Vec::new();
-        for idx in 0..archive.len() {
-            let Ok(mut entry) = archive.by_index(idx) else {
-                continue;
-            };
-            if entry.is_dir() {
-                continue;
-            }
-            let name = entry.name().to_string();
-            let Some((score, ext)) = score_subtitle_entry_with_lang(&name, None, prefer_english)
-            else {
-                continue;
-            };
-
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                results.push(ExtractedSubtitleFile {
-                    filename: name,
-                    ext: ext.to_string(),
-                    bytes: buf,
-                    score,
-                });
-            }
-        }
-
-        if !results.is_empty() {
-            results.sort_by(|a, b| b.score.cmp(&a.score));
-            return Ok(results);
-        }
-        return Err(AppError::Upstream(
-            "ZIP 压缩包中未找到 .ass / .srt 字幕文件".to_string(),
-        ));
-    }
-
-    if raw.len() >= 6 && &raw[..6] == b"Rar!\x1a\x07" {
-        return extract_all_from_external_archive(raw, "rar", prefer_english);
-    }
-    if raw.len() >= 6 && &raw[..6] == b"7z\xbc\xaf\x27\x1c" {
-        return extract_all_from_external_archive(raw, "7z", prefer_english);
-    }
-    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        return extract_all_from_external_archive(raw, "gz", prefer_english);
-    }
-    if raw.len() >= 6 && &raw[..6] == b"\xfd7zXZ\x00" {
-        if let Some(decompressed) = run_piped_command("xz", &["-dc"], raw) {
-            let ext = sniff_subtitle_ext(&decompressed, fallback_filename);
-            let score = score_subtitle_entry_with_lang(
-                fallback_filename,
-                None,
-                prefer_english,
-            )
-            .map(|(s, _)| s)
-            .unwrap_or(10);
-            return Ok(vec![ExtractedSubtitleFile {
-                filename: fallback_filename.to_string(),
-                ext: ext.to_string(),
-                bytes: decompressed,
-                score,
-            }]);
-        }
-        return extract_all_from_external_archive(raw, "xz", prefer_english);
-    }
-
-    let ext = sniff_subtitle_ext(raw, fallback_filename);
-    let score = score_subtitle_entry_with_lang(fallback_filename, None, prefer_english)
-        .map(|(s, _)| s)
-        .unwrap_or(10);
-    Ok(vec![ExtractedSubtitleFile {
-        filename: fallback_filename.to_string(),
-        ext: ext.to_string(),
-        bytes: raw.to_vec(),
-        score,
-    }])
+    let mut bytes_budget = MAX_ARCHIVE_TOTAL_BYTES;
+    let mut files_budget = MAX_ARCHIVE_FILES;
+    extract_all_subtitles_bounded_recursive(
+        raw,
+        fallback_filename,
+        prefer_english,
+        0,
+        &mut bytes_budget,
+        &mut files_budget,
+    )
 }
 
 /// Parses `(season, episode)` from a subtitle filename or relative archive path
@@ -1290,9 +1354,10 @@ impl SubtitleProvider for AnimeToshoProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let safe = validate_safe_http_url(&candidate.download_url, None)?;
         let resp = self
             .http
-            .get(&candidate.download_url)
+            .get(safe)
             .header("User-Agent", "Jellint/1.0")
             .timeout(Duration::from_secs(15))
             .send()
@@ -1303,7 +1368,7 @@ impl SubtitleProvider for AnimeToshoProvider {
                 resp.status()
             )));
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_bounded_response(resp, MAX_DOWNLOAD_BYTES).await
     }
 }
 
@@ -1513,14 +1578,15 @@ impl SubtitleProvider for SubDlProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
-        let resp = self.http.get(&candidate.download_url).send().await?;
+        let safe = validate_safe_http_url(&candidate.download_url, None)?;
+        let resp = self.http.get(safe).send().await?;
         if !resp.status().is_success() {
             return Err(AppError::Upstream(format!(
                 "SubDL download failed with HTTP {}",
                 resp.status()
             )));
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_bounded_response(resp, MAX_DOWNLOAD_BYTES).await
     }
 }
 
@@ -1920,9 +1986,10 @@ impl SubtitleProvider for OpenSubtitlesPublicProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let safe = validate_safe_http_url(&candidate.download_url, None)?;
         let resp = self
             .http
-            .get(&candidate.download_url)
+            .get(safe)
             .header("User-Agent", "Jellint/1.0")
             .timeout(Duration::from_secs(15))
             .send()
@@ -1933,7 +2000,7 @@ impl SubtitleProvider for OpenSubtitlesPublicProvider {
                 resp.status()
             )));
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_bounded_response(resp, MAX_DOWNLOAD_BYTES).await
     }
 }
 
@@ -2296,9 +2363,10 @@ impl SubtitleProvider for TsukiHimeProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let safe = validate_safe_http_url(&candidate.download_url, None)?;
         let resp = self
             .http
-            .get(&candidate.download_url)
+            .get(safe)
             .timeout(Duration::from_secs(15))
             .send()
             .await?;
@@ -2308,7 +2376,7 @@ impl SubtitleProvider for TsukiHimeProvider {
                 resp.status()
             )));
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_bounded_response(resp, MAX_DOWNLOAD_BYTES).await
     }
 }
 
@@ -2452,11 +2520,112 @@ pub fn parse_r3sub_search_html(html: &str) -> Vec<(String, String)> {
 #[derive(Clone)]
 pub struct R3SubProvider {
     http: Client,
+    proxy_url: String,
+    username: String,
+    password: String,
 }
 
 impl R3SubProvider {
     pub fn new(http: Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            proxy_url: String::new(),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+
+    pub fn with_proxy_and_auth(
+        mut self,
+        proxy_url: String,
+        username: String,
+        password: String,
+    ) -> Self {
+        self.proxy_url = proxy_url;
+        self.username = username;
+        self.password = password;
+        self
+    }
+
+    fn effective_client(&self) -> Client {
+        if site_using_proxy("r3sub") {
+            if let Some(pc) = build_proxy_client(&self.proxy_url, 25) {
+                return pc;
+            }
+        }
+        self.http.clone()
+    }
+
+    fn collect_cookies_into(
+        headers: &reqwest::header::HeaderMap,
+        cookies: &mut std::collections::HashMap<String, String>,
+    ) {
+        for val in headers.get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(s) = val.to_str() {
+                if let Some(pair) = s.split(';').next() {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        cookies.insert(k.trim().to_string(), v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn format_cookie_map(cookies: &std::collections::HashMap<String, String>) -> String {
+        cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    async fn maybe_login(
+        &self,
+        client: &Client,
+        cookies: &mut std::collections::HashMap<String, String>,
+    ) {
+        if self.username.trim().is_empty() || self.password.trim().is_empty() {
+            return;
+        }
+        let signin_url = "https://forum.r3sub.com/entry/signin";
+        let Ok(page_resp) = client
+            .get(signin_url)
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        else {
+            return;
+        };
+        Self::collect_cookies_into(page_resp.headers(), cookies);
+        let Ok(page_html) = page_resp.text().await else {
+            return;
+        };
+        let mut form_fields: Vec<(String, String)> = Vec::new();
+        for cap in re_html_input_pair().captures_iter(&page_html) {
+            let k = cap[1].to_string();
+            let v = cap[2].to_string();
+            if !matches!(k.as_str(), "Email" | "Password" | "Sign In") {
+                form_fields.push((k, v));
+            }
+        }
+        form_fields.push(("Email".to_string(), self.username.trim().to_string()));
+        form_fields.push(("Password".to_string(), self.password.clone()));
+        form_fields.push(("Sign In".to_string(), "Sign In".to_string()));
+
+        let hdr = Self::format_cookie_map(cookies);
+        let mut req = client
+            .post(signin_url)
+            .header("User-Agent", BROWSER_UA)
+            .header("Referer", signin_url)
+            .timeout(Duration::from_secs(15))
+            .form(&form_fields);
+        if !hdr.is_empty() {
+            req = req.header("Cookie", hdr);
+        }
+        if let Ok(login_resp) = req.send().await {
+            Self::collect_cookies_into(login_resp.headers(), cookies);
+        }
     }
 }
 
@@ -2479,8 +2648,8 @@ impl SubtitleProvider for R3SubProvider {
             if query.media_type.as_deref() == Some("movie") {
                 params.push(("type", "movie"));
             }
-            let resp = match self
-                .http
+            let client = self.effective_client();
+            let mut resp = match client
                 .get("https://r3sub.com/search.php")
                 .header("User-Agent", BROWSER_UA)
                 .timeout(Duration::from_secs(12))
@@ -2490,10 +2659,28 @@ impl SubtitleProvider for R3SubProvider {
             {
                 Ok(r) => r,
                 Err(e) => {
+                    if site_using_proxy("r3sub") {
+                        set_site_using_proxy("r3sub", false);
+                    }
                     last_err = Some(e.into());
                     continue;
                 }
             };
+            if resp.status().as_u16() == 403 && !site_using_proxy("r3sub") && !self.proxy_url.trim().is_empty() {
+                if let Some(pc) = build_proxy_client(&self.proxy_url, 15) {
+                    set_site_using_proxy("r3sub", true);
+                    if let Ok(retry_resp) = pc
+                        .get("https://r3sub.com/search.php")
+                        .header("User-Agent", BROWSER_UA)
+                        .timeout(Duration::from_secs(15))
+                        .query(&params)
+                        .send()
+                        .await
+                    {
+                        resp = retry_resp;
+                    }
+                }
+            }
             if !resp.status().is_success() {
                 last_err = Some(AppError::Upstream(format!(
                     "R3Sub search returned HTTP {}",
@@ -2652,9 +2839,10 @@ impl SubtitleProvider for R3SubProvider {
                 }
             }
 
+            let client = self.effective_client();
+            self.maybe_login(&client, &mut cookies).await;
             let cookie_hdr2 = format_cookie_header(&cookies);
-            let mut dl_req = self
-                .http
+            let mut dl_req = client
                 .post("https://r3sub.com/jpdown1.php")
                 .header("User-Agent", BROWSER_UA)
                 .header("Referer", "https://r3sub.com/download.php")
@@ -2664,8 +2852,11 @@ impl SubtitleProvider for R3SubProvider {
                 dl_req = dl_req.header("Cookie", cookie_hdr2);
             }
             let dl_resp = dl_req.send().await?;
+            if dl_resp.status().as_u16() == 403 && !self.proxy_url.trim().is_empty() {
+                set_site_using_proxy("r3sub", true);
+            }
             if dl_resp.status().is_success() {
-                let bytes = dl_resp.bytes().await?.to_vec();
+                let bytes = read_bounded_response(dl_resp, MAX_DOWNLOAD_BYTES).await?;
                 if bytes.len() >= 16 {
                     return Ok(bytes);
                 }
@@ -2962,9 +3153,10 @@ impl SubtitleProvider for XunleiProvider {
     }
 
     async fn download(&self, candidate: &SubtitleCandidate) -> AppResult<Vec<u8>> {
+        let safe = validate_safe_http_url(&candidate.download_url, None)?;
         let resp = self
             .http
-            .get(&candidate.download_url)
+            .get(safe)
             .header("User-Agent", BROWSER_UA)
             .timeout(Duration::from_secs(15))
             .send()
@@ -2975,7 +3167,7 @@ impl SubtitleProvider for XunleiProvider {
                 resp.status()
             )));
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_bounded_response(resp, MAX_DOWNLOAD_BYTES).await
     }
 }
 
@@ -3387,7 +3579,30 @@ fn stream_frame_count(s: &FfprobeStream) -> i64 {
         .unwrap_or(-1)
 }
 
-fn select_best_embedded_text_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStream> {
+fn normalize_iso_lang_short(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" | "english" => "eng".to_string(),
+        "ja" | "jpn" | "japanese" => "jpn".to_string(),
+        "ko" | "kor" | "korean" => "kor".to_string(),
+        "fr" | "fra" | "fre" | "french" => "fra".to_string(),
+        "de" | "deu" | "ger" | "german" => "deu".to_string(),
+        "es" | "spa" | "spanish" => "spa".to_string(),
+        "ru" | "rus" | "russian" => "rus".to_string(),
+        "it" | "ita" | "italian" => "ita".to_string(),
+        "pt" | "por" | "portuguese" => "por".to_string(),
+        "zh" | "zho" | "chi" | "cmn" | "yue" => "zho".to_string(),
+        other => other.split(['-', '_']).next().unwrap_or("").to_string(),
+    }
+}
+
+fn select_best_embedded_text_stream_for_lang<'a>(
+    streams: &'a [FfprobeStream],
+    preferred_original_lang: Option<&str>,
+) -> Option<&'a FfprobeStream> {
+    let pref = preferred_original_lang
+        .map(normalize_iso_lang_short)
+        .filter(|s| !s.is_empty() && s != "zho");
+
     streams
         .iter()
         .filter(|s| {
@@ -3405,11 +3620,15 @@ fn select_best_embedded_text_stream(streams: &[FfprobeStream]) -> Option<&Ffprob
             let lang = s
                 .tags
                 .get("language")
-                .map(|v| v.to_lowercase())
+                .map(|v| normalize_iso_lang_short(v))
                 .unwrap_or_default();
-            let lang_score = if lang == "eng" || lang == "en" {
-                30i64
-            } else if lang == "jpn" || lang == "ja" {
+            // Prioritize the work's original language (matching Bazarr processing.py:264-275),
+            // then English, then Japanese, then unknown.
+            let lang_score = if pref.as_deref().is_some_and(|p| p == lang) {
+                40i64
+            } else if lang == "eng" {
+                30
+            } else if lang == "jpn" {
                 25
             } else if lang.is_empty() || lang == "und" {
                 15
@@ -3429,7 +3648,6 @@ fn select_best_embedded_text_stream(streams: &[FfprobeStream]) -> Option<&Ffprob
             } else {
                 0
             };
-            // Prefer language match, full dialogue track over sparse track, default, Blu-ray, earlier stream
             (
                 lang_score,
                 full_track_bonus,
@@ -3439,6 +3657,11 @@ fn select_best_embedded_text_stream(streams: &[FfprobeStream]) -> Option<&Ffprob
                 -(s.index as i64),
             )
         })
+}
+
+#[allow(dead_code)]
+fn select_best_embedded_text_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStream> {
+    select_best_embedded_text_stream_for_lang(streams, None)
 }
 
 fn select_fallback_unknown_text_stream(streams: &[FfprobeStream]) -> Option<(usize, &FfprobeStream)> {
@@ -3549,7 +3772,7 @@ fn extract_unknown_text_packets_via_ffprobe(
     pid_slot: Option<&std::sync::atomic::AtomicU32>,
 ) -> AppResult<Vec<DialogueCue>> {
     let sel = format!("s:{sub_stream_pos}");
-    let child = Command::new("ffprobe")
+    let child = Command::new(crate::config::ffprobe_bin())
         .args([
             "-v",
             "error",
@@ -3635,14 +3858,16 @@ fn extract_unknown_text_packets_via_ffprobe(
     Ok(cues)
 }
 
-/// Extracts the best embedded text subtitle track (preferring English/Japanese) as ASS via ffmpeg,
-/// with automatic fallback to `ffprobe` packet extraction for `D_WEBVTT/SUBTITLES` (`codec_name=unknown`)
-/// tracks commonly found in Disney+/Hulu MKVs.
-pub fn extract_embedded_text_cues_with_pid(
+/// Extracts the best embedded text subtitle track (prioritizing `preferred_original_lang`,
+/// then English/Japanese) as ASS via ffmpeg, with automatic fallback to `ffprobe` packet
+/// extraction for `D_WEBVTT/SUBTITLES` (`codec_name=unknown`) tracks.
+/// Returns `(cues, detected_source_lang_iso3)`.
+pub fn extract_embedded_text_cues_with_lang_and_pid(
     video_path: &Path,
+    preferred_original_lang: Option<&str>,
     pid_slot: Option<&std::sync::atomic::AtomicU32>,
-) -> AppResult<Vec<DialogueCue>> {
-    let probe = Command::new("ffprobe")
+) -> AppResult<(Vec<DialogueCue>, String)> {
+    let probe = Command::new(crate::config::ffprobe_bin())
         .args([
             "-v",
             "quiet",
@@ -3663,9 +3888,18 @@ pub fn extract_embedded_text_cues_with_pid(
     }
 
     let parsed: FfprobeOutput = serde_json::from_slice(&probe.stdout)?;
-    let Some(text_stream) = select_best_embedded_text_stream(&parsed.streams) else {
-        if let Some((sub_pos, _)) = select_fallback_unknown_text_stream(&parsed.streams) {
-            return extract_unknown_text_packets_via_ffprobe(video_path, sub_pos, pid_slot);
+    let Some(text_stream) =
+        select_best_embedded_text_stream_for_lang(&parsed.streams, preferred_original_lang)
+    else {
+        if let Some((sub_pos, stream)) = select_fallback_unknown_text_stream(&parsed.streams) {
+            let lang = stream
+                .tags
+                .get("language")
+                .map(|v| normalize_iso_lang_short(v))
+                .filter(|s| !s.is_empty() && s != "und")
+                .unwrap_or_else(|| "eng".to_string());
+            let cues = extract_unknown_text_packets_via_ffprobe(video_path, sub_pos, pid_slot)?;
+            return Ok((cues, lang));
         }
         return Err(AppError::BadRequest(
             "未在视频中找到可提取的完整文本内封字幕轨（已自动跳过 Forced/特效轨与 PGS 图形字幕）"
@@ -3673,8 +3907,15 @@ pub fn extract_embedded_text_cues_with_pid(
         ));
     };
 
+    let detected_lang = text_stream
+        .tags
+        .get("language")
+        .map(|v| normalize_iso_lang_short(v))
+        .filter(|s| !s.is_empty() && s != "und")
+        .unwrap_or_else(|| "eng".to_string());
+
     let map_arg = format!("0:{}", text_stream.index);
-    let child = Command::new("ffmpeg")
+    let child = Command::new(crate::config::ffmpeg_bin())
         .args(["-v", "quiet", "-i"])
         .arg(video_path)
         .args(["-vn", "-an", "-dn", "-map", &map_arg, "-f", "ass", "pipe:1"])
@@ -3703,7 +3944,7 @@ pub fn extract_embedded_text_cues_with_pid(
         ));
     }
 
-    let ass_text = String::from_utf8_lossy(&extract.stdout);
+    let ass_text = crate::engine::ass_cleaner::decode_subtitle_bytes(&extract.stdout);
     let cues = clean_ass_dialogues(&ass_text);
     if cues.len() < 30 {
         return Err(AppError::BadRequest(format!(
@@ -3711,7 +3952,14 @@ pub fn extract_embedded_text_cues_with_pid(
             cues.len()
         )));
     }
-    Ok(cues)
+    Ok((cues, detected_lang))
+}
+
+pub fn extract_embedded_text_cues_with_pid(
+    video_path: &Path,
+    pid_slot: Option<&std::sync::atomic::AtomicU32>,
+) -> AppResult<Vec<DialogueCue>> {
+    extract_embedded_text_cues_with_lang_and_pid(video_path, None, pid_slot).map(|(c, _)| c)
 }
 
 pub fn extract_embedded_text_cues(video_path: &Path) -> AppResult<Vec<DialogueCue>> {
@@ -3753,12 +4001,11 @@ struct ChatMessage {
     content: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct TranslatedBatchItem {
-    index: usize,
-    text: String,
-    #[serde(default)]
-    note: Option<String>,
+struct BatchValidationError {
+    message: String,
+    partial_valid: std::collections::HashMap<usize, String>,
+    displaced_ids: std::collections::HashSet<usize>,
+    echoed_ids: std::collections::HashSet<usize>,
 }
 
 impl OpenAiSubtitleTranslator {
@@ -3796,7 +4043,6 @@ impl OpenAiSubtitleTranslator {
             ));
         }
 
-        // Deduplicate connectivity checks by (base_url, api_key)
         let mut tested: std::collections::HashMap<(String, String), Result<(), String>> =
             std::collections::HashMap::new();
         let mut ok_models: Vec<String> = Vec::new();
@@ -3861,140 +4107,34 @@ impl OpenAiSubtitleTranslator {
         }
     }
 
-    /// Translates a batch of cleaned dialogue cues into Simplified Chinese with optional cultural notes.
-    /// Supports multi-model failover / round-robin load spreading with per-model 429 cooldown isolation,
-    /// retries for transient 5xx/timeouts, and recursive batch-splitting fallback.
-    pub fn translate_batch<'a>(
-        &'a self,
-        media_title: &'a str,
-        cues: &'a mut [DialogueCue],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>> {
-        Box::pin(async move {
-            if cues.is_empty() {
-                return Ok(());
-            }
-
-            let endpoints = self.ordered_endpoints_for_batch();
-            if endpoints.is_empty() {
-                return Err(AppError::BadRequest(
-                    "请先在「设置 → 字幕与 LLM」中配置至少一个模型".to_string(),
-                ));
-            }
-
-            let max_rounds: u32 = if endpoints.len() > 1 { 2 } else { 3 };
-            let mut last_err: Option<AppError> = None;
-
-            for round in 0..max_rounds {
-                if let Err(msg) = llm_guard::check_available(&self.settings) {
-                    return Err(AppError::Upstream(msg));
-                }
-
-                let mut tried_any = false;
-                for ep in &endpoints {
-                    if llm_guard::check_endpoint_available(&self.settings, &ep.key).is_err() {
-                        continue;
-                    }
-                    tried_any = true;
-                    match self
-                        .translate_batch_once_on(ep, media_title, cues)
-                        .await
-                    {
-                        Ok(()) => return Ok(()),
-                        Err(err) => {
-                            // If ALL configured models are now cooling down, abort immediately to preserve checkpoint
-                            if llm_guard::is_tripped(&self.settings) {
-                                return Err(err);
-                            }
-                            tracing::warn!(
-                                round = round + 1,
-                                model = %ep.label,
-                                batch_len = cues.len(),
-                                error = %err,
-                                "LLM subtitle batch failed on model, failing over to next available model"
-                            );
-                            last_err = Some(err);
-                        }
-                    }
-                }
-
-                if !tried_any || llm_guard::is_tripped(&self.settings) {
-                    if let Err(msg) = llm_guard::check_available(&self.settings) {
-                        return Err(AppError::Upstream(msg));
-                    }
-                    break;
-                }
-
-                if round + 1 < max_rounds {
-                    let delay_ms = 1500 * u64::from(round + 1);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-            }
-
-            // If retries failed across models and batch can still be halved, split and translate each half independently
-            if cues.len() > 4 && !llm_guard::is_tripped(&self.settings) {
-                let mid = cues.len() / 2;
-                tracing::warn!(
-                    batch_len = cues.len(),
-                    left = mid,
-                    right = cues.len() - mid,
-                    "splitting slow/failing LLM subtitle batch in half"
-                );
-                let (left, right) = cues.split_at_mut(mid);
-                self.translate_batch(media_title, left).await?;
-                self.translate_batch(media_title, right).await?;
-                return Ok(());
-            }
-
-            Err(last_err.unwrap_or_else(|| {
-                AppError::Upstream("LLM translation failed after retries".to_string())
-            }))
-        })
-    }
-
-    async fn translate_batch_once_on(
+    /// Low-level multi-model chat completion caller with per-endpoint 429 cooldown isolation,
+    /// automatic failover/round-robin scheduling, and `llm_usage_logs` telemetry.
+    async fn call_chat_completion_on(
         &self,
         ep: &crate::domain::ResolvedLlmEndpoint,
         media_title: &str,
-        cues: &mut [DialogueCue],
-    ) -> AppResult<()> {
-        let notes_instruction = if self.settings.llm_cultural_notes {
-            "If a cue contains an untranslatable pun, slang, or cultural reference, include a concise Chinese `note` (<=25 chars) for top-of-screen display; otherwise set `note` to null."
-        } else {
-            "Always set `note` to null."
-        };
-
-        let system_prompt = format!(
-            "You are a professional fansub translator translating subtitles for '{media_title}' into natural Simplified Chinese. \
-             Preserve tone and context across consecutive lines. Avoid trailing periods on single-sentence dialogue. \
-             {notes_instruction} \
-             Return ONLY a valid JSON array of objects: [{{\"index\": 1, \"text\": \"...\", \"note\": null}}]."
-        );
-
-        let user_items: Vec<_> = cues
-            .iter()
-            .map(|c| json!({ "index": c.index, "text": c.original_text }))
-            .collect();
-
-        let user_content = serde_json::to_string(&user_items)?;
-        let body = json!({
-            "model": ep.model,
-            "temperature": 0.2,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_content }
-            ]
-        });
-
+        messages: Value,
+        temperature: f64,
+        max_tokens: usize,
+        timeout_secs: u64,
+    ) -> AppResult<String> {
         if let Err(msg) = llm_guard::check_endpoint_available(&self.settings, &ep.key) {
             return Err(AppError::Upstream(msg));
         }
         llm_guard::pace_endpoint(&self.settings, &ep.key).await;
 
+        let body = json!({
+            "model": ep.model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "messages": messages,
+        });
+
         let started = std::time::Instant::now();
         let mut req = self
             .http
             .post(format!("{}/chat/completions", ep.base_url))
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(timeout_secs))
             .json(&body);
         if !ep.api_key.is_empty() {
             req = req.bearer_auth(&ep.api_key);
@@ -4026,6 +4166,7 @@ impl OpenAiSubtitleTranslator {
                 return Err(e.into());
             }
         };
+
         let latency_ms = started.elapsed().as_millis() as i64;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -4064,12 +4205,9 @@ impl OpenAiSubtitleTranslator {
             }
             let preview: String = raw_body.trim().chars().take(200).collect();
             let err_text = if preview.is_empty() {
-                format!("[{}] LLM translation request failed with HTTP {status}", ep.label)
+                format!("[{}] LLM request failed with HTTP {status}", ep.label)
             } else {
-                format!(
-                    "[{}] LLM translation request failed with HTTP {status} ({preview})",
-                    ep.label
-                )
+                format!("[{}] LLM request failed with HTTP {status} ({preview})", ep.label)
             };
             llm_guard::record_endpoint_error(
                 &self.settings,
@@ -4104,11 +4242,11 @@ impl OpenAiSubtitleTranslator {
         let raw_content = parsed
             .choices
             .first()
-            .map(|c| c.message.content.trim())
+            .map(|c| c.message.content.trim().to_string())
             .ok_or_else(|| AppError::Upstream(format!("[{}] LLM returned empty choices", ep.label)))?;
 
-        // Record actual OpenAI `usage` tokens when returned, or estimate from character lengths
         if let Some(ref db) = self.db {
+            let prompt_chars = messages.to_string().chars().count();
             let (pt, ct, tt, est) = match parsed.usage {
                 Some(u) if u.total_tokens.unwrap_or(0) > 0 || u.prompt_tokens.unwrap_or(0) > 0 => {
                     let p = u.prompt_tokens.unwrap_or(0);
@@ -4117,7 +4255,7 @@ impl OpenAiSubtitleTranslator {
                     (p, c, t, false)
                 }
                 _ => {
-                    let p = ((system_prompt.chars().count() + user_content.chars().count()) as f64 / 3.5).ceil() as i64;
+                    let p = (prompt_chars as f64 / 3.5).ceil() as i64;
                     let c = (raw_content.chars().count() as f64 / 2.2).ceil() as i64;
                     (p, c, p + c, true)
                 }
@@ -4139,30 +4277,467 @@ impl OpenAiSubtitleTranslator {
                 .await;
         }
 
-        let json_slice = raw_content
-            .find('[')
-            .and_then(|start| raw_content.rfind(']').map(|end| &raw_content[start..=end]))
-            .unwrap_or(raw_content);
+        Ok(raw_content)
+    }
 
-        let items: Vec<TranslatedBatchItem> = serde_json::from_str(json_slice)?;
-        let mut applied = 0usize;
-        for item in items {
-            if let Some(cue) = cues.iter_mut().find(|c| c.index == item.index) {
-                if !item.text.trim().is_empty() {
-                    cue.translated_text = Some(item.text);
-                    cue.cultural_note = item.note.filter(|n| !n.trim().is_empty());
-                    applied += 1;
+    async fn call_chat_with_pool(
+        &self,
+        media_title: &str,
+        messages: Value,
+        temperature: f64,
+        max_tokens: usize,
+        timeout_secs: u64,
+    ) -> AppResult<String> {
+        let endpoints = self.ordered_endpoints_for_batch();
+        if endpoints.is_empty() {
+            return Err(AppError::BadRequest(
+                "请先在「设置 → 字幕与 LLM」中配置至少一个模型".to_string(),
+            ));
+        }
+        if let Err(msg) = llm_guard::check_available(&self.settings) {
+            return Err(AppError::Upstream(msg));
+        }
+        let mut last_err: Option<AppError> = None;
+        for ep in &endpoints {
+            if llm_guard::check_endpoint_available(&self.settings, &ep.key).is_err() {
+                continue;
+            }
+            match self
+                .call_chat_completion_on(
+                    ep,
+                    media_title,
+                    messages.clone(),
+                    temperature,
+                    max_tokens,
+                    timeout_secs,
+                )
+                .await
+            {
+                Ok(content) => return Ok(content),
+                Err(err) => {
+                    if llm_guard::is_tripped(&self.settings) {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        model = %ep.label,
+                        error = %err,
+                        "LLM endpoint call failed, failing over to next available model"
+                    );
+                    last_err = Some(err);
                 }
             }
         }
-        if applied == 0 {
+        Err(last_err.unwrap_or_else(|| AppError::Upstream("全部 LLM 模型调用失败".to_string())))
+    }
+
+    /// Validates one LLM request chunk with:
+    /// - strict requested-ID coverage & partial duplicate tolerance
+    /// - `<think>`/HTML/CDATA cleanup + streaming Chinese punctuation normalization
+    /// - dual-speaker `-` check
+    /// - echoed-English detection (avoiding false positives on repeated names/chants)
+    /// - optional offline `bazarr-cue-guard` ONNX semantic displacement verification
+    async fn request_and_validate_chunk(
+        &self,
+        ctx: &crate::engine::translation_quality::TranslationMediaContext,
+        targets: &[DialogueCue],
+        surrounding_context: &[DialogueCue],
+        echo_retry_round: bool,
+        allow_isolated_single: bool,
+    ) -> Result<std::collections::HashMap<usize, String>, Result<BatchValidationError, AppError>> {
+        use crate::engine::translation_quality::*;
+
+        let target_ids: Vec<usize> = targets.iter().map(|c| c.index).collect();
+        let target_set: std::collections::HashSet<usize> = target_ids.iter().copied().collect();
+        let context_ids: Vec<usize> = surrounding_context.iter().map(|c| c.index).collect();
+
+        let prompt = build_translation_prompt(
+            ctx,
+            targets,
+            surrounding_context,
+            self.settings.llm_omit_hi_cues,
+        );
+        let max_tokens = (targets.len() * 128).clamp(512, 8192);
+        let temperature = if echo_retry_round { 0.2 } else { 0.0 };
+
+        let raw_content = self
+            .call_chat_with_pool(
+                &ctx.title,
+                json!([{ "role": "user", "content": prompt }]),
+                temperature,
+                max_tokens,
+                60,
+            )
+            .await
+            .map_err(Err)?;
+
+        let mut parsed =
+            extract_numbered_or_json_batch(&raw_content, &target_ids, &context_ids, true).map_err(
+                |msg| {
+                    Ok(BatchValidationError {
+                        message: msg,
+                        partial_valid: std::collections::HashMap::new(),
+                        displaced_ids: std::collections::HashSet::new(),
+                        echoed_ids: std::collections::HashSet::new(),
+                    })
+                },
+            )?;
+
+        let mut invalid_ids: std::collections::HashSet<usize> = target_set
+            .iter()
+            .copied()
+            .filter(|id| !parsed.contains_key(id))
+            .collect();
+        let missing_ids = invalid_ids.clone();
+
+        for target in targets {
+            let idx = target.index;
+            let Some(val) = parsed.get_mut(&idx) else {
+                continue;
+            };
+            if self.settings.llm_omit_hi_cues && val.trim() == OMIT_HI_CUE {
+                *val = OMIT_HI_CUE.to_string();
+                continue;
+            }
+            let normalized = normalize_translation(val, &ctx.target_lang);
+            let stripped_plain = plain_text(&normalized.replace("<br>", " "));
+            if normalized.is_empty() || stripped_plain.is_empty() {
+                invalid_ids.insert(idx);
+                continue;
+            }
+            // Enforce dual-speaker `-` markers on a single line (no <br> split)
+            if is_dual_speaker(&target.original_text)
+                && (speaker_marker_count(&normalized) < 2
+                    || normalized.to_ascii_lowercase().contains("<br"))
+            {
+                invalid_ids.insert(idx);
+                continue;
+            }
+            *val = normalized;
+        }
+
+        // Echoed English detection for non-Chinese -> Chinese translation
+        let mut echoed_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        if is_chinese_target(&ctx.target_lang) && !is_chinese_target(&ctx.source_lang) {
+            let mut candidate_echoes = std::collections::HashSet::new();
+            let mut valid_count = 0usize;
+            for target in targets {
+                let idx = target.index;
+                if let Some(tr) = parsed.get(&idx) {
+                    if !invalid_ids.contains(&idx) && tr != OMIT_HI_CUE {
+                        valid_count += 1;
+                        if is_echoed_english_cue(&target.original_text, tr) {
+                            candidate_echoes.insert(idx);
+                        }
+                    }
+                }
+            }
+            if candidate_echoes.len() >= 3
+                || (!candidate_echoes.is_empty()
+                    && candidate_echoes.len() == valid_count
+                    && valid_count >= 2)
+            {
+                echoed_ids = candidate_echoes;
+                invalid_ids.extend(echoed_ids.iter().copied());
+            } else if !candidate_echoes.is_empty() && targets.len() == 1 && echo_retry_round {
+                tracing::warn!(
+                    cues = ?candidate_echoes,
+                    "accepting isolated single-cue echo-recovery translation"
+                );
+            }
+        }
+
+        // Optional offline ONNX `bazarr-cue-guard` check
+        let valid_snapshot: std::collections::HashMap<usize, String> = parsed
+            .iter()
+            .filter(|(idx, _)| !invalid_ids.contains(idx))
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        let mut displaced_ids = check_cue_guard_displaced(
+            &self.settings.llm_cue_guard_url,
+            &ctx.source_lang,
+            &ctx.target_lang,
+            targets,
+            surrounding_context,
+            &valid_snapshot,
+        )
+        .await;
+
+        if !displaced_ids.is_empty()
+            && targets.len() == 1
+            && invalid_ids.is_empty()
+            && allow_isolated_single
+        {
+            tracing::warn!(
+                cues = ?displaced_ids,
+                "accepting isolated single-cue recovery despite cue-guard suspect"
+            );
+            displaced_ids.clear();
+        }
+        invalid_ids.extend(displaced_ids.iter().copied());
+
+        if !invalid_ids.is_empty() {
+            let partial_valid: std::collections::HashMap<usize, String> = parsed
+                .into_iter()
+                .filter(|(idx, _)| !invalid_ids.contains(idx))
+                .collect();
+            return Err(Ok(BatchValidationError {
+                message: format!(
+                    "字幕批校验未通过（missing={}，echoed={}，displaced={}，total_invalid={}/{}）",
+                    missing_ids.len(),
+                    echoed_ids.len(),
+                    displaced_ids.len(),
+                    invalid_ids.len(),
+                    target_ids.len()
+                ),
+                partial_valid,
+                displaced_ids,
+                echoed_ids,
+            }));
+        }
+
+        Ok(parsed)
+    }
+
+    /// Context-aware batch translation with 3-round partial-preserving recovery:
+    /// - Keeps all valid translated cues across retries (never retranslates good lines)
+    /// - Splits stubborn missing/echoed/displaced groups down to isolated single cues on the final round
+    /// - Fails closed if any cue still fails after 3 rounds (never silently drops cues!)
+    pub async fn translate_batch_with_context(
+        &self,
+        ctx: &crate::engine::translation_quality::TranslationMediaContext,
+        targets: &mut [DialogueCue],
+        surrounding_context: &[DialogueCue],
+    ) -> AppResult<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        let mut translated: std::collections::HashMap<usize, String> =
+            std::collections::HashMap::new();
+        for c in targets.iter() {
+            if let Some(tr) = c.translated_text.as_deref().filter(|t| !t.trim().is_empty()) {
+                translated.insert(c.index, tr.to_string());
+            }
+        }
+
+        let mut working_context: Vec<DialogueCue> = surrounding_context.to_vec();
+        let mut suspect_alignment = false;
+        let mut suspect_echo = false;
+        let mut last_error = String::new();
+
+        for attempt in 0..3usize {
+            let pending: Vec<DialogueCue> = targets
+                .iter()
+                .filter(|c| !translated.contains_key(&c.index))
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+
+            let mut chunk_size = (targets.len() / (1usize << attempt)).max(1);
+            if suspect_alignment {
+                chunk_size = if attempt == 1 { 8 } else { 1 };
+            } else if suspect_echo && attempt == 2 && pending.len() <= 4 {
+                chunk_size = 1;
+            }
+
+            for chunk in pending.chunks(chunk_size) {
+                if llm_guard::is_tripped(&self.settings) {
+                    if let Err(msg) = llm_guard::check_available(&self.settings) {
+                        return Err(AppError::Upstream(msg));
+                    }
+                }
+                let req_ctx: Vec<DialogueCue> = if suspect_alignment {
+                    let nearby: std::collections::HashSet<usize> = chunk
+                        .iter()
+                        .flat_map(|c| {
+                            (-4isize..=4isize)
+                                .filter_map(move |d| usize::try_from((c.index as isize) + d).ok())
+                        })
+                        .collect();
+                    working_context
+                        .iter()
+                        .filter(|c| nearby.contains(&c.index))
+                        .cloned()
+                        .collect()
+                } else {
+                    working_context.clone()
+                };
+
+                let echo_retry = attempt >= 1 && suspect_echo;
+                let allow_single = attempt >= 1 && chunk.len() == 1;
+
+                match self
+                    .request_and_validate_chunk(ctx, chunk, &req_ctx, echo_retry, allow_single)
+                    .await
+                {
+                    Ok(valid_map) => {
+                        for (k, v) in valid_map {
+                            translated.insert(k, v);
+                        }
+                    }
+                    Err(Ok(val_err)) => {
+                        last_error = val_err.message.clone();
+                        for (k, v) in val_err.partial_valid {
+                            translated.insert(k, v);
+                        }
+                        if !val_err.displaced_ids.is_empty() {
+                            suspect_alignment = true;
+                        }
+                        if !val_err.echoed_ids.is_empty() {
+                            suspect_echo = true;
+                        }
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            detail = %val_err.message,
+                            "LLM translation recovery round triggered"
+                        );
+                    }
+                    Err(Err(app_err)) => {
+                        if llm_guard::is_tripped(&self.settings) {
+                            // Persist any already-valid cues in this batch before aborting for cooldown
+                            for cue in targets.iter_mut() {
+                                if let Some(tr) = translated.get(&cue.index) {
+                                    cue.translated_text = Some(tr.clone());
+                                }
+                            }
+                            return Err(app_err);
+                        }
+                        last_error = app_err.to_string();
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            error = %app_err,
+                            "LLM translation request error in recovery round"
+                        );
+                    }
+                }
+
+                // Update working context with newly accepted translations for subsequent sub-chunks
+                for c in &mut working_context {
+                    if let Some(tr) = translated.get(&c.index) {
+                        c.translated_text = Some(tr.clone());
+                    }
+                }
+            }
+
+            if targets.iter().all(|c| translated.contains_key(&c.index)) {
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_secs(1u64 << attempt)).await;
+            }
+        }
+
+        // Write back all accepted translations (preserving partial checkpoint even on failure)
+        for cue in targets.iter_mut() {
+            if let Some(tr) = translated.get(&cue.index) {
+                cue.translated_text = Some(tr.clone());
+            }
+        }
+
+        let remaining: Vec<usize> = targets
+            .iter()
+            .filter(|c| !translated.contains_key(&c.index))
+            .map(|c| c.index)
+            .collect();
+        if !remaining.is_empty() {
             return Err(AppError::Upstream(format!(
-                "[{}] LLM 返回了空翻译结果（未匹配到任何对白编号）",
-                ep.label
+                "LLM 翻译经过 3 轮恢复仍有 {} 条对白未通过校验（缺失/异常编号：{:?}；原因：{}）",
+                remaining.len(),
+                &remaining[..remaining.len().min(8)],
+                if last_error.is_empty() { "未知" } else { &last_error }
             )));
         }
 
         Ok(())
+    }
+
+    /// Dedicated best-effort post-translation cultural & wordplay notes pass (80-cue windows).
+    /// Validates quoted source stems against ±1 neighbor cues and deduplicates across the full episode.
+    /// Never fails the main translation job on error.
+    pub async fn generate_cultural_notes(
+        &self,
+        ctx: &crate::engine::translation_quality::TranslationMediaContext,
+        cues: &mut [DialogueCue],
+    ) -> usize {
+        use crate::engine::translation_quality::*;
+
+        if !self.settings.llm_cultural_notes
+            || !is_chinese_target(&ctx.target_lang)
+            || self.settings.llm_output_format.eq_ignore_ascii_case("srt")
+        {
+            return 0;
+        }
+
+        let active_cues: Vec<DialogueCue> = cues
+            .iter()
+            .filter(|c| {
+                c.translated_text
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty() && t != OMIT_HI_CUE)
+            })
+            .cloned()
+            .collect();
+        if active_cues.is_empty() {
+            return 0;
+        }
+
+        let mut seen_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut already_terms: Vec<String> = Vec::new();
+        let mut applied_count = 0usize;
+
+        for window in active_cues.chunks(CULTURAL_NOTE_WINDOW_SIZE) {
+            if llm_guard::is_tripped(&self.settings) {
+                break;
+            }
+            let (sys, usr) = build_cultural_notes_prompts(window, ctx, &already_terms);
+            let messages = json!([
+                { "role": "system", "content": sys },
+                { "role": "user", "content": usr }
+            ]);
+            match self
+                .call_chat_with_pool(&ctx.title, messages, 0.1, 1024, 45)
+                .await
+            {
+                Ok(raw) => {
+                    let parsed = parse_cultural_notes_json(&raw);
+                    let kept =
+                        filter_cultural_notes(&parsed, window, &mut seen_stems, &mut already_terms);
+                    for (cue_idx, note_text) in kept {
+                        if let Some(target_cue) = cues.iter_mut().find(|c| c.index == cue_idx) {
+                            target_cue.cultural_note = Some(note_text);
+                            applied_count += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        first_idx = window.first().map(|c| c.index).unwrap_or(0),
+                        error = %e,
+                        "cultural notes post-pass skipped for window (degrading gracefully)"
+                    );
+                }
+            }
+        }
+
+        applied_count
+    }
+
+    /// Backwards-compatible wrapper for callers without full `TranslationMediaContext`.
+    pub async fn translate_batch(
+        &self,
+        media_title: &str,
+        cues: &mut [DialogueCue],
+    ) -> AppResult<()> {
+        let ctx = crate::engine::translation_quality::TranslationMediaContext {
+            title: media_title.to_string(),
+            year: None,
+            overview: None,
+            source_lang: "eng".to_string(),
+            target_lang: self.settings.llm_target_language.clone(),
+        };
+        self.translate_batch_with_context(&ctx, cues, &[]).await
     }
 }
 
@@ -4172,10 +4747,16 @@ mod tests {
 
     #[test]
     fn scores_chinese_ass_and_preferred_episode_highest() {
-        let ep1_en = score_subtitle_entry("Show.S01E01.eng.srt", Some(2)).unwrap().0;
+        // Wrong episodes MUST be strictly rejected (returns None)
+        assert!(score_subtitle_entry("Show.S01E01.eng.srt", Some(2)).is_none());
+        assert!(score_subtitle_entry("Show.S01E01.chs.ass", Some(2)).is_none());
         let ep2_zh = score_subtitle_entry("Show.S01E02.chs.ass", Some(2)).unwrap().0;
-        let ep1_zh = score_subtitle_entry("Show.S01E01.chs.ass", Some(2)).unwrap().0;
-        assert!(ep2_zh > ep1_zh);
+        let ep2_bilingual = score_subtitle_entry("Show.S01E02.chs&eng.双语.srt", Some(2))
+            .unwrap()
+            .0;
+        let ep1_en = score_subtitle_entry("Show.S01E01.eng.srt", Some(1)).unwrap().0;
+        let ep1_zh = score_subtitle_entry("Show.S01E01.chs.ass", Some(1)).unwrap().0;
+        assert!(ep2_bilingual > ep2_zh);
         assert!(ep1_zh > ep1_en);
         assert_eq!(
             parse_episode_key_from_filename("[AI-Raws] 刀語 #05 (BD HEVC 1920x1080)[E0BF847F].mkv"),

@@ -67,7 +67,13 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
-import { api, type AppSettings, type QualitySettings } from "@/lib/api"
+import {
+  api,
+  DEFAULT_ASS_APPEARANCE,
+  type AppSettings,
+  type AssAppearanceConfig,
+  type QualitySettings,
+} from "@/lib/api"
 import { cn } from "@/lib/utils"
 
 const ALL_RESOLUTIONS = [
@@ -222,11 +228,62 @@ export function SettingsPage() {
   const [idxKind, setIdxKind] = useState<"torznab" | "rss">("torznab")
   const [idxUrl, setIdxUrl] = useState("")
   const [idxApiKey, setIdxApiKey] = useState("")
+  const [subhdCookieInput, setSubhdCookieInput] = useState("")
+
+  const subhdStatusQuery = useQuery({
+    queryKey: ["subhd-status"],
+    queryFn: api.getSubhdStatus,
+    enabled: activeTab === "subtitles" && showAdvanced,
+    retry: false,
+  })
+
+  const saveSubhdCookiesMutation = useMutation({
+    mutationFn: (cookies: string) => api.saveSubhdCookies(cookies),
+    onSuccess: (status) => {
+      queryClient.setQueryData(["subhd-status"], status)
+      setSubhdCookieInput("")
+      setStatusMsg({
+        ok: true,
+        text: `SubHD Cookie 已写入 ${status.cookie_path}`,
+      })
+    },
+    onError: (err) => setStatusMsg({ ok: false, text: `保存 SubHD Cookie 失败：${err.message}` }),
+  })
 
   useEffect(() => {
     if (settingsQuery.data && !form) {
       const normalized: AppSettings = {
         ...settingsQuery.data,
+        subtitles: {
+          ...settingsQuery.data.subtitles,
+          assrt_token: settingsQuery.data.subtitles.assrt_token ?? "",
+          subhd_enabled: settingsQuery.data.subtitles.subhd_enabled ?? true,
+          subhd_proxy_url: settingsQuery.data.subtitles.subhd_proxy_url ?? "",
+          subhd_cookie_dir: settingsQuery.data.subtitles.subhd_cookie_dir ?? "",
+          subhd_notice_url: settingsQuery.data.subtitles.subhd_notice_url ?? "",
+          subhd_notice_key: settingsQuery.data.subtitles.subhd_notice_key ?? "",
+          subhd_wechat2tg_verify_url:
+            settingsQuery.data.subtitles.subhd_wechat2tg_verify_url ?? "",
+          r3sub_proxy_url: settingsQuery.data.subtitles.r3sub_proxy_url ?? "",
+          r3sub_username: settingsQuery.data.subtitles.r3sub_username ?? "",
+          r3sub_password: settingsQuery.data.subtitles.r3sub_password ?? "",
+          zimuku_enabled: settingsQuery.data.subtitles.zimuku_enabled ?? true,
+          subtitlecat_enabled: settingsQuery.data.subtitles.subtitlecat_enabled ?? true,
+          local_sibling_enabled: settingsQuery.data.subtitles.local_sibling_enabled ?? true,
+          llm_context_lines: settingsQuery.data.subtitles.llm_context_lines ?? 3,
+          llm_target_language: settingsQuery.data.subtitles.llm_target_language ?? "zh-Hans",
+          llm_generate_traditional_opencc:
+            settingsQuery.data.subtitles.llm_generate_traditional_opencc ?? false,
+          llm_omit_hi_cues: settingsQuery.data.subtitles.llm_omit_hi_cues ?? false,
+          llm_cue_guard_url: settingsQuery.data.subtitles.llm_cue_guard_url ?? "",
+          llm_output_format: settingsQuery.data.subtitles.llm_output_format ?? "ass",
+          llm_ass_style: {
+            ...DEFAULT_ASS_APPEARANCE,
+            ...(settingsQuery.data.subtitles.llm_ass_style ?? {}),
+          },
+          llm_notify_webhook_url: settingsQuery.data.subtitles.llm_notify_webhook_url ?? "",
+          timing_fail_closed: settingsQuery.data.subtitles.timing_fail_closed ?? false,
+        },
         quality: settingsQuery.data.quality ?? {
           resolution_priority: ["2160p", "1080p"],
           anime_resolution_priority: [],
@@ -1423,6 +1480,26 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field orientation="horizontal">
+                  <div className="flex flex-col gap-0.5">
+                    <FieldLabel htmlFor="sub-timing-fail-closed">
+                      严格验轴 Fail-Closed（无参考轨或验轴不确定时拒绝落盘）
+                    </FieldLabel>
+                    <FieldDescription>
+                      对齐 finalpi/bazarr：当参考轨提取失败或人声不清晰导致验轴不确定时，拒绝保存未经校验的字幕，且不误拉黑候选。
+                    </FieldDescription>
+                  </div>
+                  <Switch
+                    id="sub-timing-fail-closed"
+                    checked={form.subtitles.timing_fail_closed ?? false}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, timing_fail_closed: checked },
+                      })
+                    }
+                  />
+                </Field>
                 <Field>
                   <FieldLabel htmlFor="sub-min-score">自动抓取最低分数阈值</FieldLabel>
                   <Input
@@ -1514,10 +1591,276 @@ export function SettingsPage() {
                       })
                     }
                   />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-assrt">伪射手（Assrt）API Token</FieldLabel>
+                  <Input
+                    id="sub-assrt"
+                    type="password"
+                    placeholder="填写后启用伪射手（含番剧整季 pack_season 与 5次/分钟限流保护）"
+                    value={form.subtitles.assrt_token ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, assrt_token: e.target.value },
+                      })
+                    }
+                  />
                   <FieldDescription>
-                    TsukiHime（日漫字幕组原轨）、R3Sub（港台蓝光/流媒体官中）、AnimeTosho 均已内置且免 Key 开箱即用。
+                    SubHD、字幕库（Zimuku）、R3Sub、TsukiHime、迅雷、AnimeTosho、SubtitleCat（仅人工）均已内置免 Key 开箱即用。
                   </FieldDescription>
                 </Field>
+
+                {/* Built-in Chinese & Community Provider Toggles */}
+                <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    内置免 Key 字幕源与本地同片复用开关
+                  </span>
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-subhd">SubHD（多镜像 + 嵌套解压）</FieldLabel>
+                      <Switch
+                        id="sub-src-subhd"
+                        checked={form.subtitles.subhd_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, subhd_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-zimuku">字幕库（Zimuku）</FieldLabel>
+                      <Switch
+                        id="sub-src-zimuku"
+                        checked={form.subtitles.zimuku_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, zimuku_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-subcat">SubtitleCat（仅人工上传）</FieldLabel>
+                      <Switch
+                        id="sub-src-subcat"
+                        checked={form.subtitles.subtitlecat_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, subtitlecat_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-sibling">LocalSibling（同片长本地复用）</FieldLabel>
+                      <Switch
+                        id="sub-src-sibling"
+                        checked={form.subtitles.local_sibling_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, local_sibling_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </div>
+
+                {/* Per-site Proxy & R3Sub Auth */}
+                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-sm font-medium text-foreground">
+                      站点级代理回落与 R3Sub 登录（直连优先）
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      平时全部直连，仅当目标站点返回 HTTP 403/429 风控或 Cloudflare 质询时才切换对应站点代理。
+                    </span>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-proxy">SubHD 备用代理 URL</FieldLabel>
+                      <Input
+                        id="sub-subhd-proxy"
+                        placeholder="http://127.0.0.1:7890"
+                        value={form.subtitles.subhd_proxy_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, subhd_proxy_url: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-r3sub-proxy">R3Sub 备用代理 URL</FieldLabel>
+                      <Input
+                        id="sub-r3sub-proxy"
+                        placeholder="http://127.0.0.1:7890"
+                        value={form.subtitles.r3sub_proxy_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, r3sub_proxy_url: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-r3sub-user">R3Sub 论坛账号（选填）</FieldLabel>
+                      <Input
+                        id="sub-r3sub-user"
+                        placeholder="登录邮箱（获取 R3_Vid Cookie）"
+                        value={form.subtitles.r3sub_username ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, r3sub_username: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-r3sub-pass">R3Sub 论坛密码（选填）</FieldLabel>
+                      <Input
+                        id="sub-r3sub-pass"
+                        type="password"
+                        value={form.subtitles.r3sub_password ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, r3sub_password: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </div>
+
+                {/* SubHD WeChat Session & Cookie Management */}
+                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-sm font-medium text-foreground">
+                        SubHD 微信验证会话复用与通知
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        仅向 SubHD 域名发送 subhd.me.cookies.txt，遇到 6 位微信验证码时可限频通知并引导人工完成验证。
+                      </span>
+                    </div>
+                    <Badge
+                      variant={
+                        subhdStatusQuery.data?.has_cookie_file ? "secondary" : "outline"
+                      }
+                    >
+                      {subhdStatusQuery.data?.has_cookie_file
+                        ? "已加载 Cookie 会话"
+                        : "未导入 Cookie"}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Input
+                      className="min-w-0 flex-1 text-xs"
+                      type="password"
+                      placeholder="粘贴浏览器已过微信验证的 SubHD Cookie（如 PHPSESSID=...; ...）"
+                      value={subhdCookieInput}
+                      onChange={(e) => setSubhdCookieInput(e.target.value)}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={
+                        !subhdCookieInput.trim() || saveSubhdCookiesMutation.isPending
+                      }
+                      onClick={() => saveSubhdCookiesMutation.mutate(subhdCookieInput)}
+                    >
+                      <Save data-icon="inline-start" />
+                      {saveSubhdCookiesMutation.isPending ? "写入中..." : "写入会话 Cookie"}
+                    </Button>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-verify-url">
+                        wechat2tg 验证辅助链接（选填）
+                      </FieldLabel>
+                      <Input
+                        id="sub-subhd-verify-url"
+                        placeholder="https://your-wechat2tg/verify"
+                        value={form.subtitles.subhd_wechat2tg_verify_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_wechat2tg_verify_url: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-cookie-dir">
+                        Cookie 存储目录（留空默认 cache/subhd）
+                      </FieldLabel>
+                      <Input
+                        id="sub-subhd-cookie-dir"
+                        placeholder="留空使用 data/cache/subhd"
+                        value={form.subtitles.subhd_cookie_dir ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_cookie_dir: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-notice-url">
+                        微信验证通知 Webhook（5 分钟限频）
+                      </FieldLabel>
+                      <Input
+                        id="sub-subhd-notice-url"
+                        placeholder="https://notify.example.com/hook"
+                        value={form.subtitles.subhd_notice_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_notice_url: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-notice-key">通知密钥（Bearer）</FieldLabel>
+                      <Input
+                        id="sub-subhd-notice-key"
+                        type="password"
+                        value={form.subtitles.subhd_notice_key ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_notice_key: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </div>
               </FieldGroup>
             </CardContent>
           </Card>
@@ -1809,7 +2152,7 @@ export function SettingsPage() {
                   />
                 </Field>
                 <Field orientation="horizontal">
-                  <FieldLabel htmlFor="llm-notes">启用顶部字幕组风格文化/双关注释</FieldLabel>
+                  <FieldLabel htmlFor="llm-notes">启用顶部字幕组风格文化/双关注释（独立后处理）</FieldLabel>
                   <Switch
                     id="llm-notes"
                     checked={form.subtitles.llm_cultural_notes}
@@ -1821,6 +2164,463 @@ export function SettingsPage() {
                     }
                   />
                 </Field>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <Field>
+                    <FieldLabel htmlFor="llm-context-lines">前后只读上下文行数</FieldLabel>
+                    <Input
+                      id="llm-context-lines"
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={form.subtitles.llm_context_lines ?? 3}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_context_lines: Math.max(0, Math.min(10, Number(e.target.value) || 0)),
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="llm-target-lang">目标翻译语言</FieldLabel>
+                    <Select
+                      value={form.subtitles.llm_target_language || "zh-Hans"}
+                      onValueChange={(v) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_target_language: String(v ?? "zh-Hans"),
+                          },
+                        })
+                      }
+                    >
+                      <SelectTrigger id="llm-target-lang" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="zh-Hans">简体中文 (zh-Hans)</SelectItem>
+                          <SelectItem value="zh-Hant">繁体中文 (zh-Hant)</SelectItem>
+                          <SelectItem value="en">English (en)</SelectItem>
+                          <SelectItem value="ja">日本語 (ja)</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="llm-output-fmt">输出字幕格式</FieldLabel>
+                    <Select
+                      value={form.subtitles.llm_output_format || "ass"}
+                      onValueChange={(v) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_output_format: String(v ?? "ass"),
+                          },
+                        })
+                      }
+                    >
+                      <SelectTrigger id="llm-output-fmt" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="ass">双语样式 ASS（推荐）</SelectItem>
+                          <SelectItem value="srt">纯文本 SRT</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field orientation="horizontal">
+                    <div className="flex flex-col gap-0.5">
+                      <FieldLabel htmlFor="llm-omit-hi">
+                        过滤 HI 听障音效（保留歌词）
+                      </FieldLabel>
+                      <FieldDescription>
+                        翻译前过滤 [sighs]/(applause) 等非对白音效并启用规则 13 标记。
+                      </FieldDescription>
+                    </div>
+                    <Switch
+                      id="llm-omit-hi"
+                      checked={form.subtitles.llm_omit_hi_cues ?? false}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          subtitles: { ...form.subtitles, llm_omit_hi_cues: checked },
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field orientation="horizontal">
+                    <div className="flex flex-col gap-0.5">
+                      <FieldLabel htmlFor="llm-opencc-trad">
+                        OpenCC 自动衍生繁体字幕
+                      </FieldLabel>
+                      <FieldDescription>
+                        简中翻译落盘后本地执行 s2twp 额外生成 .llm.zh-Hant 字幕。
+                      </FieldDescription>
+                    </div>
+                    <Switch
+                      id="llm-opencc-trad"
+                      checked={form.subtitles.llm_generate_traditional_opencc ?? false}
+                      onCheckedChange={(checked) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_generate_traditional_opencc: checked,
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="llm-cue-guard">
+                      Cue-Guard 错行质检 Sidecar URL（选填）
+                    </FieldLabel>
+                    <Input
+                      id="llm-cue-guard"
+                      placeholder="http://cue-guard:8088（本地 ONNX 服务，直连不走代理）"
+                      value={form.subtitles.llm_cue_guard_url ?? ""}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subtitles: { ...form.subtitles, llm_cue_guard_url: e.target.value },
+                        })
+                      }
+                    />
+                    <FieldDescription>
+                      用于英译中离线逐句语义错行检测；不可达时自动优雅降级，不阻断翻译。
+                    </FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="llm-notify-url">
+                      翻译完成 / 失败通知 Webhook（选填）
+                    </FieldLabel>
+                    <Input
+                      id="llm-notify-url"
+                      placeholder="Webhook / Apprise / Telegram 中继地址"
+                      value={form.subtitles.llm_notify_webhook_url ?? ""}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subtitles: {
+                            ...form.subtitles,
+                            llm_notify_webhook_url: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                    <FieldDescription>
+                      错误信息自动脱敏（隐藏 Key/Token），仅推送任务结果摘要。
+                    </FieldDescription>
+                  </Field>
+                </div>
+
+                {/* ASS Appearance Customizer + Live 16:9 Preview */}
+                {(() => {
+                  const styleCfg: AssAppearanceConfig = {
+                    ...DEFAULT_ASS_APPEARANCE,
+                    ...(form.subtitles.llm_ass_style ?? {}),
+                  }
+                  const updateStyle = (patch: Partial<AssAppearanceConfig>) =>
+                    setForm({
+                      ...form,
+                      subtitles: {
+                        ...form.subtitles,
+                        llm_ass_style: { ...styleCfg, ...patch },
+                      },
+                    })
+                  const makeTextShadow = (
+                    outline: number,
+                    shadow: number,
+                    outlineColor: string
+                  ) => {
+                    const o = Math.max(0, Math.min(4, outline * 0.45))
+                    const s = Math.max(0, Math.min(5, shadow * 0.65))
+                    const parts = [
+                      `${-o}px ${-o}px 0 ${outlineColor}`,
+                      `${o}px ${-o}px 0 ${outlineColor}`,
+                      `${-o}px ${o}px 0 ${outlineColor}`,
+                      `${o}px ${o}px 0 ${outlineColor}`,
+                    ]
+                    if (s > 0) {
+                      parts.push(`${s}px ${s}px 2px ${outlineColor}`)
+                    }
+                    return parts.join(", ")
+                  }
+                  return (
+                    <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-sm font-medium text-foreground">
+                            ASS 双语外观自定义与实时预览（1920×1080 PlayRes）
+                          </span>
+                          <span className="text-xs text-muted-foreground">
+                            自定义中文字幕（Target）、原文（Original）与顶部文化注释（Note）的字体、字号、描边与边距。
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => updateStyle(DEFAULT_ASS_APPEARANCE)}
+                        >
+                          <RotateCcw data-icon="inline-start" />
+                          恢复默认外观
+                        </Button>
+                      </div>
+
+                      {/* 16:9 Live Preview Canvas (inline style renders user-configured ASS colors) */}
+                      <div
+                        className="relative flex aspect-video w-full flex-col justify-between overflow-hidden rounded-lg border border-border/80 bg-foreground/95 px-4"
+                        style={{
+                          paddingTop: `${Math.max(8, Math.round(styleCfg.note_margin_v * 0.35))}px`,
+                          paddingBottom: `${Math.max(8, Math.round(styleCfg.bilingual_margin_v * 0.45))}px`,
+                        }}
+                      >
+                        {form.subtitles.llm_cultural_notes && (
+                          <div className="flex justify-center text-center">
+                            <span
+                              style={{
+                                fontFamily: styleCfg.note_font_name || "sans-serif",
+                                fontSize: `${Math.max(10, Math.round(styleCfg.note_font_size * 0.28))}px`,
+                                color: styleCfg.note_primary_color,
+                                fontWeight: styleCfg.note_bold ? 700 : 400,
+                                textShadow: makeTextShadow(
+                                  styleCfg.note_outline,
+                                  styleCfg.note_shadow,
+                                  styleCfg.note_outline_color
+                                ),
+                              }}
+                            >
+                              〔注〕“Break a leg” 为英语剧场惯用语，意为祝演出顺利。
+                            </span>
+                          </div>
+                        )}
+                        <div className="mt-auto flex flex-col items-center gap-0.5 text-center">
+                          <span
+                            style={{
+                              fontFamily: styleCfg.chinese_font_name || "sans-serif",
+                              fontSize: `${Math.max(12, Math.round(styleCfg.chinese_font_size * 0.3))}px`,
+                              color: styleCfg.chinese_primary_color,
+                              fontWeight: styleCfg.chinese_bold ? 700 : 400,
+                              textShadow: makeTextShadow(
+                                styleCfg.chinese_outline,
+                                styleCfg.chinese_shadow,
+                                styleCfg.chinese_outline_color
+                              ),
+                            }}
+                          >
+                            祝你今晚演出大获成功！
+                          </span>
+                          {form.subtitles.llm_bilingual_ass && (
+                            <span
+                              style={{
+                                fontFamily: styleCfg.original_font_name || "sans-serif",
+                                fontSize: `${Math.max(10, Math.round(styleCfg.original_font_size * 0.28))}px`,
+                                color: styleCfg.original_primary_color,
+                                fontWeight: styleCfg.original_bold ? 700 : 400,
+                                textShadow: makeTextShadow(
+                                  styleCfg.original_outline,
+                                  styleCfg.original_shadow,
+                                  styleCfg.original_outline_color
+                                ),
+                              }}
+                            >
+                              Break a leg out there tonight!
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Target (Chinese) Style Controls */}
+                      <div className="grid gap-2.5 sm:grid-cols-4">
+                        <div className="flex flex-col gap-1 sm:col-span-2">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            译文字体 (Target)
+                          </span>
+                          <Input
+                            className="h-8 text-xs"
+                            value={styleCfg.chinese_font_name}
+                            onChange={(e) =>
+                              updateStyle({ chinese_font_name: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            译文字号
+                          </span>
+                          <Input
+                            className="h-8 text-xs"
+                            type="number"
+                            min={24}
+                            max={120}
+                            value={styleCfg.chinese_font_size}
+                            onChange={(e) =>
+                              updateStyle({
+                                chinese_font_size: Number(e.target.value) || 64,
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            主色 / 描边
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              type="color"
+                              className="h-8 w-10 cursor-pointer p-1"
+                              value={styleCfg.chinese_primary_color}
+                              onChange={(e) =>
+                                updateStyle({ chinese_primary_color: e.target.value })
+                              }
+                            />
+                            <Input
+                              type="color"
+                              className="h-8 w-10 cursor-pointer p-1"
+                              value={styleCfg.chinese_outline_color}
+                              onChange={(e) =>
+                                updateStyle({ chinese_outline_color: e.target.value })
+                              }
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Original Style Controls */}
+                      <div className="grid gap-2.5 sm:grid-cols-4">
+                        <div className="flex flex-col gap-1 sm:col-span-2">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            原文字体 (Original)
+                          </span>
+                          <Input
+                            className="h-8 text-xs"
+                            value={styleCfg.original_font_name}
+                            onChange={(e) =>
+                              updateStyle({ original_font_name: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            原文字号
+                          </span>
+                          <Input
+                            className="h-8 text-xs"
+                            type="number"
+                            min={18}
+                            max={100}
+                            value={styleCfg.original_font_size}
+                            onChange={(e) =>
+                              updateStyle({
+                                original_font_size: Number(e.target.value) || 46,
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            主色 / 底部边距
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              type="color"
+                              className="h-8 w-10 cursor-pointer p-1"
+                              value={styleCfg.original_primary_color}
+                              onChange={(e) =>
+                                updateStyle({ original_primary_color: e.target.value })
+                              }
+                            />
+                            <Input
+                              className="h-8 text-xs"
+                              type="number"
+                              min={0}
+                              max={200}
+                              value={styleCfg.bilingual_margin_v}
+                              onChange={(e) =>
+                                updateStyle({
+                                  bilingual_margin_v: Number(e.target.value) || 0,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Top Note Style Controls */}
+                      <div className="grid gap-2.5 sm:grid-cols-4">
+                        <div className="flex flex-col gap-1 sm:col-span-2">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            顶部注释字体 (Note)
+                          </span>
+                          <Input
+                            className="h-8 text-xs"
+                            value={styleCfg.note_font_name}
+                            onChange={(e) =>
+                              updateStyle({ note_font_name: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            注释字号
+                          </span>
+                          <Input
+                            className="h-8 text-xs"
+                            type="number"
+                            min={18}
+                            max={100}
+                            value={styleCfg.note_font_size}
+                            onChange={(e) =>
+                              updateStyle({
+                                note_font_size: Number(e.target.value) || 46,
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            主色 / 顶部边距
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              type="color"
+                              className="h-8 w-10 cursor-pointer p-1"
+                              value={styleCfg.note_primary_color}
+                              onChange={(e) =>
+                                updateStyle({ note_primary_color: e.target.value })
+                              }
+                            />
+                            <Input
+                              className="h-8 text-xs"
+                              type="number"
+                              min={0}
+                              max={200}
+                              value={styleCfg.note_margin_v}
+                              onChange={(e) =>
+                                updateStyle({
+                                  note_margin_v: Number(e.target.value) || 0,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })()}
                 <Field orientation="horizontal">
                   <FieldLabel htmlFor="llm-review">启用模糊灰区 LLM 智能审核（搜种 / 字幕）</FieldLabel>
                   <Switch

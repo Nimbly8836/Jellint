@@ -155,6 +155,144 @@ pub struct ResolvedLlmEndpoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AssAppearanceConfig {
+    #[serde(default = "default_ass_zh_font")]
+    pub chinese_font_name: String,
+    #[serde(default = "default_ass_zh_size")]
+    pub chinese_font_size: u32,
+    #[serde(default = "default_ass_zh_color")]
+    pub chinese_primary_color: String,
+    #[serde(default = "default_ass_outline_color")]
+    pub chinese_outline_color: String,
+    #[serde(default = "default_true")]
+    pub chinese_bold: bool,
+    #[serde(default = "default_ass_zh_outline")]
+    pub chinese_outline: u32,
+    #[serde(default = "default_ass_zh_shadow")]
+    pub chinese_shadow: u32,
+
+    #[serde(default = "default_ass_orig_font")]
+    pub original_font_name: String,
+    #[serde(default = "default_ass_orig_size")]
+    pub original_font_size: u32,
+    #[serde(default = "default_ass_orig_color")]
+    pub original_primary_color: String,
+    #[serde(default = "default_ass_outline_color")]
+    pub original_outline_color: String,
+    #[serde(default)]
+    pub original_bold: bool,
+    #[serde(default = "default_ass_orig_outline")]
+    pub original_outline: u32,
+    #[serde(default = "default_ass_orig_shadow")]
+    pub original_shadow: u32,
+
+    #[serde(default = "default_ass_bilingual_margin_v")]
+    pub bilingual_margin_v: u32,
+
+    #[serde(default = "default_ass_note_font")]
+    pub note_font_name: String,
+    #[serde(default = "default_ass_note_size")]
+    pub note_font_size: u32,
+    #[serde(default = "default_ass_note_color")]
+    pub note_primary_color: String,
+    #[serde(default = "default_ass_outline_color")]
+    pub note_outline_color: String,
+    #[serde(default = "default_true")]
+    pub note_bold: bool,
+    #[serde(default = "default_ass_note_outline")]
+    pub note_outline: u32,
+    #[serde(default = "default_ass_note_shadow")]
+    pub note_shadow: u32,
+    #[serde(default = "default_ass_note_margin_v")]
+    pub note_margin_v: u32,
+}
+
+fn default_ass_zh_font() -> String {
+    "Noto Sans CJK SC".to_string()
+}
+fn default_ass_zh_size() -> u32 {
+    64
+}
+fn default_ass_zh_color() -> String {
+    "#FFFF80".to_string()
+}
+fn default_ass_outline_color() -> String {
+    "#000000".to_string()
+}
+fn default_ass_zh_outline() -> u32 {
+    3
+}
+fn default_ass_zh_shadow() -> u32 {
+    2
+}
+fn default_ass_orig_font() -> String {
+    "Arial".to_string()
+}
+fn default_ass_orig_size() -> u32 {
+    46
+}
+fn default_ass_orig_color() -> String {
+    "#FFFFFF".to_string()
+}
+fn default_ass_orig_outline() -> u32 {
+    2
+}
+fn default_ass_orig_shadow() -> u32 {
+    1
+}
+fn default_ass_bilingual_margin_v() -> u32 {
+    24
+}
+fn default_ass_note_font() -> String {
+    "Noto Sans CJK SC".to_string()
+}
+fn default_ass_note_size() -> u32 {
+    46
+}
+fn default_ass_note_color() -> String {
+    "#E6F4FF".to_string()
+}
+fn default_ass_note_outline() -> u32 {
+    3
+}
+fn default_ass_note_shadow() -> u32 {
+    2
+}
+fn default_ass_note_margin_v() -> u32 {
+    30
+}
+
+impl Default for AssAppearanceConfig {
+    fn default() -> Self {
+        Self {
+            chinese_font_name: default_ass_zh_font(),
+            chinese_font_size: default_ass_zh_size(),
+            chinese_primary_color: default_ass_zh_color(),
+            chinese_outline_color: default_ass_outline_color(),
+            chinese_bold: true,
+            chinese_outline: default_ass_zh_outline(),
+            chinese_shadow: default_ass_zh_shadow(),
+            original_font_name: default_ass_orig_font(),
+            original_font_size: default_ass_orig_size(),
+            original_primary_color: default_ass_orig_color(),
+            original_outline_color: default_ass_outline_color(),
+            original_bold: false,
+            original_outline: default_ass_orig_outline(),
+            original_shadow: default_ass_orig_shadow(),
+            bilingual_margin_v: default_ass_bilingual_margin_v(),
+            note_font_name: default_ass_note_font(),
+            note_font_size: default_ass_note_size(),
+            note_primary_color: default_ass_note_color(),
+            note_outline_color: default_ass_outline_color(),
+            note_bold: true,
+            note_outline: default_ass_note_outline(),
+            note_shadow: default_ass_note_shadow(),
+            note_margin_v: default_ass_note_margin_v(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SubtitleSettings {
     #[serde(default = "default_sub_languages")]
     pub languages: Vec<String>,
@@ -168,6 +306,45 @@ pub struct SubtitleSettings {
     pub subdl_api_key: String,
     #[serde(default)]
     pub opensubtitles_api_key: String,
+    /// Optional Assrt API token (enables Assrt provider with anime pack & bare-title fallback).
+    #[serde(default)]
+    pub assrt_token: String,
+    /// Enable SubHD Chinese provider (supports mirrors, nested archives, WeChat session reuse).
+    #[serde(default = "default_true")]
+    pub subhd_enabled: bool,
+    /// Dedicated HTTP/HTTPS proxy used by SubHD ONLY after direct HTTP 403/429 rate limiting.
+    #[serde(default)]
+    pub subhd_proxy_url: String,
+    /// Optional directory holding manually verified `subhd.me.cookies.txt` (defaults to `data/cache/subhd`).
+    #[serde(default)]
+    pub subhd_cookie_dir: String,
+    /// Optional operator relay URL notified (rate-limited to 1/5min) when SubHD asks for a 6-digit WeChat code.
+    #[serde(default)]
+    pub subhd_notice_url: String,
+    /// Optional Bearer/secret key sent to `subhd_notice_url`.
+    #[serde(default)]
+    pub subhd_notice_key: String,
+    /// Optional `wechat2tg` WebUI verification helper URL displayed in manual search results.
+    #[serde(default)]
+    pub subhd_wechat2tg_verify_url: String,
+    /// Dedicated HTTP/HTTPS proxy used by R3Sub ONLY after Cloudflare HTTP 403 challenges.
+    #[serde(default)]
+    pub r3sub_proxy_url: String,
+    /// Optional R3Sub forum email for authenticated downloads (`R3_Vid` cookie).
+    #[serde(default)]
+    pub r3sub_username: String,
+    /// Optional R3Sub forum password.
+    #[serde(default)]
+    pub r3sub_password: String,
+    /// Enable Zimuku Chinese provider.
+    #[serde(default = "default_true")]
+    pub zimuku_enabled: bool,
+    /// Enable SubtitleCat human-upload-only provider (machine-translated entries are always skipped).
+    #[serde(default = "default_true")]
+    pub subtitlecat_enabled: bool,
+    /// Enable local-sibling reuse (reuses verified subtitles from same-duration local encodes).
+    #[serde(default = "default_true")]
+    pub local_sibling_enabled: bool,
     #[serde(default)]
     pub convert_trad_to_simp: bool,
     #[serde(default)]
@@ -188,6 +365,30 @@ pub struct SubtitleSettings {
     pub llm_bilingual_ass: bool,
     #[serde(default = "default_true")]
     pub llm_cultural_notes: bool,
+    /// Number of neighboring read-only context cues sent before and after each translation batch.
+    #[serde(default = "default_llm_context_lines")]
+    pub llm_context_lines: usize,
+    /// Target language code for LLM translation (default `"zh-Hans"`, supports `"zh-Hant"`, `"en"`, `"ja"`, etc.).
+    #[serde(default = "default_llm_target_language")]
+    pub llm_target_language: String,
+    /// Locally derive `.llm.zh-Hant.ass/.srt` via `opencc -c s2twp.json` right after Simplified Chinese translation.
+    #[serde(default)]
+    pub llm_generate_traditional_opencc: bool,
+    /// Strip hearing-impaired sound/music tags (preserving sung lyrics) before and during LLM translation.
+    #[serde(default)]
+    pub llm_omit_hi_cues: bool,
+    /// Optional local `bazarr-cue-guard` ONNX sidecar URL (e.g. `http://cue-guard:8088`) for offline EN->ZH displacement checks.
+    #[serde(default)]
+    pub llm_cue_guard_url: String,
+    /// LLM output subtitle format: `"ass"` (styled bilingual ASS) or `"srt"`.
+    #[serde(default = "default_llm_output_format")]
+    pub llm_output_format: String,
+    /// Customizable 1080p ASS appearance styles for Target, Original, and top-center Note tracks.
+    #[serde(default)]
+    pub llm_ass_style: AssAppearanceConfig,
+    /// Optional Webhook / Apprise / Telegram relay URL for LLM translation completion/failure alerts.
+    #[serde(default)]
+    pub llm_notify_webhook_url: String,
     #[serde(default = "default_true")]
     pub llm_review_enabled: bool,
     #[serde(default = "default_llm_auto_accept_score")]
@@ -203,12 +404,27 @@ pub struct SubtitleSettings {
     /// Minimum spacing in milliseconds between consecutive LLM calls to smooth RPM spikes (0 disables).
     #[serde(default = "default_llm_min_interval_ms")]
     pub llm_min_interval_ms: u64,
-    /// Enable offline audio/PGS timeline validation before saving downloaded subtitles.
+    /// Enable offline audio/PGS/embedded-reference timeline validation before saving downloaded subtitles.
     #[serde(default = "default_true")]
     pub timing_validation_enabled: bool,
     /// Automatically shift/stretch or piecewise-align subtitles when a stable offset/FPS/cut jump is confirmed.
     #[serde(default = "default_true")]
     pub timing_auto_shift: bool,
+    /// Strict Bazarr fail-closed mode: refuse to save unverified subtitles when reference extraction fails or is inconclusive.
+    #[serde(default)]
+    pub timing_fail_closed: bool,
+}
+
+fn default_llm_context_lines() -> usize {
+    6
+}
+
+fn default_llm_target_language() -> String {
+    "zh-Hans".to_string()
+}
+
+fn default_llm_output_format() -> String {
+    "ass".to_string()
 }
 
 fn default_sub_languages() -> Vec<String> {
@@ -330,6 +546,19 @@ impl Default for SubtitleSettings {
             skip_if_embedded_chinese: true,
             subdl_api_key: String::new(),
             opensubtitles_api_key: String::new(),
+            assrt_token: String::new(),
+            subhd_enabled: true,
+            subhd_proxy_url: String::new(),
+            subhd_cookie_dir: String::new(),
+            subhd_notice_url: String::new(),
+            subhd_notice_key: String::new(),
+            subhd_wechat2tg_verify_url: String::new(),
+            r3sub_proxy_url: String::new(),
+            r3sub_username: String::new(),
+            r3sub_password: String::new(),
+            zimuku_enabled: true,
+            subtitlecat_enabled: true,
+            local_sibling_enabled: true,
             convert_trad_to_simp: false,
             llm_enabled: false,
             llm_base_url: default_llm_base_url(),
@@ -339,6 +568,14 @@ impl Default for SubtitleSettings {
             llm_routing_strategy: default_llm_routing_strategy(),
             llm_bilingual_ass: true,
             llm_cultural_notes: true,
+            llm_context_lines: default_llm_context_lines(),
+            llm_target_language: default_llm_target_language(),
+            llm_generate_traditional_opencc: false,
+            llm_omit_hi_cues: false,
+            llm_cue_guard_url: String::new(),
+            llm_output_format: default_llm_output_format(),
+            llm_ass_style: AssAppearanceConfig::default(),
+            llm_notify_webhook_url: String::new(),
             llm_review_enabled: true,
             llm_auto_accept_score: default_llm_auto_accept_score(),
             llm_review_min_score: default_llm_review_min_score(),
@@ -347,6 +584,7 @@ impl Default for SubtitleSettings {
             llm_min_interval_ms: default_llm_min_interval_ms(),
             timing_validation_enabled: true,
             timing_auto_shift: true,
+            timing_fail_closed: false,
         }
     }
 }
