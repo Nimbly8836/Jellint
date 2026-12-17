@@ -403,7 +403,12 @@ async fn maybe_notify_subhd_wechat(
     code_hint: Option<&str>,
 ) {
     let notice_url = settings.subhd_notice_url.trim();
-    if notice_url.is_empty() {
+    let tg_cfg = crate::engine::translation_quality::cached_notification_settings();
+    let tg_enabled = tg_cfg.telegram_enabled
+        && tg_cfg.notify_on_subhd_verify
+        && !tg_cfg.telegram_bot_token.trim().is_empty()
+        && !tg_cfg.telegram_chat_id.trim().is_empty();
+    if notice_url.is_empty() && !tg_enabled {
         return;
     }
     // Rate-limit operator alerts to once per 5 minutes (matching bazarr subhd-session.py)
@@ -415,6 +420,27 @@ async fn maybe_notify_subhd_wechat(
         }
         *guard = Some(Instant::now());
     }
+    let msg = format!(
+        "SubHD 下载需要微信验证码确认（字幕 ID：{subtitle_id}{}）{}",
+        code_hint.map(|c| format!("，验证码：{c}")).unwrap_or_default(),
+        if settings.subhd_wechat2tg_verify_url.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n验证入口：{}", settings.subhd_wechat2tg_verify_url.trim())
+        }
+    );
+    if tg_enabled {
+        crate::engine::translation_quality::notify_telegram_event(
+            &tg_cfg,
+            crate::engine::translation_quality::TelegramEventKind::SubhdVerify,
+            &format!("SubHD #{subtitle_id}"),
+            &msg,
+        )
+        .await;
+    }
+    if notice_url.is_empty() {
+        return;
+    }
     let mut req = http
         .post(notice_url)
         .timeout(Duration::from_secs(12))
@@ -422,10 +448,7 @@ async fn maybe_notify_subhd_wechat(
             "provider": "subhd",
             "subtitle_id": subtitle_id,
             "code": code_hint.unwrap_or(""),
-            "message": format!(
-                "SubHD 下载需要微信验证码确认（字幕 ID：{subtitle_id}{}）",
-                code_hint.map(|c| format!("，验证码：{c}")).unwrap_or_default()
-            ),
+            "message": msg,
         }));
     if !settings.subhd_notice_key.trim().is_empty() {
         req = req.bearer_auth(settings.subhd_notice_key.trim());

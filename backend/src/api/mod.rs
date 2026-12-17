@@ -1762,9 +1762,16 @@ async fn test_connection(
         "llm" => OpenAiSubtitleTranslator::new(state.http.clone(), settings.subtitles)
             .test_connection()
             .await,
+        "telegram" => {
+            crate::engine::translation_quality::send_telegram_message(
+                &settings.notifications,
+                "🔔 Jellint Telegram 通知测试成功！\n后续字幕下载、LLM 双语翻译及 SubHD 验证提醒将推送到此会话。",
+            )
+            .await
+        }
         other => {
             return Err(AppError::BadRequest(format!(
-                "unknown service '{other}', expected tmdb | jellyfin | transmission | llm"
+                "unknown service '{other}', expected tmdb | jellyfin | transmission | llm | telegram"
             )));
         }
     };
@@ -7918,6 +7925,16 @@ async fn download_subtitle(
                 }
             }
 
+            if saved_count > 0 {
+                crate::engine::translation_quality::notify_telegram_event(
+                    &settings.notifications,
+                    crate::engine::translation_quality::TelegramEventKind::SubtitleDownload,
+                    &media.title,
+                    &format!("来源：{}\n{summary_msg}", input.provider),
+                )
+                .await;
+            }
+
             return Ok(Json(DownloadSubtitleResponse {
                 saved_path: first_saved,
                 saved_count,
@@ -8143,11 +8160,20 @@ async fn download_subtitle(
         }
     }
 
+    let ok_message = format!("字幕已保存到 {saved_str}{timing_note}{extra_note}");
+    crate::engine::translation_quality::notify_telegram_event(
+        &settings.notifications,
+        crate::engine::translation_quality::TelegramEventKind::SubtitleDownload,
+        &media.title,
+        &format!("来源：{}\n{ok_message}", input.provider),
+    )
+    .await;
+
     Ok(Json(DownloadSubtitleResponse {
         saved_path: saved_str.clone(),
         saved_count: 1,
         bytes: sub_bytes.len(),
-        message: format!("字幕已保存到 {saved_str}{timing_note}{extra_note}"),
+        message: ok_message,
         timing: timing_verdict,
     }))
 }
@@ -8646,6 +8672,13 @@ async fn execute_auto_grab_subtitles(
                                 .update_media_subtitle_status(media.id, "external", Some(&summary))
                                 .await;
                             downloaded += 1;
+                            crate::engine::translation_quality::notify_telegram_event(
+                                &settings.notifications,
+                                crate::engine::translation_quality::TelegramEventKind::SubtitleDownload,
+                                &media.title,
+                                &format!("{summary}\n路径：{}", dest.display()),
+                            )
+                            .await;
                             items.push(AutoGrabItemResult {
                                 media_id: media.id,
                                 title: media.title,
@@ -9272,6 +9305,13 @@ async fn execute_auto_grab_subtitles(
                 .await;
 
                 downloaded += 1;
+                crate::engine::translation_quality::notify_telegram_event(
+                    &settings.notifications,
+                    crate::engine::translation_quality::TelegramEventKind::SubtitleDownload,
+                    &media.title,
+                    &format!("{summary}\n路径：{saved_str}"),
+                )
+                .await;
                 if let Some(jid) = job_id {
                     let _ = state
                         .db
@@ -10682,6 +10722,13 @@ async fn auto_grab_tv_series_subtitles(
                 )
                 .await;
         }
+        crate::engine::translation_quality::notify_telegram_event(
+            &settings.notifications,
+            crate::engine::translation_quality::TelegramEventKind::SubtitleDownload,
+            &media.title,
+            &msg,
+        )
+        .await;
         AutoGrabItemResult {
             media_id: media.id,
             title: media.title.clone(),

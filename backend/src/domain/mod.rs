@@ -741,6 +741,48 @@ impl Default for QualitySettings {
     }
 }
 
+fn default_telegram_api_base() -> String {
+    "https://api.telegram.org".to_string()
+}
+
+/// Native Telegram Bot notification settings for subtitle downloads, LLM translation, and SubHD alerts.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NotificationSettings {
+    #[serde(default)]
+    pub telegram_enabled: bool,
+    #[serde(default)]
+    pub telegram_bot_token: String,
+    #[serde(default)]
+    pub telegram_chat_id: String,
+    /// Optional custom Bot API base URL (default `https://api.telegram.org`) for reverse proxies.
+    #[serde(default = "default_telegram_api_base")]
+    pub telegram_api_base: String,
+    /// Optional HTTP/HTTPS/SOCKS5 proxy URL used only for Telegram Bot API calls.
+    #[serde(default)]
+    pub telegram_proxy_url: String,
+    #[serde(default = "default_true")]
+    pub notify_on_subtitle_download: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_llm_translate: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_subhd_verify: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            telegram_enabled: false,
+            telegram_bot_token: String::new(),
+            telegram_chat_id: String::new(),
+            telegram_api_base: default_telegram_api_base(),
+            telegram_proxy_url: String::new(),
+            notify_on_subtitle_download: true,
+            notify_on_llm_translate: true,
+            notify_on_subhd_verify: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct AppSettings {
     pub tmdb: TmdbSettings,
@@ -753,6 +795,8 @@ pub struct AppSettings {
     pub autopilot: AutopilotSettings,
     #[serde(default)]
     pub quality: QualitySettings,
+    #[serde(default)]
+    pub notifications: NotificationSettings,
 }
 
 // ---------------------------------------------------------------------------

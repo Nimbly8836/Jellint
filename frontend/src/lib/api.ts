@@ -268,6 +268,28 @@ export interface QualitySettings {
   min_seeders: number
 }
 
+export interface NotificationSettings {
+  telegram_enabled: boolean
+  telegram_bot_token: string
+  telegram_chat_id: string
+  telegram_api_base: string
+  telegram_proxy_url: string
+  notify_on_subtitle_download: boolean
+  notify_on_llm_translate: boolean
+  notify_on_subhd_verify: boolean
+}
+
+export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
+  telegram_enabled: false,
+  telegram_bot_token: "",
+  telegram_chat_id: "",
+  telegram_api_base: "https://api.telegram.org",
+  telegram_proxy_url: "",
+  notify_on_subtitle_download: true,
+  notify_on_llm_translate: true,
+  notify_on_subhd_verify: true,
+}
+
 export interface AppSettings {
   tmdb: TmdbSettings
   jellyfin: JellyfinSettings
@@ -276,6 +298,7 @@ export interface AppSettings {
   subtitles: SubtitleSettings
   autopilot: AutopilotSettings
   quality: QualitySettings
+  notifications?: NotificationSettings
 }
 
 export interface TmdbSummary {
@@ -946,7 +969,7 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   testConnection: (
-    service: "tmdb" | "jellyfin" | "transmission" | "llm",
+    service: "tmdb" | "jellyfin" | "transmission" | "llm" | "telegram",
     settings?: AppSettings
   ) =>
     request<ConnectionTestResponse>(`/api/settings/test/${service}`, {

@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router-dom"
 import {
   ArrowDown,
   ArrowUp,
+  Bell,
   Bot,
   Check,
   CheckCircle2,
@@ -11,12 +12,14 @@ import {
   FolderTree,
   HelpCircle,
   Monitor,
+  Palette,
   Plug,
   Plus,
   RefreshCw,
   RotateCcw,
   Rss,
   Save,
+  Send,
   Server,
   Settings,
   ShieldCheck,
@@ -70,8 +73,10 @@ import { Tabs, TabsContent } from "@/components/ui/tabs"
 import {
   api,
   DEFAULT_ASS_APPEARANCE,
+  DEFAULT_NOTIFICATION_SETTINGS,
   type AppSettings,
   type AssAppearanceConfig,
+  type NotificationSettings,
   type QualitySettings,
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -229,6 +234,13 @@ export function SettingsPage() {
   const [idxUrl, setIdxUrl] = useState("")
   const [idxApiKey, setIdxApiKey] = useState("")
   const [subhdCookieInput, setSubhdCookieInput] = useState("")
+  const [assTrackTab, setAssTrackTab] = useState<"chinese" | "original" | "note">("chinese")
+  const [assPreviewBg, setAssPreviewBg] = useState<"dark" | "bright" | "split">("dark")
+  const [assSampleZh, setAssSampleZh] = useState("祝你今晚演出大获成功！")
+  const [assSampleOrig, setAssSampleOrig] = useState("Break a leg out there tonight!")
+  const [assSampleNote, setAssSampleNote] = useState(
+    "〔注〕“Break a leg” 为英语剧场惯用语，意为祝演出顺利。"
+  )
 
   const subhdStatusQuery = useQuery({
     queryKey: ["subhd-status"],
@@ -311,6 +323,10 @@ export function SettingsPage() {
           prefer_hdr: true,
           min_seeders: 1,
         },
+        notifications: {
+          ...DEFAULT_NOTIFICATION_SETTINGS,
+          ...(settingsQuery.data.notifications ?? {}),
+        },
       }
       setForm(normalized)
       setSavedSnapshot(JSON.stringify(normalized))
@@ -331,7 +347,7 @@ export function SettingsPage() {
   })
 
   const testMutation = useMutation({
-    mutationFn: (service: "tmdb" | "jellyfin" | "transmission" | "llm") =>
+    mutationFn: (service: "tmdb" | "jellyfin" | "transmission" | "llm" | "telegram") =>
       api.testConnection(service, form ?? undefined),
     onSuccess: (res) => setStatusMsg({ ok: res.ok, text: res.message }),
     onError: (err) => setStatusMsg({ ok: false, text: err.message }),
@@ -936,6 +952,149 @@ export function SettingsPage() {
               )}
             </CardContent>
           </Card>
+
+          {/* Native Telegram Bot Notifications Card */}
+          {(() => {
+            const notif: NotificationSettings = {
+              ...DEFAULT_NOTIFICATION_SETTINGS,
+              ...(form.notifications ?? {}),
+            }
+            const updateNotif = (patch: Partial<NotificationSettings>) =>
+              setForm({
+                ...form,
+                notifications: { ...notif, ...patch },
+              })
+            return (
+              <Card className="md:col-span-2">
+                <CardHeader>
+                  <BentoCardHeader
+                    icon={Bell}
+                    iconTone="bg-chart-3/15 text-chart-3"
+                    title="Telegram 机器人通知"
+                    description="原生对接 Telegram Bot API：下载到中文字幕、LLM 翻译完成/失败、SubHD 触发微信验证时即时推送提醒（自动脱敏隐藏 Token）。"
+                    action={
+                      <Switch
+                        id="tg-enabled"
+                        checked={notif.telegram_enabled}
+                        onCheckedChange={(checked) =>
+                          updateNotif({ telegram_enabled: checked })
+                        }
+                        aria-label="启用 Telegram 通知"
+                      />
+                    }
+                  />
+                </CardHeader>
+                <CardContent className="flex flex-col gap-4">
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="tg-token">Bot Token</FieldLabel>
+                      <Input
+                        id="tg-token"
+                        type="password"
+                        placeholder="从 @BotFather 获取的 123456:ABC-DEF..."
+                        value={notif.telegram_bot_token}
+                        onChange={(e) =>
+                          updateNotif({ telegram_bot_token: e.target.value })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="tg-chat-id">Chat ID</FieldLabel>
+                      <Input
+                        id="tg-chat-id"
+                        placeholder="个人 ID（如 123456789）或群组 ID（如 -100...）"
+                        value={notif.telegram_chat_id}
+                        onChange={(e) =>
+                          updateNotif({ telegram_chat_id: e.target.value })
+                        }
+                      />
+                    </Field>
+                  </div>
+
+                  <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      推送事件开关
+                    </span>
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <Field orientation="horizontal">
+                        <FieldLabel htmlFor="tg-ev-sub">字幕下载成功</FieldLabel>
+                        <Switch
+                          id="tg-ev-sub"
+                          checked={notif.notify_on_subtitle_download}
+                          onCheckedChange={(checked) =>
+                            updateNotif({ notify_on_subtitle_download: checked })
+                          }
+                        />
+                      </Field>
+                      <Field orientation="horizontal">
+                        <FieldLabel htmlFor="tg-ev-llm">LLM 翻译完成/失败</FieldLabel>
+                        <Switch
+                          id="tg-ev-llm"
+                          checked={notif.notify_on_llm_translate}
+                          onCheckedChange={(checked) =>
+                            updateNotif({ notify_on_llm_translate: checked })
+                          }
+                        />
+                      </Field>
+                      <Field orientation="horizontal">
+                        <FieldLabel htmlFor="tg-ev-subhd">SubHD 微信验证</FieldLabel>
+                        <Switch
+                          id="tg-ev-subhd"
+                          checked={notif.notify_on_subhd_verify}
+                          onCheckedChange={(checked) =>
+                            updateNotif({ notify_on_subhd_verify: checked })
+                          }
+                        />
+                      </Field>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="tg-api-base">
+                        Bot API 地址（支持自建反代，默认官方）
+                      </FieldLabel>
+                      <Input
+                        id="tg-api-base"
+                        placeholder="https://api.telegram.org"
+                        value={notif.telegram_api_base}
+                        onChange={(e) =>
+                          updateNotif({ telegram_api_base: e.target.value })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="tg-proxy">
+                        Telegram 专用代理 URL（选填）
+                      </FieldLabel>
+                      <Input
+                        id="tg-proxy"
+                        placeholder="如 http://127.0.0.1:7890（直连或已反代可留空）"
+                        value={notif.telegram_proxy_url}
+                        onChange={(e) =>
+                          updateNotif({ telegram_proxy_url: e.target.value })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </CardContent>
+                <CardFooter className="flex flex-wrap items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={testMutation.isPending}
+                    onClick={() => testMutation.mutate("telegram")}
+                  >
+                    <Send data-icon="inline-start" />
+                    发送测试消息
+                  </Button>
+                  <span className="text-xs text-muted-foreground">
+                    测试按钮直接使用当前输入框中的 Token / Chat ID / 代理，验证通过后记得点右上角「保存全部设置」。
+                  </span>
+                </CardFooter>
+              </Card>
+            )
+          })()}
         </TabsContent>
 
         <TabsContent value="downloader" className="mt-0">
@@ -2400,302 +2559,6 @@ export function SettingsPage() {
                     </Button>
                   </div>
                 </div>
-
-                {/* ASS Appearance Customizer + Live 16:9 Preview */}
-                {(() => {
-                  const styleCfg: AssAppearanceConfig = {
-                    ...DEFAULT_ASS_APPEARANCE,
-                    ...(form.subtitles.llm_ass_style ?? {}),
-                  }
-                  const updateStyle = (patch: Partial<AssAppearanceConfig>) =>
-                    setForm({
-                      ...form,
-                      subtitles: {
-                        ...form.subtitles,
-                        llm_ass_style: { ...styleCfg, ...patch },
-                      },
-                    })
-                  const makeTextShadow = (
-                    outline: number,
-                    shadow: number,
-                    outlineColor: string
-                  ) => {
-                    const o = Math.max(0, Math.min(4, outline * 0.45))
-                    const s = Math.max(0, Math.min(5, shadow * 0.65))
-                    const parts = [
-                      `${-o}px ${-o}px 0 ${outlineColor}`,
-                      `${o}px ${-o}px 0 ${outlineColor}`,
-                      `${-o}px ${o}px 0 ${outlineColor}`,
-                      `${o}px ${o}px 0 ${outlineColor}`,
-                    ]
-                    if (s > 0) {
-                      parts.push(`${s}px ${s}px 2px ${outlineColor}`)
-                    }
-                    return parts.join(", ")
-                  }
-                  return (
-                    <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-col gap-0.5">
-                          <span className="text-sm font-medium text-foreground">
-                            ASS 双语外观自定义与实时预览（1920×1080 PlayRes）
-                          </span>
-                          <span className="text-xs text-muted-foreground">
-                            自定义中文字幕（Target）、原文（Original）与顶部文化注释（Note）的字体、字号、描边与边距。
-                          </span>
-                        </div>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => updateStyle(DEFAULT_ASS_APPEARANCE)}
-                        >
-                          <RotateCcw data-icon="inline-start" />
-                          恢复默认外观
-                        </Button>
-                      </div>
-
-                      {/* 16:9 Live Preview Canvas (inline style renders user-configured ASS colors) */}
-                      <div
-                        className="relative flex aspect-video w-full flex-col justify-between overflow-hidden rounded-lg border border-border/80 bg-foreground/95 px-4"
-                        style={{
-                          paddingTop: `${Math.max(8, Math.round(styleCfg.note_margin_v * 0.35))}px`,
-                          paddingBottom: `${Math.max(8, Math.round(styleCfg.bilingual_margin_v * 0.45))}px`,
-                        }}
-                      >
-                        {form.subtitles.llm_cultural_notes && (
-                          <div className="flex justify-center text-center">
-                            <span
-                              style={{
-                                fontFamily: styleCfg.note_font_name || "sans-serif",
-                                fontSize: `${Math.max(10, Math.round(styleCfg.note_font_size * 0.28))}px`,
-                                color: styleCfg.note_primary_color,
-                                fontWeight: styleCfg.note_bold ? 700 : 400,
-                                textShadow: makeTextShadow(
-                                  styleCfg.note_outline,
-                                  styleCfg.note_shadow,
-                                  styleCfg.note_outline_color
-                                ),
-                              }}
-                            >
-                              〔注〕“Break a leg” 为英语剧场惯用语，意为祝演出顺利。
-                            </span>
-                          </div>
-                        )}
-                        <div className="mt-auto flex flex-col items-center gap-0.5 text-center">
-                          <span
-                            style={{
-                              fontFamily: styleCfg.chinese_font_name || "sans-serif",
-                              fontSize: `${Math.max(12, Math.round(styleCfg.chinese_font_size * 0.3))}px`,
-                              color: styleCfg.chinese_primary_color,
-                              fontWeight: styleCfg.chinese_bold ? 700 : 400,
-                              textShadow: makeTextShadow(
-                                styleCfg.chinese_outline,
-                                styleCfg.chinese_shadow,
-                                styleCfg.chinese_outline_color
-                              ),
-                            }}
-                          >
-                            祝你今晚演出大获成功！
-                          </span>
-                          {form.subtitles.llm_bilingual_ass && (
-                            <span
-                              style={{
-                                fontFamily: styleCfg.original_font_name || "sans-serif",
-                                fontSize: `${Math.max(10, Math.round(styleCfg.original_font_size * 0.28))}px`,
-                                color: styleCfg.original_primary_color,
-                                fontWeight: styleCfg.original_bold ? 700 : 400,
-                                textShadow: makeTextShadow(
-                                  styleCfg.original_outline,
-                                  styleCfg.original_shadow,
-                                  styleCfg.original_outline_color
-                                ),
-                              }}
-                            >
-                              Break a leg out there tonight!
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Target (Chinese) Style Controls */}
-                      <div className="grid gap-2.5 sm:grid-cols-4">
-                        <div className="flex flex-col gap-1 sm:col-span-2">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            译文字体 (Target)
-                          </span>
-                          <Input
-                            className="h-8 text-xs"
-                            value={styleCfg.chinese_font_name}
-                            onChange={(e) =>
-                              updateStyle({ chinese_font_name: e.target.value })
-                            }
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            译文字号
-                          </span>
-                          <Input
-                            className="h-8 text-xs"
-                            type="number"
-                            min={24}
-                            max={120}
-                            value={styleCfg.chinese_font_size}
-                            onChange={(e) =>
-                              updateStyle({
-                                chinese_font_size: Number(e.target.value) || 64,
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            主色 / 描边
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <Input
-                              type="color"
-                              className="h-8 w-10 cursor-pointer p-1"
-                              value={styleCfg.chinese_primary_color}
-                              onChange={(e) =>
-                                updateStyle({ chinese_primary_color: e.target.value })
-                              }
-                            />
-                            <Input
-                              type="color"
-                              className="h-8 w-10 cursor-pointer p-1"
-                              value={styleCfg.chinese_outline_color}
-                              onChange={(e) =>
-                                updateStyle({ chinese_outline_color: e.target.value })
-                              }
-                            />
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Original Style Controls */}
-                      <div className="grid gap-2.5 sm:grid-cols-4">
-                        <div className="flex flex-col gap-1 sm:col-span-2">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            原文字体 (Original)
-                          </span>
-                          <Input
-                            className="h-8 text-xs"
-                            value={styleCfg.original_font_name}
-                            onChange={(e) =>
-                              updateStyle({ original_font_name: e.target.value })
-                            }
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            原文字号
-                          </span>
-                          <Input
-                            className="h-8 text-xs"
-                            type="number"
-                            min={18}
-                            max={100}
-                            value={styleCfg.original_font_size}
-                            onChange={(e) =>
-                              updateStyle({
-                                original_font_size: Number(e.target.value) || 46,
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            主色 / 底部边距
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <Input
-                              type="color"
-                              className="h-8 w-10 cursor-pointer p-1"
-                              value={styleCfg.original_primary_color}
-                              onChange={(e) =>
-                                updateStyle({ original_primary_color: e.target.value })
-                              }
-                            />
-                            <Input
-                              className="h-8 text-xs"
-                              type="number"
-                              min={0}
-                              max={200}
-                              value={styleCfg.bilingual_margin_v}
-                              onChange={(e) =>
-                                updateStyle({
-                                  bilingual_margin_v: Number(e.target.value) || 0,
-                                })
-                              }
-                            />
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Top Note Style Controls */}
-                      <div className="grid gap-2.5 sm:grid-cols-4">
-                        <div className="flex flex-col gap-1 sm:col-span-2">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            顶部注释字体 (Note)
-                          </span>
-                          <Input
-                            className="h-8 text-xs"
-                            value={styleCfg.note_font_name}
-                            onChange={(e) =>
-                              updateStyle({ note_font_name: e.target.value })
-                            }
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            注释字号
-                          </span>
-                          <Input
-                            className="h-8 text-xs"
-                            type="number"
-                            min={18}
-                            max={100}
-                            value={styleCfg.note_font_size}
-                            onChange={(e) =>
-                              updateStyle({
-                                note_font_size: Number(e.target.value) || 46,
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            主色 / 顶部边距
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <Input
-                              type="color"
-                              className="h-8 w-10 cursor-pointer p-1"
-                              value={styleCfg.note_primary_color}
-                              onChange={(e) =>
-                                updateStyle({ note_primary_color: e.target.value })
-                              }
-                            />
-                            <Input
-                              className="h-8 text-xs"
-                              type="number"
-                              min={0}
-                              max={200}
-                              value={styleCfg.note_margin_v}
-                              onChange={(e) =>
-                                updateStyle({
-                                  note_margin_v: Number(e.target.value) || 0,
-                                })
-                              }
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })()}
                 <Field orientation="horizontal">
                   <FieldLabel htmlFor="llm-review">启用模糊灰区 LLM 智能审核（搜种 / 字幕）</FieldLabel>
                   <Switch
@@ -2840,6 +2703,778 @@ export function SettingsPage() {
               </Button>
             </CardFooter>
           </Card>
+
+          {/* Dedicated Always-Visible ASS Subtitle Appearance Studio */}
+          {(() => {
+            const styleCfg: AssAppearanceConfig = {
+              ...DEFAULT_ASS_APPEARANCE,
+              ...(form.subtitles.llm_ass_style ?? {}),
+            }
+            const updateStyle = (patch: Partial<AssAppearanceConfig>) =>
+              setForm({
+                ...form,
+                subtitles: {
+                  ...form.subtitles,
+                  llm_ass_style: { ...styleCfg, ...patch },
+                },
+              })
+            const ASS_PRESETS: Array<{ label: string; style: Partial<AssAppearanceConfig> }> = [
+              {
+                label: "经典字幕组（黄白）",
+                style: {
+                  ...DEFAULT_ASS_APPEARANCE,
+                  chinese_font_size: 64,
+                  chinese_primary_color: "#FFFF80",
+                  chinese_outline_color: "#000000",
+                  chinese_bold: true,
+                  chinese_outline: 3,
+                  chinese_shadow: 0,
+                  original_font_size: 48,
+                  original_primary_color: "#FFFFFF",
+                  original_outline_color: "#000000",
+                  original_bold: false,
+                  original_outline: 2,
+                  original_shadow: 0,
+                  bilingual_margin_v: 20,
+                  note_font_size: 46,
+                  note_primary_color: "#E6F4FF",
+                  note_outline_color: "#000000",
+                  note_bold: true,
+                  note_outline: 3,
+                  note_shadow: 2,
+                  note_margin_v: 30,
+                },
+              },
+              {
+                label: "流媒体纯净白",
+                style: {
+                  ...DEFAULT_ASS_APPEARANCE,
+                  chinese_font_size: 60,
+                  chinese_primary_color: "#FFFFFF",
+                  chinese_outline_color: "#000000",
+                  chinese_bold: true,
+                  chinese_outline: 2,
+                  chinese_shadow: 2,
+                  original_font_size: 44,
+                  original_primary_color: "#E2E8F0",
+                  original_outline_color: "#000000",
+                  original_bold: false,
+                  original_outline: 2,
+                  original_shadow: 1,
+                  bilingual_margin_v: 26,
+                  note_font_size: 44,
+                  note_primary_color: "#FFE082",
+                  note_outline_color: "#000000",
+                  note_bold: true,
+                  note_outline: 2,
+                  note_shadow: 2,
+                  note_margin_v: 28,
+                },
+              },
+              {
+                label: "夜间柔和护眼",
+                style: {
+                  ...DEFAULT_ASS_APPEARANCE,
+                  chinese_font_size: 60,
+                  chinese_primary_color: "#F3E8C8",
+                  chinese_outline_color: "#111827",
+                  chinese_bold: true,
+                  chinese_outline: 3,
+                  chinese_shadow: 1,
+                  original_font_size: 44,
+                  original_primary_color: "#CBD5E1",
+                  original_outline_color: "#111827",
+                  original_bold: false,
+                  original_outline: 2,
+                  original_shadow: 1,
+                  bilingual_margin_v: 24,
+                  note_font_size: 44,
+                  note_primary_color: "#BAE6FD",
+                  note_outline_color: "#111827",
+                  note_bold: true,
+                  note_outline: 2,
+                  note_shadow: 1,
+                  note_margin_v: 30,
+                },
+              },
+            ]
+            const makeTextShadow = (
+              outline: number,
+              shadow: number,
+              outlineColor: string
+            ) => {
+              const o = Math.max(0, Math.min(5, outline * 0.5))
+              const s = Math.max(0, Math.min(6, shadow * 0.75))
+              const parts: string[] = []
+              if (o > 0) {
+                parts.push(
+                  `${-o}px ${-o}px 0 ${outlineColor}`,
+                  `${o}px ${-o}px 0 ${outlineColor}`,
+                  `${-o}px ${o}px 0 ${outlineColor}`,
+                  `${o}px ${o}px 0 ${outlineColor}`,
+                  `0 ${-o}px 0 ${outlineColor}`,
+                  `0 ${o}px 0 ${outlineColor}`,
+                  `${-o}px 0 0 ${outlineColor}`,
+                  `${o}px 0 0 ${outlineColor}`
+                )
+              }
+              if (s > 0) {
+                parts.push(`${s}px ${s}px 2px ${outlineColor}`)
+              }
+              return parts.length > 0 ? parts.join(", ") : "none"
+            }
+            const canvasStyle: React.CSSProperties =
+              assPreviewBg === "bright"
+                ? {
+                    background:
+                      "linear-gradient(160deg, #dbeafe 0%, #f1f5f9 55%, #e2e8f0 100%)",
+                  }
+                : assPreviewBg === "split"
+                  ? {
+                      background:
+                        "linear-gradient(90deg, #0f172a 0%, #1e293b 50%, #e2e8f0 50%, #f8fafc 100%)",
+                    }
+                  : {
+                      background:
+                        "radial-gradient(circle at 30% 25%, #1e293b 0%, #0f172a 55%, #020617 100%)",
+                    }
+
+            return (
+              <Card className={cn(showAdvanced && "md:col-span-2")}>
+                <CardHeader>
+                  <BentoCardHeader
+                    icon={Palette}
+                    iconTone="bg-chart-6/15 text-chart-6"
+                    title="ASS 双语字幕样式与实时预览"
+                    description="实时调整译文（Target）、原文（Original）与顶部文化注释（Note）的字体、字号、颜色、粗体、描边、阴影与边距（1920×1080 PlayRes）。"
+                    action={
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {ASS_PRESETS.map((preset) => (
+                          <Button
+                            key={preset.label}
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() => updateStyle(preset.style)}
+                          >
+                            {preset.label}
+                          </Button>
+                        ))}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-xs"
+                          onClick={() => updateStyle(DEFAULT_ASS_APPEARANCE)}
+                        >
+                          <RotateCcw data-icon="inline-start" />
+                          默认
+                        </Button>
+                      </div>
+                    }
+                  />
+                </CardHeader>
+                <CardContent className="grid gap-5 lg:grid-cols-12">
+                  {/* Left: 16:9 Live Preview Canvas + Sample Line Inputs */}
+                  <div className="flex flex-col gap-3 lg:col-span-7">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        16:9 实时画面模拟（切换亮/暗背景检查描边可读性）
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            ["dark", "暗夜场景"],
+                            ["bright", "明亮画面"],
+                            ["split", "明暗分屏"],
+                          ] as const
+                        ).map(([mode, label]) => (
+                          <Button
+                            key={mode}
+                            type="button"
+                            size="sm"
+                            variant={assPreviewBg === mode ? "secondary" : "outline"}
+                            className="h-7 px-2 text-xs"
+                            onClick={() => setAssPreviewBg(mode)}
+                          >
+                            {label}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div
+                      className="relative flex aspect-video w-full flex-col justify-between overflow-hidden rounded-xl border border-border/80 px-5 shadow-inner"
+                      style={{
+                        ...canvasStyle,
+                        paddingTop: `${Math.max(8, Math.round(styleCfg.note_margin_v * 0.42))}px`,
+                        paddingBottom: `${Math.max(8, Math.round(styleCfg.bilingual_margin_v * 0.5))}px`,
+                      }}
+                    >
+                      {form.subtitles.llm_cultural_notes && (
+                        <div className="flex justify-center text-center">
+                          <span
+                            className="leading-snug"
+                            style={{
+                              fontFamily: styleCfg.note_font_name || "sans-serif",
+                              fontSize: `${Math.max(10, Math.round(styleCfg.note_font_size * 0.34))}px`,
+                              color: styleCfg.note_primary_color,
+                              fontWeight: styleCfg.note_bold ? 700 : 400,
+                              textShadow: makeTextShadow(
+                                styleCfg.note_outline,
+                                styleCfg.note_shadow,
+                                styleCfg.note_outline_color
+                              ),
+                            }}
+                          >
+                            {assSampleNote}
+                          </span>
+                        </div>
+                      )}
+                      <div className="mt-auto flex flex-col items-center gap-1 text-center">
+                        <span
+                          className="leading-snug"
+                          style={{
+                            fontFamily: styleCfg.chinese_font_name || "sans-serif",
+                            fontSize: `${Math.max(12, Math.round(styleCfg.chinese_font_size * 0.36))}px`,
+                            color: styleCfg.chinese_primary_color,
+                            fontWeight: styleCfg.chinese_bold ? 700 : 400,
+                            textShadow: makeTextShadow(
+                              styleCfg.chinese_outline,
+                              styleCfg.chinese_shadow,
+                              styleCfg.chinese_outline_color
+                            ),
+                          }}
+                        >
+                          {assSampleZh}
+                        </span>
+                        {form.subtitles.llm_bilingual_ass && (
+                          <span
+                            className="leading-snug"
+                            style={{
+                              fontFamily: styleCfg.original_font_name || "sans-serif",
+                              fontSize: `${Math.max(10, Math.round(styleCfg.original_font_size * 0.34))}px`,
+                              color: styleCfg.original_primary_color,
+                              fontWeight: styleCfg.original_bold ? 700 : 400,
+                              textShadow: makeTextShadow(
+                                styleCfg.original_outline,
+                                styleCfg.original_shadow,
+                                styleCfg.original_outline_color
+                              ),
+                            }}
+                          >
+                            {assSampleOrig}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <Input
+                        className="h-8 text-xs"
+                        placeholder="预览中文译文"
+                        value={assSampleZh}
+                        onChange={(e) => setAssSampleZh(e.target.value)}
+                      />
+                      <Input
+                        className="h-8 text-xs"
+                        placeholder="预览英文原文"
+                        value={assSampleOrig}
+                        onChange={(e) => setAssSampleOrig(e.target.value)}
+                      />
+                      <Input
+                        className="h-8 text-xs"
+                        placeholder="预览顶部文化注释"
+                        value={assSampleNote}
+                        onChange={(e) => setAssSampleNote(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Right: Track Selector + Full 23-field Controls */}
+                  <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5 lg:col-span-5">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          ["chinese", "译文 Target"],
+                          ["original", "原文 Original"],
+                          ["note", "注释 Note"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <Button
+                          key={key}
+                          type="button"
+                          size="sm"
+                          variant={assTrackTab === key ? "default" : "outline"}
+                          className="h-8 text-xs"
+                          onClick={() => setAssTrackTab(key)}
+                        >
+                          {label}
+                        </Button>
+                      ))}
+                    </div>
+
+                    {assTrackTab === "chinese" && (
+                      <div className="flex flex-col gap-3">
+                        <Field>
+                          <FieldLabel htmlFor="ass-zh-font">字体名称</FieldLabel>
+                          <Input
+                            id="ass-zh-font"
+                            className="h-8 text-xs"
+                            value={styleCfg.chinese_font_name}
+                            onChange={(e) =>
+                              updateStyle({ chinese_font_name: e.target.value })
+                            }
+                          />
+                        </Field>
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium">字号 (px)</span>
+                            <span className="tabular-nums text-muted-foreground">
+                              {styleCfg.chinese_font_size}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={28}
+                              max={96}
+                              value={styleCfg.chinese_font_size}
+                              onChange={(e) =>
+                                updateStyle({ chinese_font_size: Number(e.target.value) })
+                              }
+                              className="flex-1 accent-primary"
+                            />
+                            <Input
+                              type="number"
+                              min={24}
+                              max={120}
+                              className="h-8 w-16 text-xs tabular-nums"
+                              value={styleCfg.chinese_font_size}
+                              onChange={(e) =>
+                                updateStyle({
+                                  chinese_font_size: Number(e.target.value) || 64,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <Field>
+                            <FieldLabel htmlFor="ass-zh-color">文字主色</FieldLabel>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                id="ass-zh-color"
+                                type="color"
+                                className="h-8 w-10 cursor-pointer p-1"
+                                value={styleCfg.chinese_primary_color}
+                                onChange={(e) =>
+                                  updateStyle({ chinese_primary_color: e.target.value })
+                                }
+                              />
+                              <Input
+                                className="h-8 flex-1 font-mono text-xs"
+                                value={styleCfg.chinese_primary_color}
+                                onChange={(e) =>
+                                  updateStyle({ chinese_primary_color: e.target.value })
+                                }
+                              />
+                            </div>
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-zh-outline-color">描边颜色</FieldLabel>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                id="ass-zh-outline-color"
+                                type="color"
+                                className="h-8 w-10 cursor-pointer p-1"
+                                value={styleCfg.chinese_outline_color}
+                                onChange={(e) =>
+                                  updateStyle({ chinese_outline_color: e.target.value })
+                                }
+                              />
+                              <Input
+                                className="h-8 flex-1 font-mono text-xs"
+                                value={styleCfg.chinese_outline_color}
+                                onChange={(e) =>
+                                  updateStyle({ chinese_outline_color: e.target.value })
+                                }
+                              />
+                            </div>
+                          </Field>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          <Field>
+                            <FieldLabel htmlFor="ass-zh-outline">描边粗细</FieldLabel>
+                            <Input
+                              id="ass-zh-outline"
+                              type="number"
+                              min={0}
+                              max={8}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.chinese_outline}
+                              onChange={(e) =>
+                                updateStyle({
+                                  chinese_outline: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-zh-shadow">阴影深度</FieldLabel>
+                            <Input
+                              id="ass-zh-shadow"
+                              type="number"
+                              min={0}
+                              max={8}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.chinese_shadow}
+                              onChange={(e) =>
+                                updateStyle({
+                                  chinese_shadow: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-zh-margin">底部边距</FieldLabel>
+                            <Input
+                              id="ass-zh-margin"
+                              type="number"
+                              min={0}
+                              max={200}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.bilingual_margin_v}
+                              onChange={(e) =>
+                                updateStyle({
+                                  bilingual_margin_v: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                        </div>
+                        <Field orientation="horizontal">
+                          <FieldLabel htmlFor="ass-zh-bold">译文加粗 (Bold)</FieldLabel>
+                          <Switch
+                            id="ass-zh-bold"
+                            checked={styleCfg.chinese_bold}
+                            onCheckedChange={(checked) =>
+                              updateStyle({ chinese_bold: checked })
+                            }
+                          />
+                        </Field>
+                      </div>
+                    )}
+
+                    {assTrackTab === "original" && (
+                      <div className="flex flex-col gap-3">
+                        <Field>
+                          <FieldLabel htmlFor="ass-orig-font">原文字体名称</FieldLabel>
+                          <Input
+                            id="ass-orig-font"
+                            className="h-8 text-xs"
+                            value={styleCfg.original_font_name}
+                            onChange={(e) =>
+                              updateStyle({ original_font_name: e.target.value })
+                            }
+                          />
+                        </Field>
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium">字号 (px)</span>
+                            <span className="tabular-nums text-muted-foreground">
+                              {styleCfg.original_font_size}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={20}
+                              max={80}
+                              value={styleCfg.original_font_size}
+                              onChange={(e) =>
+                                updateStyle({ original_font_size: Number(e.target.value) })
+                              }
+                              className="flex-1 accent-primary"
+                            />
+                            <Input
+                              type="number"
+                              min={18}
+                              max={100}
+                              className="h-8 w-16 text-xs tabular-nums"
+                              value={styleCfg.original_font_size}
+                              onChange={(e) =>
+                                updateStyle({
+                                  original_font_size: Number(e.target.value) || 46,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <Field>
+                            <FieldLabel htmlFor="ass-orig-color">原文主色</FieldLabel>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                id="ass-orig-color"
+                                type="color"
+                                className="h-8 w-10 cursor-pointer p-1"
+                                value={styleCfg.original_primary_color}
+                                onChange={(e) =>
+                                  updateStyle({ original_primary_color: e.target.value })
+                                }
+                              />
+                              <Input
+                                className="h-8 flex-1 font-mono text-xs"
+                                value={styleCfg.original_primary_color}
+                                onChange={(e) =>
+                                  updateStyle({ original_primary_color: e.target.value })
+                                }
+                              />
+                            </div>
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-orig-outline-color">描边颜色</FieldLabel>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                id="ass-orig-outline-color"
+                                type="color"
+                                className="h-8 w-10 cursor-pointer p-1"
+                                value={styleCfg.original_outline_color}
+                                onChange={(e) =>
+                                  updateStyle({ original_outline_color: e.target.value })
+                                }
+                              />
+                              <Input
+                                className="h-8 flex-1 font-mono text-xs"
+                                value={styleCfg.original_outline_color}
+                                onChange={(e) =>
+                                  updateStyle({ original_outline_color: e.target.value })
+                                }
+                              />
+                            </div>
+                          </Field>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          <Field>
+                            <FieldLabel htmlFor="ass-orig-outline">描边粗细</FieldLabel>
+                            <Input
+                              id="ass-orig-outline"
+                              type="number"
+                              min={0}
+                              max={8}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.original_outline}
+                              onChange={(e) =>
+                                updateStyle({
+                                  original_outline: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-orig-shadow">阴影深度</FieldLabel>
+                            <Input
+                              id="ass-orig-shadow"
+                              type="number"
+                              min={0}
+                              max={8}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.original_shadow}
+                              onChange={(e) =>
+                                updateStyle({
+                                  original_shadow: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-orig-margin">底部边距</FieldLabel>
+                            <Input
+                              id="ass-orig-margin"
+                              type="number"
+                              min={0}
+                              max={200}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.bilingual_margin_v}
+                              onChange={(e) =>
+                                updateStyle({
+                                  bilingual_margin_v: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                        </div>
+                        <Field orientation="horizontal">
+                          <FieldLabel htmlFor="ass-orig-bold">原文加粗 (Bold)</FieldLabel>
+                          <Switch
+                            id="ass-orig-bold"
+                            checked={styleCfg.original_bold}
+                            onCheckedChange={(checked) =>
+                              updateStyle({ original_bold: checked })
+                            }
+                          />
+                        </Field>
+                      </div>
+                    )}
+
+                    {assTrackTab === "note" && (
+                      <div className="flex flex-col gap-3">
+                        <Field>
+                          <FieldLabel htmlFor="ass-note-font">顶部注释字体名称</FieldLabel>
+                          <Input
+                            id="ass-note-font"
+                            className="h-8 text-xs"
+                            value={styleCfg.note_font_name}
+                            onChange={(e) =>
+                              updateStyle({ note_font_name: e.target.value })
+                            }
+                          />
+                        </Field>
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium">字号 (px)</span>
+                            <span className="tabular-nums text-muted-foreground">
+                              {styleCfg.note_font_size}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={20}
+                              max={80}
+                              value={styleCfg.note_font_size}
+                              onChange={(e) =>
+                                updateStyle({ note_font_size: Number(e.target.value) })
+                              }
+                              className="flex-1 accent-primary"
+                            />
+                            <Input
+                              type="number"
+                              min={18}
+                              max={100}
+                              className="h-8 w-16 text-xs tabular-nums"
+                              value={styleCfg.note_font_size}
+                              onChange={(e) =>
+                                updateStyle({
+                                  note_font_size: Number(e.target.value) || 46,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <Field>
+                            <FieldLabel htmlFor="ass-note-color">注释主色</FieldLabel>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                id="ass-note-color"
+                                type="color"
+                                className="h-8 w-10 cursor-pointer p-1"
+                                value={styleCfg.note_primary_color}
+                                onChange={(e) =>
+                                  updateStyle({ note_primary_color: e.target.value })
+                                }
+                              />
+                              <Input
+                                className="h-8 flex-1 font-mono text-xs"
+                                value={styleCfg.note_primary_color}
+                                onChange={(e) =>
+                                  updateStyle({ note_primary_color: e.target.value })
+                                }
+                              />
+                            </div>
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-note-outline-color">描边颜色</FieldLabel>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                id="ass-note-outline-color"
+                                type="color"
+                                className="h-8 w-10 cursor-pointer p-1"
+                                value={styleCfg.note_outline_color}
+                                onChange={(e) =>
+                                  updateStyle({ note_outline_color: e.target.value })
+                                }
+                              />
+                              <Input
+                                className="h-8 flex-1 font-mono text-xs"
+                                value={styleCfg.note_outline_color}
+                                onChange={(e) =>
+                                  updateStyle({ note_outline_color: e.target.value })
+                                }
+                              />
+                            </div>
+                          </Field>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          <Field>
+                            <FieldLabel htmlFor="ass-note-outline">描边粗细</FieldLabel>
+                            <Input
+                              id="ass-note-outline"
+                              type="number"
+                              min={0}
+                              max={8}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.note_outline}
+                              onChange={(e) =>
+                                updateStyle({
+                                  note_outline: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-note-shadow">阴影深度</FieldLabel>
+                            <Input
+                              id="ass-note-shadow"
+                              type="number"
+                              min={0}
+                              max={8}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.note_shadow}
+                              onChange={(e) =>
+                                updateStyle({
+                                  note_shadow: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="ass-note-margin">顶部边距</FieldLabel>
+                            <Input
+                              id="ass-note-margin"
+                              type="number"
+                              min={0}
+                              max={200}
+                              className="h-8 text-xs tabular-nums"
+                              value={styleCfg.note_margin_v}
+                              onChange={(e) =>
+                                updateStyle({
+                                  note_margin_v: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </Field>
+                        </div>
+                        <Field orientation="horizontal">
+                          <FieldLabel htmlFor="ass-note-bold">注释加粗 (Bold)</FieldLabel>
+                          <Switch
+                            id="ass-note-bold"
+                            checked={styleCfg.note_bold}
+                            onCheckedChange={(checked) =>
+                              updateStyle({ note_bold: checked })
+                            }
+                          />
+                        </Field>
+                      </div>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+            )
+          })()}
         </TabsContent>
 
         <TabsContent value="quality" className="mt-0">

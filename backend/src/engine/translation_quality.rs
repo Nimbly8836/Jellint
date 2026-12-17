@@ -16,7 +16,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::domain::SubtitleSettings;
+use crate::domain::{NotificationSettings, SubtitleSettings};
 use crate::engine::ass_cleaner::DialogueCue;
 use crate::error::{AppError, AppResult};
 
@@ -1154,8 +1154,161 @@ fn redact_secrets(text: &str) -> String {
     re.replace_all(text, "[REDACTED]").into_owned()
 }
 
-/// Sends a best-effort completion/failure notification to an optional Webhook / Apprise / Telegram URL.
-/// Never fails the parent translation job and redacts any credentials in error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramEventKind {
+    SubtitleDownload,
+    LlmTranslate,
+    SubhdVerify,
+}
+
+static CACHED_NOTIFICATIONS: OnceLock<std::sync::Mutex<NotificationSettings>> = OnceLock::new();
+
+pub fn sync_notification_settings(settings: &NotificationSettings) {
+    let lock =
+        CACHED_NOTIFICATIONS.get_or_init(|| std::sync::Mutex::new(NotificationSettings::default()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = settings.clone();
+    }
+}
+
+pub fn cached_notification_settings() -> NotificationSettings {
+    CACHED_NOTIFICATIONS
+        .get_or_init(|| std::sync::Mutex::new(NotificationSettings::default()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn redact_telegram_token(input: &str, token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return redact_secrets(input);
+    }
+    redact_secrets(&input.replace(trimmed, "[REDACTED_BOT_TOKEN]"))
+}
+
+/// Sends a message via native Telegram Bot API (`sendMessage`), supporting custom Bot API reverse
+/// proxies (`telegram_api_base`) and dedicated HTTP/SOCKS proxies (`telegram_proxy_url`).
+pub async fn send_telegram_message(
+    cfg: &NotificationSettings,
+    text: &str,
+) -> crate::error::AppResult<String> {
+    let token = cfg.telegram_bot_token.trim();
+    let chat_id = cfg.telegram_chat_id.trim();
+    if token.is_empty() || chat_id.is_empty() {
+        return Err(crate::error::AppError::BadRequest(
+            "请先填写 Telegram Bot Token 和 Chat ID".into(),
+        ));
+    }
+
+    let api_base = if cfg.telegram_api_base.trim().is_empty() {
+        "https://api.telegram.org".to_string()
+    } else {
+        cfg.telegram_api_base.trim().trim_end_matches('/').to_string()
+    };
+    let url = format!("{api_base}/bot{token}/sendMessage");
+
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15));
+    let proxy_url = cfg.telegram_proxy_url.trim();
+    if !proxy_url.is_empty() {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
+            crate::error::AppError::BadRequest(format!("Telegram 代理地址无效：{e}"))
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder.build()?;
+
+    let safe_text: String = redact_telegram_token(text, token)
+        .chars()
+        .take(3800)
+        .collect();
+    let resp = client
+        .post(&url)
+        .json(&json!({
+            "chat_id": chat_id,
+            "text": safe_text,
+            "disable_web_page_preview": true,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            crate::error::AppError::Upstream(format!(
+                "Telegram 请求失败：{}",
+                redact_telegram_token(&e.to_string(), token)
+            ))
+        })?;
+
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_text) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            let msg_id = val
+                .pointer("/result/message_id")
+                .and_then(|v| v.as_i64())
+                .map(|id| format!("（message_id={id}）"))
+                .unwrap_or_default();
+            return Ok(format!("Telegram 消息发送成功{msg_id}"));
+        }
+        let desc = val
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        return Err(crate::error::AppError::Upstream(format!(
+            "Telegram 返回错误（HTTP {}）：{}",
+            status.as_u16(),
+            redact_telegram_token(desc, token)
+        )));
+    }
+
+    if !status.is_success() {
+        return Err(crate::error::AppError::Upstream(format!(
+            "Telegram 接口异常：HTTP {}",
+            status.as_u16()
+        )));
+    }
+    Ok("Telegram 消息发送成功".to_string())
+}
+
+pub async fn notify_telegram_event(
+    cfg: &NotificationSettings,
+    kind: TelegramEventKind,
+    title: &str,
+    detail: &str,
+) {
+    if !cfg.telegram_enabled
+        || cfg.telegram_bot_token.trim().is_empty()
+        || cfg.telegram_chat_id.trim().is_empty()
+    {
+        return;
+    }
+    let allowed = match kind {
+        TelegramEventKind::SubtitleDownload => cfg.notify_on_subtitle_download,
+        TelegramEventKind::LlmTranslate => cfg.notify_on_llm_translate,
+        TelegramEventKind::SubhdVerify => cfg.notify_on_subhd_verify,
+    };
+    if !allowed {
+        return;
+    }
+    let prefix = match kind {
+        TelegramEventKind::SubtitleDownload => "📥 Jellint 字幕已下载",
+        TelegramEventKind::LlmTranslate => "✨ Jellint LLM 字幕翻译",
+        TelegramEventKind::SubhdVerify => "🔐 Jellint SubHD 微信验证提醒",
+    };
+    let text = format!("{prefix}\n影片：{title}\n{detail}");
+    if let Err(err) = send_telegram_message(cfg, &text).await {
+        tracing::warn!(error = %err, "Telegram notification delivery failed");
+    }
+}
+
+pub async fn notify_cached_telegram_event(kind: TelegramEventKind, title: &str, detail: &str) {
+    let cfg = cached_notification_settings();
+    notify_telegram_event(&cfg, kind, title, detail).await;
+}
+
+/// Sends a best-effort completion/failure notification to native Telegram Bot (if enabled)
+/// and an optional Webhook / Apprise URL. Never fails the parent translation job and redacts credentials.
 pub async fn send_llm_translation_notification(
     http: &Client,
     settings: &SubtitleSettings,
@@ -1163,12 +1316,20 @@ pub async fn send_llm_translation_notification(
     succeeded: bool,
     detail: &str,
 ) {
+    let status = if succeeded { "完成" } else { "失败" };
+    let safe_detail: String = redact_secrets(detail).chars().take(280).collect();
+
+    notify_cached_telegram_event(
+        TelegramEventKind::LlmTranslate,
+        title,
+        &format!("状态：{status}\n{safe_detail}"),
+    )
+    .await;
+
     let url = settings.llm_notify_webhook_url.trim();
     if url.is_empty() {
         return;
     }
-    let status = if succeeded { "完成" } else { "失败" };
-    let safe_detail: String = redact_secrets(detail).chars().take(280).collect();
     let message = format!("Jellint LLM 字幕翻译{status}：《{title}》\n{safe_detail}");
 
     let payload = json!({
