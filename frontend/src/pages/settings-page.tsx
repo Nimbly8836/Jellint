@@ -269,6 +269,7 @@ export function SettingsPage() {
   )
 
   const [showJfLibs, setShowJfLibs] = useState(false)
+  const [showAssFineTune, setShowAssFineTune] = useState(false)
   const [showSubApiKeys, setShowSubApiKeys] = useState(false)
   const subhdStatusQuery = useQuery({
     queryKey: ["subhd-status"],
@@ -2568,31 +2569,72 @@ export function SettingsPage() {
               swatches: ReadonlyArray<SystemSubtitleSwatch>,
               currentVal: string,
               onPick: (assColor: string) => void
-            ) => (
-              <div className="flex flex-wrap gap-1.5">
-                {swatches.map((sw) => {
-                  const active = sw.assColor.toUpperCase() === currentVal.toUpperCase()
-                  return (
-                    <button
-                      key={sw.id}
-                      type="button"
-                      onClick={() => onPick(sw.assColor)}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors",
-                        active
-                          ? "border-primary/70 bg-primary/12 font-medium text-foreground ring-1 ring-primary/30"
-                          : "border-border/70 bg-background/55 text-muted-foreground hover:border-border hover:text-foreground"
-                      )}
-                    >
-                      <span
-                        className="size-3.5 shrink-0 rounded-full ring-1 ring-border/80"
-                        style={{ backgroundColor: sw.cssOklch }}
-                      />
-                      <span>{sw.label}</span>
-                    </button>
-                  )
-                })}
-              </div>
+            ) => {
+              const matchedSwatch = swatches.find(
+                (s) => s.assColor.toUpperCase() === currentVal.toUpperCase()
+              )
+              const isCustomColor = !matchedSwatch
+              return (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {swatches.map((sw) => {
+                    const active = sw.id === matchedSwatch?.id
+                    return (
+                      <button
+                        key={sw.id}
+                        type="button"
+                        onClick={() => onPick(sw.assColor)}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors",
+                          active
+                            ? "border-primary/70 bg-primary/12 font-medium text-foreground ring-1 ring-primary/30"
+                            : "border-border/70 bg-background/55 text-muted-foreground hover:border-border hover:text-foreground"
+                        )}
+                      >
+                        <span
+                          className="size-3.5 shrink-0 rounded-full ring-1 ring-border/80"
+                          style={{ backgroundColor: sw.cssOklch }}
+                        />
+                        <span>{sw.label}</span>
+                      </button>
+                    )
+                  })}
+                  <label
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors",
+                      isCustomColor
+                        ? "border-primary/70 bg-primary/12 font-medium text-foreground ring-1 ring-primary/30"
+                        : "border-dashed border-border/80 bg-background/40 text-muted-foreground hover:border-border hover:text-foreground"
+                    )}
+                    title="从调色盘自选任意颜色"
+                  >
+                    <span
+                      className="size-3.5 shrink-0 rounded-full ring-1 ring-border/80"
+                      style={{
+                        backgroundColor: isCustomColor
+                          ? currentVal
+                          : "var(--primary)",
+                      }}
+                    />
+                    <span>
+                      {isCustomColor
+                        ? `自定义 (${currentVal.toUpperCase()})`
+                        : "自定义色..."}
+                    </span>
+                    <input
+                      type="color"
+                      className="sr-only"
+                      value={currentVal}
+                      onChange={(e) => onPick(e.target.value.toUpperCase())}
+                    />
+                  </label>
+                </div>
+              )
+            }
+
+            const fineTuneOpen = showAssFineTune || showAdvanced
+            const isDefaultStreaming = isMatchingAssPreset(
+              styleCfg,
+              DEFAULT_ASS_APPEARANCE
             )
 
             return (
@@ -2602,11 +2644,35 @@ export function SettingsPage() {
                     icon={Palette}
                     iconTone="bg-chart-6/15 text-chart-6"
                     title="双语字幕外观风格"
-                    description="内置 8 套经典观影预设，配色均取自系统主题色板，按屏幕比例自动适配 4K / 1080p。"
+                    description="默认采用流媒体纯净白风格，内置 8 套系统色板经典预设；选中任意预设后也可按需展开微调与自定义。"
                     action={
-                      <Badge variant="secondary">
-                        {matchedPreset ? matchedPreset.label : "自定义系统配色"}
-                      </Badge>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="secondary">
+                          {matchedPreset ? matchedPreset.label : "已微调自定义"}
+                        </Badge>
+                        {!isDefaultStreaming && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs"
+                            onClick={() => updateStyle(DEFAULT_ASS_APPEARANCE)}
+                          >
+                            <RotateCcw data-icon="inline-start" />
+                            恢复默认
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={fineTuneOpen ? "secondary" : "outline"}
+                          className="h-7 px-2.5 text-xs"
+                          onClick={() => setShowAssFineTune((v) => !v)}
+                        >
+                          <SlidersHorizontal data-icon="inline-start" />
+                          {fineTuneOpen ? "收起微调" : "微调与自定义"}
+                        </Button>
+                      </div>
                     }
                   />
                 </CardHeader>
@@ -2778,13 +2844,13 @@ export function SettingsPage() {
                       </div>
 
                       <p className="text-xs text-muted-foreground">
-                        字幕色彩均由系统色板自动调校对比度，默认无需手动选色。
+                        默认使用「流媒体纯净白」，点击任意预设后可点右上角「微调与自定义」调整字号、边距或自选颜色。
                       </p>
                     </div>
                   </div>
 
-                  {/* Advanced Fine-Tuning (Only visible when top-right 高级配置 is enabled, using System Palette Swatches only) */}
-                  {showAdvanced && (
+                  {/* On-demand Fine-Tuning & Custom Color Drawer (closed by default) */}
+                  {fineTuneOpen && (
                     <div className="flex flex-col gap-4 rounded-xl border border-border/70 bg-background/45 p-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">

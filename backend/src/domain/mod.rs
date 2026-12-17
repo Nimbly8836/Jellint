@@ -211,16 +211,16 @@ fn default_ass_zh_font() -> String {
     "Noto Sans CJK SC".to_string()
 }
 fn default_ass_zh_size() -> u32 {
-    64
+    60
 }
 fn default_ass_zh_color() -> String {
-    "#FFFF80".to_string()
+    "#FFFFFF".to_string()
 }
 fn default_ass_outline_color() -> String {
     "#000000".to_string()
 }
 fn default_ass_zh_outline() -> u32 {
-    3
+    2
 }
 fn default_ass_zh_shadow() -> u32 {
     2
@@ -229,10 +229,10 @@ fn default_ass_orig_font() -> String {
     "Arial".to_string()
 }
 fn default_ass_orig_size() -> u32 {
-    46
+    44
 }
 fn default_ass_orig_color() -> String {
-    "#FFFFFF".to_string()
+    "#CBD5E1".to_string()
 }
 fn default_ass_orig_outline() -> u32 {
     2
@@ -241,25 +241,25 @@ fn default_ass_orig_shadow() -> u32 {
     1
 }
 fn default_ass_bilingual_margin_v() -> u32 {
-    24
+    26
 }
 fn default_ass_note_font() -> String {
     "Noto Sans CJK SC".to_string()
 }
 fn default_ass_note_size() -> u32 {
-    46
+    44
 }
 fn default_ass_note_color() -> String {
-    "#E6F4FF".to_string()
+    "#FFE28A".to_string()
 }
 fn default_ass_note_outline() -> u32 {
-    3
+    2
 }
 fn default_ass_note_shadow() -> u32 {
     2
 }
 fn default_ass_note_margin_v() -> u32 {
-    30
+    28
 }
 
 impl Default for AssAppearanceConfig {

@@ -377,11 +377,11 @@ pub fn render_bilingual_ass_styled(
         style.note_font_name.trim()
     };
 
-    let zh_primary = hex_to_ass_bgr(&style.chinese_primary_color, "#FFFF80");
+    let zh_primary = hex_to_ass_bgr(&style.chinese_primary_color, "#FFFFFF");
     let zh_outline = hex_to_ass_bgr(&style.chinese_outline_color, "#000000");
-    let orig_primary = hex_to_ass_bgr(&style.original_primary_color, "#FFFFFF");
+    let orig_primary = hex_to_ass_bgr(&style.original_primary_color, "#CBD5E1");
     let orig_outline = hex_to_ass_bgr(&style.original_outline_color, "#000000");
-    let note_primary = hex_to_ass_bgr(&style.note_primary_color, "#E6F4FF");
+    let note_primary = hex_to_ass_bgr(&style.note_primary_color, "#FFE28A");
     let note_outline = hex_to_ass_bgr(&style.note_outline_color, "#000000");
 
     let zh_bold = if style.chinese_bold { -1 } else { 0 };
