@@ -63,7 +63,8 @@ use crate::engine::scorer::{
     extract_candidate_info_hash, resolution_priority_rank, score_candidate,
 };
 use crate::engine::timing::{
-    extract_or_load_reference, validate_and_align_subtitle, TimingSegment, TimingVerdict,
+    extract_or_load_reference, try_accept_with_pack_consensus, validate_and_align_subtitle,
+    TimingSegment, TimingVerdict,
 };
 use crate::error::{AppError, AppResult};
 use crate::providers::downloader::transmission::TransmissionClient;
@@ -184,7 +185,7 @@ impl AppState {
 
 /// Increment when timing-verifier accuracy improves so old automatic timing rejections auto-expire
 /// while `user_rejected` manual blacklists stay active forever.
-const SUBTITLE_VERIFIER_VERSION: i64 = 1;
+const SUBTITLE_VERIFIER_VERSION: i64 = 2;
 
 fn compute_video_fingerprint(video_path: &std::path::Path) -> Option<String> {
     let meta = std::fs::metadata(video_path).ok()?;
@@ -371,6 +372,35 @@ fn build_multilingual_query_titles(
         vec![]
     };
     (primary, alt_titles)
+}
+
+/// Injects distinctive TMDB season arc names (e.g. Bleach S17 -> `Bleach Thousand-Year Blood War`)
+/// into `alt_titles` so multi-arc anime find subtitles indexed under their arc/cour title.
+fn append_season_arc_titles(
+    primary: &str,
+    alt_titles: &mut Vec<String>,
+    multi: Option<&TmdbMultilingualTitles>,
+    season: Option<i32>,
+) {
+    let (Some(m), Some(s)) = (multi, season) else {
+        return;
+    };
+    let Some(arc) = m.season_names.get(&s) else {
+        return;
+    };
+    let base_en = m.en_title.as_deref().unwrap_or(primary).trim();
+    let mut additions: Vec<String> = Vec::new();
+    if !base_en.is_empty() && !arc.to_ascii_lowercase().contains(&base_en.to_ascii_lowercase()) {
+        additions.extend(clean_subtitle_search_variants(&format!("{base_en} {arc}")));
+    }
+    additions.extend(clean_subtitle_search_variants(arc));
+    for cand in additions.into_iter().rev() {
+        if !cand.eq_ignore_ascii_case(primary)
+            && !alt_titles.iter().any(|x| x.eq_ignore_ascii_case(&cand))
+        {
+            alt_titles.insert(0, cand);
+        }
+    }
 }
 
 async fn resolve_imdb_id(
@@ -7408,6 +7438,12 @@ async fn search_subtitles(
     }
     let (mut primary_title, mut alt_titles) =
         build_multilingual_query_titles(&params.title, &extra_refs, multi_titles.as_ref(), lang_mode);
+    append_season_arc_titles(
+        &primary_title,
+        &mut alt_titles,
+        multi_titles.as_ref(),
+        params.season,
+    );
     if let Some(kw) = params.keyword.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !kw.eq_ignore_ascii_case(&primary_title) {
             alt_titles.insert(0, primary_title);
@@ -10197,6 +10233,14 @@ async fn auto_grab_tv_series_subtitles(
         }
 
         let mut saved_keys: HashSet<(i32, i32)> = HashSet::new();
+        let mut sibling_offsets: Vec<f64> = Vec::new();
+        let mut deferred_consensus: Vec<(
+            EpisodeVideoEntry,
+            ExtractedSubtitleFile,
+            TimingVerdict,
+            String,
+            String,
+        )> = Vec::new();
         for (ep, cand_files) in matched {
             let timing_ref = if settings.subtitles.timing_validation_enabled {
                 extract_or_load_reference(&ep.path, &state.config.timing_cache_dir())
@@ -10206,6 +10250,8 @@ async fn auto_grab_tv_series_subtitles(
                 None
             };
             let mut ep_saved = false;
+            let mut best_near_miss: Option<(ExtractedSubtitleFile, TimingVerdict, String, String)> =
+                None;
             for mut file in cand_files {
                 let mut lang_tag = normalize_lang_tag(&cand.language);
                 if settings.subtitles.convert_trad_to_simp && lang_tag == "zh-Hant" {
@@ -10228,32 +10274,15 @@ async fn auto_grab_tv_series_subtitles(
                     )
                     .await;
                     if !verdict.accepted {
-                        if !verdict.inconclusive {
-                            if let Some(fp) = compute_video_fingerprint(&ep.path) {
-                                let ckey = canonical_subtitle_rejection_key(
-                                    &cand.provider,
-                                    &cand.id,
-                                    &cand.download_url,
-                                );
-                                let chash = subtitle_content_hash(&file.bytes);
-                                let _ = state
-                                    .db
-                                    .record_subtitle_rejection(
-                                        media.id,
-                                        &fp,
-                                        &ckey,
-                                        Some(&chash),
-                                        &cand.provider,
-                                        &cand.filename,
-                                        &verdict.summary,
-                                        "auto_timing",
-                                        SUBTITLE_VERIFIER_VERSION,
-                                    )
-                                    .await;
-                            }
+                        let better = best_near_miss
+                            .as_ref()
+                            .is_none_or(|(_, prev_v, _, _)| verdict.score > prev_v.score);
+                        if better {
+                            best_near_miss = Some((file, verdict, sub_text, lang_tag.to_string()));
                         }
                         continue;
                     }
+                    sibling_offsets.push(verdict.offset_secs);
                     if let Some(fixed) = aligned {
                         file.bytes = fixed.into_bytes();
                     }
@@ -10281,8 +10310,68 @@ async fn auto_grab_tv_series_subtitles(
                 }
             }
             if !ep_saved {
-                notes.push(format!("S{:02}E{:02} 季包验轴拒绝", ep.season, ep.episode));
+                if let Some((file, verdict, sub_text, lang_tag)) = best_near_miss {
+                    deferred_consensus.push((ep, file, verdict, sub_text, lang_tag));
+                } else {
+                    notes.push(format!("S{:02}E{:02} 季包验轴拒绝", ep.season, ep.episode));
+                }
             }
+        }
+
+        // Pack-level consensus pass: rescue quiet/music-heavy episodes from the SAME verified pack
+        // when >= 3 sibling episodes already passed with a tightly consistent offset.
+        for (ep, mut file, verdict, sub_text, lang_tag) in deferred_consensus {
+            if let Some((_cons_verdict, aligned)) = try_accept_with_pack_consensus(
+                &verdict,
+                &sub_text,
+                settings.subtitles.timing_auto_shift,
+                &sibling_offsets,
+            ) {
+                if let Some(fixed) = aligned {
+                    file.bytes = fixed.into_bytes();
+                }
+                let stem = ep
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("subtitle");
+                let dest = ep
+                    .path
+                    .parent()
+                    .unwrap_or(local_path)
+                    .join(format!("{stem}.{lang_tag}.{}", file.ext));
+                if std::fs::write(&dest, &file.bytes).is_ok() {
+                    saved_total += 1;
+                    saved_keys.insert((ep.season, ep.episode));
+                    last_provider = Some(cand.provider.clone());
+                    if first_saved_path.is_none() {
+                        first_saved_path = Some(dest.to_string_lossy().into_owned());
+                    }
+                    continue;
+                }
+            }
+            if !verdict.inconclusive {
+                if let Some(fp) = compute_video_fingerprint(&ep.path) {
+                    let ckey =
+                        canonical_subtitle_rejection_key(&cand.provider, &cand.id, &cand.download_url);
+                    let chash = subtitle_content_hash(&file.bytes);
+                    let _ = state
+                        .db
+                        .record_subtitle_rejection(
+                            media.id,
+                            &fp,
+                            &ckey,
+                            Some(&chash),
+                            &cand.provider,
+                            &cand.filename,
+                            &verdict.summary,
+                            "auto_timing",
+                            SUBTITLE_VERIFIER_VERSION,
+                        )
+                        .await;
+                }
+            }
+            notes.push(format!("S{:02}E{:02} 季包验轴拒绝", ep.season, ep.episode));
         }
 
         if !saved_keys.is_empty() {
@@ -10517,6 +10606,12 @@ async fn auto_grab_tv_series_subtitles(
             }
 
             let mut ep_alts = alt_titles.clone();
+            append_season_arc_titles(
+                &search_title,
+                &mut ep_alts,
+                multi_titles.as_ref(),
+                Some(eff_season),
+            );
             for sub_t in extract_sub_series_title_from_path(&ep.path) {
                 for v in clean_subtitle_search_variants(&sub_t) {
                     if !v.eq_ignore_ascii_case(&search_title)
@@ -11840,6 +11935,7 @@ async fn fetch_online_english_cues(
         multi_titles.as_ref(),
         "en",
     );
+    append_season_arc_titles(&search_title, &mut alt_titles, multi_titles.as_ref(), season);
     for sub_title in extract_sub_series_title_from_path(video_path) {
         if !sub_title.eq_ignore_ascii_case(&search_title)
             && !alt_titles.iter().any(|t| t.eq_ignore_ascii_case(&sub_title))
@@ -11869,8 +11965,10 @@ async fn fetch_online_english_cues(
     let xunlei = XunleiProvider::new(state.http.clone());
     let tosho = AnimeToshoProvider::new(state.http.clone());
     let kitsunekko = KitsunekkoProvider::new(state.http.clone());
+    let subcat =
+        SubtitleCatProvider::new(state.http.clone(), settings.subtitles.subtitlecat_enabled);
 
-    let (r1, r1b, r2, r3, r3b, r4, r5) = tokio::join!(
+    let (r1, r1b, r2, r3, r3b, r4, r5, r6) = tokio::join!(
         opensub.search(&query),
         opensub_pub.search(&query),
         subdl.search(&query),
@@ -11883,11 +11981,12 @@ async fn fetch_online_english_cues(
             } else {
                 Ok(vec![])
             }
-        }
+        },
+        subcat.search(&query)
     );
 
     let mut candidates = Vec::new();
-    for r in [r1, r1b, r2, r3, r3b, r4, r5].into_iter().flatten() {
+    for r in [r1, r1b, r2, r3, r3b, r4, r5, r6].into_iter().flatten() {
         candidates.extend(r);
     }
     candidates.sort_by(|a, b| b.score.cmp(&a.score));
@@ -11952,7 +12051,7 @@ async fn fetch_online_english_cues(
     };
 
     let mut last_err = String::new();
-    for cand in candidates.into_iter().take(6) {
+    for cand in candidates.into_iter().take(8) {
         let dl_bytes = match cand.provider.as_str() {
             "opensubtitles" => opensub.download(&cand).await,
             "opensubtitles_v3" => opensub_pub.download(&cand).await,
@@ -11961,6 +12060,7 @@ async fn fetch_online_english_cues(
             "xunlei" => xunlei.download(&cand).await,
             "animetosho" => tosho.download(&cand).await,
             "kitsunekko" => kitsunekko.download(&cand).await,
+            "subtitlecat" => subcat.download(&cand).await,
             _ => continue,
         };
         let raw_bytes = match dl_bytes {
@@ -11971,23 +12071,57 @@ async fn fetch_online_english_cues(
             }
         };
         let fname = cand.filename.clone();
-        let picked = tokio::task::spawn_blocking(move || {
-            let all = extract_all_subtitles(&raw_bytes, &fname, true)?;
+        let picked_list = tokio::task::spawn_blocking(move || {
+            let all = extract_all_subtitles(&raw_bytes, &fname, false)?;
             if let Some(target_e) = episode {
-                if let Some(m) = all.iter().find(|f| {
-                    let (fs, fe) = parse_episode_key_from_filename(&f.filename);
-                    fe == Some(target_e) && (fs.is_none() || season.is_none() || fs == season)
-                }) {
-                    return Ok((m.ext.clone(), m.bytes.clone()));
+                let mut exact: Vec<ExtractedSubtitleFile> = all
+                    .iter()
+                    .filter(|f| {
+                        let (fs, fe) = parse_episode_key_from_filename(&f.filename);
+                        fe == Some(target_e) && (fs.is_none() || season.is_none() || fs == season)
+                    })
+                    .cloned()
+                    .collect();
+                if exact.is_empty() && all.len() > 1 {
+                    // Fallback: match episode number across season renumbering (e.g. TVDB S03 vs TMDB S01)
+                    exact = all
+                        .iter()
+                        .filter(|f| parse_episode_key_from_filename(&f.filename).1 == Some(target_e))
+                        .cloned()
+                        .collect();
+                }
+                if !exact.is_empty() {
+                    // Prefer full dialogue tracks over Signs/Songs/Forced and larger files first
+                    exact.sort_by(|a, b| {
+                        let is_sign = |s: &str| {
+                            let l = s.to_ascii_lowercase();
+                            l.contains("sign") || l.contains("song") || l.contains("forced")
+                        };
+                        is_sign(&a.filename)
+                            .cmp(&is_sign(&b.filename))
+                            .then_with(|| b.bytes.len().cmp(&a.bytes.len()))
+                    });
+                    exact.truncate(3);
+                    return Ok(exact);
+                }
+                if all.len() > 1 {
+                    // NEVER silently grab Episode 01 from a multi-episode pack that lacks target_e!
+                    return Err(AppError::NotFound(format!(
+                        "archive has {} subtitles but none match episode {:02}",
+                        all.len(),
+                        target_e
+                    )));
                 }
             }
-            all.into_iter()
-                .next()
-                .map(|f| (f.ext, f.bytes))
-                .ok_or_else(|| AppError::NotFound("no subtitle in archive".into()))
+            let single: Vec<ExtractedSubtitleFile> = all.into_iter().take(1).collect();
+            if single.is_empty() {
+                Err(AppError::NotFound("no subtitle in archive".into()))
+            } else {
+                Ok(single)
+            }
         })
         .await;
-        let (ext, mut sub_bytes) = match picked {
+        let cand_files = match picked_list {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 last_err = e.to_string();
@@ -11999,58 +12133,80 @@ async fn fetch_online_english_cues(
             }
         };
 
-        let content_hash = subtitle_content_hash(&sub_bytes);
-        if rejected_hashes.contains(&content_hash) {
-            last_err = format!("英文字幕内容与历史淘汰字幕一致，已跳过（{}）", cand.filename);
-            continue;
-        }
+        let mut all_files_rejected_timing = !cand_files.is_empty();
+        let mut last_cand_hash: Option<String> = None;
+        let mut last_cand_verdict_summary: Option<String> = None;
+        let mut last_cand_inconclusive = false;
+        let mut accepted_sub: Option<(String, Vec<u8>)> = None;
 
-        if let Some(ref reference) = timing_ref {
-            let sub_text = decode_subtitle_bytes(&sub_bytes);
-            let (verdict, aligned) = validate_and_align_subtitle(
-                reference,
-                &sub_text,
-                settings.subtitles.timing_auto_shift,
-                Some(video_path),
-            )
-            .await;
-            if !verdict.accepted {
-                if !verdict.inconclusive {
-                    if let Some(ref fp) = video_fp {
-                        let ckey = canonical_subtitle_rejection_key(
-                            &cand.provider,
-                            &cand.id,
-                            &cand.download_url,
-                        );
-                        let _ = state
-                            .db
-                            .record_subtitle_rejection(
-                                media.id,
-                                fp,
-                                &ckey,
-                                Some(&content_hash),
-                                &cand.provider,
-                                &cand.filename,
-                                &verdict.summary,
-                                "auto_timing",
-                                SUBTITLE_VERIFIER_VERSION,
-                            )
-                            .await;
-                    }
-                }
-                last_err = format!("英文字幕验轴未通过（{}）：{}", cand.filename, verdict.summary);
+        for picked_file in cand_files {
+            let ext = picked_file.ext;
+            let mut sub_bytes = picked_file.bytes;
+            let content_hash = subtitle_content_hash(&sub_bytes);
+            if rejected_hashes.contains(&content_hash) {
+                last_err = format!("英文字幕内容与历史淘汰字幕一致，已跳过（{}）", cand.filename);
                 continue;
             }
-            if let Some(fixed) = aligned {
-                sub_bytes = fixed.into_bytes();
+
+            if let Some(ref reference) = timing_ref {
+                let sub_text = decode_subtitle_bytes(&sub_bytes);
+                let (verdict, aligned) = validate_and_align_subtitle(
+                    reference,
+                    &sub_text,
+                    settings.subtitles.timing_auto_shift,
+                    Some(video_path),
+                )
+                .await;
+                if !verdict.accepted {
+                    last_cand_hash = Some(content_hash);
+                    last_cand_verdict_summary = Some(verdict.summary.clone());
+                    last_cand_inconclusive = verdict.inconclusive;
+                    last_err = format!("英文字幕验轴未通过（{}）：{}", cand.filename, verdict.summary);
+                    continue;
+                }
+                if let Some(fixed) = aligned {
+                    sub_bytes = fixed.into_bytes();
+                }
             }
+
+            let cues = parse_subtitle_bytes_to_cues(&sub_bytes);
+            if cues.len() < 10 {
+                all_files_rejected_timing = false;
+                last_err = format!("英文字幕有效对白过少（仅 {} 条）", cues.len());
+                continue;
+            }
+            accepted_sub = Some((ext, sub_bytes));
+            break;
         }
 
-        let cues = parse_subtitle_bytes_to_cues(&sub_bytes);
-        if cues.len() < 10 {
-            last_err = format!("英文字幕有效对白过少（仅 {} 条）", cues.len());
+        let Some((ext, sub_bytes)) = accepted_sub else {
+            if all_files_rejected_timing && !last_cand_inconclusive {
+                if let (Some(ref fp), Some(summary)) = (&video_fp, last_cand_verdict_summary) {
+                    let ckey = canonical_subtitle_rejection_key(
+                        &cand.provider,
+                        &cand.id,
+                        &cand.download_url,
+                    );
+                    let _ = state
+                        .db
+                        .record_subtitle_rejection(
+                            media.id,
+                            fp,
+                            &ckey,
+                            last_cand_hash.as_deref(),
+                            &cand.provider,
+                            &cand.filename,
+                            &summary,
+                            "auto_timing",
+                            SUBTITLE_VERIFIER_VERSION,
+                        )
+                        .await;
+                }
+            }
             continue;
-        }
+        };
+
+        let cues = parse_subtitle_bytes_to_cues(&sub_bytes);
 
         // Save the aligned English subtitle beside the video as a reusable source
         let stem = video_path
@@ -14197,6 +14353,8 @@ mod tests {
         let amp_variants = clean_subtitle_search_variants("Love, Death & Robots (2019)");
         assert!(amp_variants.contains(&"Love Death and Robots".to_string()));
 
+        let mut season_names = std::collections::HashMap::new();
+        season_names.insert(17, "Thousand-Year Blood War".to_string());
         let multi = TmdbMultilingualTitles {
             en_title: Some("Odd Taxi".into()),
             zh_cn_title: Some("奇巧计程车".into()),
@@ -14204,10 +14362,79 @@ mod tests {
             original_title: Some("オッドタクシー".into()),
             alt_titles: vec![],
             imdb_id: None,
+            season_names,
         };
         let (primary, alts) =
             build_multilingual_query_titles("オッドタクシー", &["奇巧计程车"], Some(&multi), "zh");
         assert_eq!(primary, "奇巧计程车");
         assert!(alts.iter().any(|x| x == "Odd Taxi"));
+
+        // Inline bracketed alias cleaning & CJK+digits splitting
+        let yamato_en =
+            clean_subtitle_search_variants("Star Blazers [Space Battleship Yamato] 2205: The New Voyage");
+        assert!(yamato_en.iter().any(|x| x == "Space Battleship Yamato 2205"));
+        assert!(yamato_en.iter().any(|x| x.contains("Star Blazers 2205")));
+
+        let yamato_zh = clean_subtitle_search_variants("宇宙战舰大和号2205 新的旅程");
+        assert!(yamato_zh.iter().any(|x| x == "宇宙战舰大和号 2205"));
+        assert!(yamato_zh.iter().any(|x| x == "宇宙战舰大和号2205"));
+
+        // Fractional `.5` OVA specials MUST NOT collide with regular integer episode `13`
+        assert_eq!(parse_episode_key_from_filename("13.5.mkv"), (None, None));
+        assert_eq!(parse_episode_key_from_filename("S02E13.5.mkv"), (None, None));
+        assert_eq!(parse_episode_key_from_filename("13.mkv"), (None, Some(13)));
+
+        // Short 5-letter Latin title `Shiki` MUST NOT false-match unrelated anime words
+        assert!(score_title_relevance("Romelia Senki: Guntai Soshiki Shita", "Shiki") < 45);
+        assert!(score_title_relevance("Game Chishiki de Musou Suru", "Shiki") < 45);
+        assert!(score_title_relevance("Inuyashiki Last Hero", "Shiki") < 45);
+        assert!(score_title_relevance("Shiki 04", "Shiki") >= 85);
+
+        // Season arc injection (Bleach S17 -> Thousand-Year Blood War)
+        let mut bleach_alts = vec![];
+        let bleach_multi = TmdbMultilingualTitles {
+            en_title: Some("Bleach".into()),
+            season_names: [(17, "Thousand-Year Blood War".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        append_season_arc_titles("Bleach", &mut bleach_alts, Some(&bleach_multi), Some(17));
+        assert!(bleach_alts.iter().any(|x| x == "Bleach Thousand-Year Blood War"));
+
+        // Pack consensus rescues a quiet episode agreeing with 3 sibling offsets & rejects mismatch
+        let near_miss = TimingVerdict {
+            accepted: false,
+            inconclusive: false,
+            method: "audio_vad_mono".into(),
+            score: 0.22,
+            peak_z: 2.5,
+            offset_secs: -1.0,
+            rate: 1.0,
+            segmented: false,
+            cut_point_secs: None,
+            corrected: false,
+            segments: vec![],
+            window_offsets: vec![-1.0, -0.9],
+            window_scores: vec![0.22, 0.21],
+            summary: "near miss".into(),
+        };
+        let rescued = try_accept_with_pack_consensus(
+            &near_miss,
+            "1\n00:00:05,000 --> 00:00:07,000\nHello\n",
+            true,
+            &[-0.9, -1.0, -1.1],
+        );
+        assert!(rescued.is_some_and(|(v, _)| v.accepted && v.method.contains("pack_consensus")));
+
+        let wrong_ep = TimingVerdict {
+            offset_secs: 45.0,
+            ..near_miss
+        };
+        assert!(try_accept_with_pack_consensus(
+            &wrong_ep,
+            "1\n00:00:05,000 --> 00:00:07,000\nHello\n",
+            true,
+            &[-0.9, -1.0, -1.1],
+        )
+        .is_none());
     }
 }

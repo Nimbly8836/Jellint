@@ -129,6 +129,29 @@ pub fn clean_subtitle_search_variants(raw: &str) -> Vec<String> {
     }
     push_clean(&stripped);
 
+    // Handle inline bracketed alias titles like `Star Blazers [Space Battleship Yamato] 2205: The New Voyage`
+    // -> produces BOTH `Star Blazers 2205: The New Voyage` AND `Space Battleship Yamato 2205: The New Voyage`
+    //    AND compact `Space Battleship Yamato 2205`.
+    static RE_INLINE_BRACKET: OnceLock<Regex> = OnceLock::new();
+    let re_inline = RE_INLINE_BRACKET.get_or_init(|| Regex::new(r"\[([^\[\]]{3,80})\]").unwrap());
+    if let Some(caps) = re_inline.captures(&stripped) {
+        let inner = caps[1].trim();
+        let without_bracket = re_inline.replace_all(&stripped, " ").to_string();
+        push_clean(&without_bracket);
+        if let Some(m) = caps.get(0) {
+            let suffix = stripped[m.end()..].trim();
+            if !suffix.is_empty() {
+                let inner_with_suffix = format!("{inner} {suffix}");
+                push_clean(&inner_with_suffix);
+                if let Some(colon_idx) = inner_with_suffix.find([':', '：']) {
+                    push_clean(inner_with_suffix[..colon_idx].trim());
+                }
+            } else {
+                push_clean(inner);
+            }
+        }
+    }
+
     // Replace ampersand with "and" for Latin titles (e.g. "Love, Death & Robots" -> "Love Death and Robots")
     let amp_expanded = if is_latin_title(&stripped) && stripped.contains('&') {
         stripped.replace('&', " and ")
@@ -136,16 +159,28 @@ pub fn clean_subtitle_search_variants(raw: &str) -> Vec<String> {
         stripped.clone()
     };
 
-    // Strip terminal/noisy punctuation (?, !, quotes) and turn separators (:, ；, ;, ，, ,, ・, —) into spaces
+    // Strip terminal/noisy punctuation (?, !, quotes, brackets) and turn separators into spaces
     let de_punct: String = amp_expanded
         .chars()
         .map(|c| match c {
-            ':' | '：' | ';' | '；' | ',' | '，' | '・' | '·' | '—' | '–' | '/' => ' ',
+            ':' | '：' | ';' | '；' | ',' | '，' | '・' | '·' | '—' | '–' | '/' | '[' | ']' => ' ',
             '?' | '？' | '!' | '！' | '"' | '“' | '”' | '「' | '」' | '『' | '』' => ' ',
             _ => c,
         })
         .collect();
     push_clean(&de_punct);
+
+    // For CJK titles with attached digits + subtitle (e.g. `宇宙战舰大和号2205 新的旅程`),
+    // emit spaced (`宇宙战舰大和号 2205`) and primary token (`宇宙战舰大和号2205`) variants.
+    static RE_CJK_NUM_SPLIT: OnceLock<Regex> = OnceLock::new();
+    let re_cjk_num = RE_CJK_NUM_SPLIT
+        .get_or_init(|| Regex::new(r"^([\p{Han}々ヶ]{3,})(\d{2,4})(?:\s+.+)?$").unwrap());
+    if let Some(caps) = re_cjk_num.captures(&stripped) {
+        let prefix = &caps[1];
+        let num = &caps[2];
+        push_clean(&format!("{prefix}{num}"));
+        push_clean(&format!("{prefix} {num}"));
+    }
 
     // If there's a subtitle after colon (e.g. `秘密内幕：女警的反击` or `宇宙战舰大和号：完结篇`),
     // also offer the main CJK franchise prefix when >= 3 CJK chars
@@ -199,6 +234,23 @@ impl SubtitleSearchQuery {
         let mut titles = self.all_titles();
         titles.sort_by_key(|t| {
             if is_probably_cjk_title(t) && !is_probably_kana_only_jp(t) {
+                0u8
+            } else if is_latin_title(t) {
+                1u8
+            } else {
+                2u8
+            }
+        });
+        titles
+    }
+
+    /// Returns titles ordered for AniList / Japanese anime indexers:
+    /// Japanese Kana native titles & English/Romaji titles FIRST, Simplified Chinese LAST
+    /// (AniList only indexes `native` Japanese, `romaji`, and `english`).
+    pub fn anilist_titles(&self) -> Vec<&str> {
+        let mut titles = self.all_titles();
+        titles.sort_by_key(|t| {
+            if is_probably_kana_only_jp(t) {
                 0u8
             } else if is_latin_title(t) {
                 1u8
@@ -813,6 +865,18 @@ pub fn parse_episode_key_from_filename(name: &str) -> (Option<i32>, Option<i32>)
     let basename = normalized_path.rsplit('/').next().unwrap_or(&normalized_path);
     // Replace underscores with dots so `\b` word-boundary regexes match `_S01E02_`
     let clean_base = basename.replace('_', ".");
+
+    // Fractional `.5` recap/OVA specials (`13.5.mkv`, `12.5.chi.ass`, `S02E13.5`, `EP13.5`)
+    // MUST NOT collide with regular integer episode `13`.
+    static RE_HALF_EP: OnceLock<Regex> = OnceLock::new();
+    let re_half = RE_HALF_EP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^\s*\d{1,3}\.5(?:\.|\s|-|$)|(?:^|[^0-9a-z])(?:s\d{1,2}[\s._-]*)?e(?:p)?\d{1,3}\.5(?:[^0-9]|$))")
+            .unwrap()
+    });
+    if re_half.is_match(&clean_base) {
+        return (None, None);
+    }
+
     let parsed = crate::engine::parser::parse_release_title(&clean_base);
 
     let mut season = parsed.season;
@@ -1191,8 +1255,11 @@ pub fn score_title_relevance(candidate_name: &str, query_title: &str) -> i32 {
         }
     }
 
-    // 4. Unbounded substring match ONLY for long titles (>= 5 chars) -> Gray Zone (never auto-accept short titles!)
-    if query_chars >= 5 && cand_norm.contains(&query_norm) {
+    // 4. Unbounded substring match ONLY for genuinely distinctive long titles
+    //    (>= 8 chars for Latin/Romaji or >= 4 chars for CJK) so short 5-letter single words
+    //    like "shiki" never false-match inside "chishiki", "soshiki", "inuyashiki", or "shikin".
+    let allow_unbounded = (is_probably_cjk_title(query_title) && query_chars >= 4) || query_chars >= 8;
+    if allow_unbounded && cand_norm.contains(&query_norm) {
         return 68;
     }
 
@@ -2138,7 +2205,7 @@ impl TsukiHimeProvider {
 
     async fn resolve_anilist_id(&self, title: &str, season: Option<i32>) -> Option<i64> {
         let gql = json!({
-            "query": "query ($search: String) { Media(search: $search, type: ANIME) { id title { romaji english native } } }",
+            "query": "query ($search: String) { Media(search: $search, type: ANIME) { id episodes title { romaji english native } } }",
             "variables": { "search": title }
         });
         let resp = self
@@ -2155,6 +2222,7 @@ impl TsukiHimeProvider {
         let body: Value = resp.json().await.ok()?;
         let media = body.get("data")?.get("Media")?;
         let base_id = media.get("id")?.as_i64()?;
+        let base_episodes = media.get("episodes").and_then(Value::as_i64).unwrap_or(0);
         let t = media.get("title")?;
         let titles = [
             t.get("romaji").and_then(Value::as_str).unwrap_or(""),
@@ -2188,10 +2256,20 @@ impl TsukiHimeProvider {
             return None;
         }
 
-        // For Season 2+, walk AniList TV SEQUEL chain so multi-season anime (e.g. Frieren S02)
-        // resolve to the right season entry instead of Season 1.
+        // For Season 2+, walk AniList TV SEQUEL chain ONLY for seasonal anime (< 50 eps per entry).
+        // Continuous long-running anime (e.g. Bleach = 366 eps across TMDB Seasons 1..16) live under
+        // a single AniList entry — walking SEQUEL on S02/S03 would wrongly jump to a later revival
+        // (e.g. Thousand-Year Blood War)! Only step once if season >= 17 on a 50+ ep base entry.
         let target_season = season.unwrap_or(1);
         if target_season <= 1 {
+            return Some(base_id);
+        }
+        if base_episodes >= 50 {
+            if target_season >= 17 {
+                if let Some(next_id) = self.fetch_anilist_sequel_id(base_id).await {
+                    return Some(next_id);
+                }
+            }
             return Some(base_id);
         }
         let mut cur_id = base_id;
@@ -2243,9 +2321,10 @@ impl SubtitleProvider for TsukiHimeProvider {
     }
 
     async fn search(&self, query: &SubtitleSearchQuery) -> AppResult<Vec<SubtitleCandidate>> {
-        // Try primary title first, then fall back through multilingual/English/original aliases for AniList
+        // AniList indexes Japanese native, Romaji, and English titles (never Simplified Chinese),
+        // so prioritize Japanese/English titles before Chinese fallback and check up to 6 variants.
         let mut anilist_id = None;
-        for cand_title in query.all_titles().into_iter().take(3) {
+        for cand_title in query.anilist_titles().into_iter().take(6) {
             if let Some(aid) = self.resolve_anilist_id(cand_title, query.season).await {
                 anilist_id = Some(aid);
                 break;
@@ -2269,66 +2348,126 @@ impl SubtitleProvider for TsukiHimeProvider {
             return Ok(vec![]);
         };
 
-        let entries_url = if let Some(ep) = query.episode {
-            format!("https://api.tsukihime.org/v1/animes/{anime_id}/episodes/{ep}")
-        } else {
-            format!("https://api.tsukihime.org/v1/animes/{anime_id}")
-        };
-        let entries_resp = self
-            .http
-            .get(&entries_url)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await?;
-        if !entries_resp.status().is_success() {
-            return Ok(vec![]);
-        }
-        let entries_val: Value = entries_resp.json().await?;
-        let Some(results) = entries_val.get("results").and_then(Value::as_array) else {
-            return Ok(vec![]);
-        };
-
         let (want_zh, want_en) = query_wants_languages(&query.languages);
-        // Prioritize batch/complete torrents when searching a whole season so single-episode
-        // releases (e.g. multiple copies of Ep 12) never crowd out full-season packs.
-        let mut eligible_torrents: Vec<(i64, String, bool, bool)> = results
-            .iter()
-            .filter(|e| e.get("state").and_then(Value::as_str) == Some("completed"))
-            .filter(|e| {
-                e.get("sublangs")
-                    .and_then(Value::as_array)
-                    .map(|langs| {
-                        langs.iter().filter_map(Value::as_str).any(|l| {
-                            (want_zh && is_chinese_tsukihime_lang(l))
-                                || (want_en && is_english_tsukihime_lang(l))
+        let extract_eligible = |results: &[Value]| -> Vec<(i64, String, bool, bool, i64)> {
+            results
+                .iter()
+                .filter(|e| e.get("state").and_then(Value::as_str) == Some("completed"))
+                .filter(|e| {
+                    e.get("sublangs")
+                        .and_then(Value::as_array)
+                        .map(|langs| {
+                            langs.iter().filter_map(Value::as_str).any(|l| {
+                                (want_zh && is_chinese_tsukihime_lang(l))
+                                    || (want_en && is_english_tsukihime_lang(l))
+                            })
                         })
-                    })
-                    .unwrap_or(false)
-            })
-            .filter_map(|e| {
-                let id = e.get("id")?.as_i64()?;
-                let name = e
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tsukihime-release")
-                    .to_string();
-                let is_tosho = e.get("animetosho").and_then(Value::as_bool).unwrap_or(false);
-                let is_batch = is_likely_batch_torrent(&name);
-                Some((id, name, is_tosho, is_batch))
-            })
-            .collect();
+                        .unwrap_or(false)
+                })
+                .filter_map(|e| {
+                    let id = e.get("id")?.as_i64()?;
+                    let name = e
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tsukihime-release")
+                        .to_string();
+                    let is_tosho = e.get("animetosho").and_then(Value::as_bool).unwrap_or(false);
+                    let filecount = e.get("filecount").and_then(Value::as_i64).unwrap_or(1);
+                    let is_batch = is_likely_batch_torrent(&name) || filecount > 1;
+                    Some((id, name, is_tosho, is_batch, filecount))
+                })
+                .collect()
+        };
 
-        if query.episode.is_none() {
-            eligible_torrents.sort_by_key(|(_, _, _, is_batch)| if *is_batch { 0u8 } else { 1u8 });
+        let mut eligible_torrents: Vec<(i64, String, bool, bool, i64)> = Vec::new();
+        let mut seen_tids = std::collections::HashSet::new();
+        if let Some(ep) = query.episode {
+            let ep_url = format!("https://api.tsukihime.org/v1/animes/{anime_id}/episodes/{ep}");
+            if let Ok(resp) = self
+                .http
+                .get(&ep_url)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(arr) = val.get("results").and_then(Value::as_array) {
+                            for t in extract_eligible(arr) {
+                                if seen_tids.insert(t.0) {
+                                    eligible_torrents.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+
+        // Critical fallback: TsukiHime stores many BD/WEB-DL complete season packs ONLY under
+        // `/v1/animes/{anime_id}` (not `/episodes/{ep}`). Always query the anime index when
+        // searching a whole season OR when single-episode search yielded < 2 eligible releases.
+        if query.episode.is_none() || eligible_torrents.len() < 2 {
+            let all_url = format!("https://api.tsukihime.org/v1/animes/{anime_id}");
+            if let Ok(resp) = self
+                .http
+                .get(&all_url)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(arr) = val.get("results").and_then(Value::as_array) {
+                            for t in extract_eligible(arr) {
+                                if seen_tids.insert(t.0) {
+                                    eligible_torrents.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if eligible_torrents.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let target_season = query.season;
+        let target_ep = query.episode;
+        eligible_torrents.sort_by_key(|(_, name, _, is_batch, filecount)| {
+            let lower = name.to_ascii_lowercase();
+            let season_rank = match target_season {
+                Some(s) if s >= 1 => {
+                    let s_tag = format!("s{s:02}");
+                    let s_word = format!("season {s}");
+                    if lower.contains(&s_tag) || lower.contains(&s_word) {
+                        0u8
+                    } else if *filecount >= 20 {
+                        // Complete multi-season BD pack (e.g. 001-366)
+                        1u8
+                    } else {
+                        2u8
+                    }
+                }
+                _ => 1u8,
+            };
+            let batch_rank = if target_ep.is_none() {
+                if *is_batch { 0u8 } else { 1u8 }
+            } else {
+                // For single-episode search: exact episode matches or season-matched batches first
+                if *is_batch { 1u8 } else { 0u8 }
+            };
+            (season_rank, batch_rank)
+        });
 
         let top_torrents: Vec<(i64, String, bool)> = eligible_torrents
             .into_iter()
             .take(6)
-            .map(|(id, name, is_tosho, _)| (id, name, is_tosho))
+            .map(|(id, name, is_tosho, _, _)| (id, name, is_tosho))
             .collect();
 
-        let target_ep = query.episode;
         let mut handles = Vec::with_capacity(top_torrents.len());
         for (tid, release_name, is_tosho) in top_torrents {
             let http = self.http.clone();
@@ -2351,15 +2490,44 @@ impl SubtitleProvider for TsukiHimeProvider {
                 let Some(files) = detail.get("files").and_then(Value::as_array) else {
                     return found;
                 };
+                let multi_file = files.len() > 1;
+                let has_exact_season_file = target_season.is_some_and(|ts| {
+                    files.iter().any(|f| {
+                        let fname = f
+                            .get("filename")
+                            .or_else(|| f.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        parse_episode_key_from_filename(fname).0 == Some(ts)
+                    })
+                });
                 for f in files {
-                    let file_name = f
-                        .get("name")
+                    // TsukiHime API exposes the per-episode path under `"filename"` (NOT `"name"`).
+                    let raw_file_name = f
+                        .get("filename")
+                        .or_else(|| f.get("name"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&release_name);
+                    let file_basename = raw_file_name
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(raw_file_name)
+                        .to_string();
                     if let Some(ep) = target_ep {
-                        let (_, parsed_ep) = parse_episode_key_from_filename(file_name);
-                        if let Some(pe) = parsed_ep {
+                        let (parsed_s, parsed_ep) = parse_episode_key_from_filename(raw_file_name);
+                        if multi_file {
+                            // Inside a multi-episode batch torrent, strictly require matching episode!
+                            if parsed_ep != Some(ep) {
+                                continue;
+                            }
+                            if let (Some(ts), Some(ps)) = (target_season, parsed_s) {
+                                if has_exact_season_file && ps != ts {
+                                    continue;
+                                }
+                            }
+                        } else if let Some(pe) = parsed_ep {
                             if pe != ep {
                                 continue;
                             }
@@ -2378,7 +2546,12 @@ impl SubtitleProvider for TsukiHimeProvider {
                         if info.get("cached").and_then(Value::as_i64) == Some(0) {
                             continue;
                         }
-                        if info.get("forced").and_then(Value::as_bool) == Some(true) {
+                        // TsukiHime returns `"forced": 1` (integer) OR `true` (boolean).
+                        let is_forced = info
+                            .get("forced")
+                            .map(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1))
+                            .unwrap_or(false);
+                        if is_forced {
                             continue;
                         }
                         let lang = info.get("lang").and_then(Value::as_str).unwrap_or("");
@@ -2388,7 +2561,8 @@ impl SubtitleProvider for TsukiHimeProvider {
                             continue;
                         }
                         let track_name = info.get("name").and_then(Value::as_str).unwrap_or("");
-                        if track_name.to_lowercase().contains("sign") {
+                        let lower_track = track_name.to_lowercase();
+                        if lower_track.contains("sign") || lower_track.contains("song") {
                             continue;
                         }
                         let codec = info
@@ -2406,11 +2580,11 @@ impl SubtitleProvider for TsukiHimeProvider {
                         let url = format!(
                             "https://storage.tsukihime.org/{storage_path}/{att_id:08X}/{att_id}.xz"
                         );
-                        // Use per-episode file_name so batch torrents show distinct episode names!
+                        // Use per-episode basename so batch torrents show distinct episode names!
                         let label = if track_name.is_empty() {
-                            format!("{file_name}.{codec}")
+                            format!("{file_basename}.{codec}")
                         } else {
-                            format!("[{track_name}] {file_name}.{codec}")
+                            format!("[{track_name}] {file_basename}.{codec}")
                         };
                         let lang_hint = format!("{lang} {track_name}");
                         let norm_lang = normalize_lang_tag(&lang_hint);

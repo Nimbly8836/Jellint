@@ -1714,12 +1714,19 @@ fn evaluate_rate(
             || (best_score >= 0.20 && peak_z >= 5.5 && supported_mean >= 0.22));
     // Near-zero-offset exact match: avoids multiple-testing penalty across ±120s when the subtitle
     // is already natively synced (|offset| <= 1.5s) with solid correlation and zero conflicting windows.
+    // Also handles moody/BGM-heavy anime episodes (e.g. horror/orchestral OSTs where Z dips to 2.4-3.1)
+    // provided >=2 independent windows individually peak within ±2.0s of the near-zero offset.
+    let tight_near_zero_windows = window_offsets
+        .iter()
+        .zip(&window_scores)
+        .filter(|(&wo, &ws)| ws >= 0.16 && (wo - best_offset).abs() <= 2.0)
+        .count();
     let near_zero_sync_ok = best_offset.abs() <= 1.5
-        && best_score >= 0.24
-        && peak_z >= 3.2
         && supported_count >= 2
         && supported_count * 3 >= supported.len() * 2
-        && !has_conflict;
+        && !has_conflict
+        && ((best_score >= 0.24 && peak_z >= 3.2)
+            || (best_score >= 0.23 && peak_z >= 2.4 && tight_near_zero_windows >= 2));
     // Independent argmax consensus cluster for 2.0 stereo mixes with loud music/ambience windows:
     // the probability that >=3 independent windows all peak within ±1.5s across a 240s range with
     // strong correlation and zero conflicting windows is < 10^-6.
@@ -2266,6 +2273,7 @@ pub async fn validate_and_align_subtitle(
         video_path_for_bisect,
     )
     .await;
+    let primary_verdict = primary_verdict;
     if primary_verdict.accepted {
         return (primary_verdict, primary_aligned);
     }
@@ -2411,6 +2419,63 @@ pub async fn validate_and_align_subtitle(
     }
 
     (primary_verdict, None)
+}
+
+/// Secondary consensus check for a multi-episode season archive:
+/// When `>= 3` sibling episodes from the EXACT same archive already passed strict timing
+/// verification with tightly consistent offsets (spread <= 2.0s around median `m`),
+/// rescues remaining quiet/music-heavy episodes whose own peak agrees with `m ± 2.5s`.
+pub fn try_accept_with_pack_consensus(
+    verdict: &TimingVerdict,
+    subtitle_text: &str,
+    auto_shift: bool,
+    sibling_offsets: &[f64],
+) -> Option<(TimingVerdict, Option<String>)> {
+    if verdict.accepted || sibling_offsets.len() < 3 || verdict.method.starts_with("coverage_") {
+        return None;
+    }
+    let med = median_f64(sibling_offsets);
+    let consistent_siblings = sibling_offsets
+        .iter()
+        .filter(|&&o| (o - med).abs() <= 2.0)
+        .count();
+    if consistent_siblings * 4 < sibling_offsets.len() * 3 {
+        return None;
+    }
+    if verdict.score < 0.14 || verdict.peak_z < 2.0 || (verdict.offset_secs - med).abs() > 2.5 {
+        return None;
+    }
+    let shift = if auto_shift && verdict.offset_secs.abs() >= 0.35 {
+        verdict.offset_secs
+    } else {
+        0.0
+    };
+    let segs = if shift.abs() >= 0.35 {
+        vec![TimingSegment {
+            start_secs: 0.0,
+            end_secs: f64::MAX,
+            rate: 1.0,
+            offset_secs: shift,
+        }]
+    } else {
+        vec![]
+    };
+    let aligned = (!segs.is_empty()).then(|| apply_timing_segments(subtitle_text, &segs));
+    let mut updated = verdict.clone();
+    updated.accepted = true;
+    updated.inconclusive = false;
+    updated.method = format!("{}+pack_consensus", verdict.method);
+    updated.corrected = aligned.is_some();
+    updated.segments = segs;
+    updated.summary = format!(
+        "同季包共识验轴通过（参照同包 {} 集偏移中位数 {:+.1}s，本集相关 {:.2} / Z={:.1} / 偏移 {:+.1}s）",
+        sibling_offsets.len(),
+        med,
+        verdict.score,
+        verdict.peak_z,
+        verdict.offset_secs
+    );
+    Some((updated, aligned))
 }
 
 #[cfg(test)]

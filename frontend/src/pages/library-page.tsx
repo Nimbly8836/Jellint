@@ -2007,7 +2007,7 @@ export function LibraryPage() {
                             return (
                               <Card
                                 key={`col-${entry.name}`}
-                                className="group relative cursor-pointer overflow-hidden p-0 ring-1 ring-primary/40 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary"
+                                className="group relative cursor-pointer gap-0 overflow-hidden p-0 ring-1 ring-primary/40 transition-colors duration-200 hover:ring-primary"
                                 onClick={() => {
                                   setActiveCollection(entry.name)
                                   setPage(1)
@@ -2016,7 +2016,7 @@ export function LibraryPage() {
                                 <div className="relative aspect-[2/3] w-full overflow-hidden bg-muted">
                                   <MediaPosterImage
                                     media={entry.lead}
-                                    className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                                    className="size-full object-cover transition-[filter] duration-200 group-hover:brightness-105"
                                   />
                                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-background via-background/55 to-transparent" />
                                   <div className="absolute top-2 left-2 flex items-center gap-1.5">
@@ -2065,7 +2065,7 @@ export function LibraryPage() {
                           return (
                             <Card
                               key={m.id}
-                              className={`group overflow-hidden p-0 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary/50 ${
+                              className={`group gap-0 overflow-hidden p-0 transition-colors duration-200 hover:ring-primary/60 ${
                                 isSelected ? "ring-2 ring-primary" : ""
                               }`}
                             >
@@ -2075,7 +2075,7 @@ export function LibraryPage() {
                               >
                                 <MediaPosterImage
                                   media={m}
-                                  className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                                  className="size-full object-cover transition-[filter] duration-200 group-hover:brightness-105"
                                 />
                                 <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-background/90 via-background/35 to-transparent" />
 

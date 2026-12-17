@@ -263,8 +263,10 @@ pub fn clean_ass_dialogues(ass_content: &str) -> Vec<DialogueCue> {
     }
 
     // Safety fallback if filtering over-eliminated dialogue on unconventional style names
-    let chosen: Vec<&RawEv> = if dialogue_events.len() >= 10
-        || (dialogue_events.len() as f64 / base_events.len() as f64) >= 0.2
+    // or Japanese ARIB TV closed-caption ASS tracks where ~90%+ of dialogue cues carry `\pos(...)`.
+    let retained_ratio = dialogue_events.len() as f64 / base_events.len() as f64;
+    let chosen: Vec<&RawEv> = if (dialogue_events.len() >= 10 && retained_ratio >= 0.15)
+        || retained_ratio >= 0.25
     {
         dialogue_events
     } else {

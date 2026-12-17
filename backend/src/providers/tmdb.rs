@@ -56,6 +56,9 @@ pub struct TmdbMultilingualTitles {
     #[serde(default)]
     pub alt_titles: Vec<String>,
     pub imdb_id: Option<String>,
+    /// Distinctive non-generic TMDB season arc names (e.g. Bleach S17 -> "Thousand-Year Blood War").
+    #[serde(default)]
+    pub season_names: std::collections::HashMap<i32, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1267,6 +1270,11 @@ impl TmdbClient {
             imdb_id: Option<String>,
         }
         #[derive(Deserialize)]
+        struct RawSeasonEntry {
+            season_number: Option<i32>,
+            name: Option<String>,
+        }
+        #[derive(Deserialize)]
         struct RawMultiResp {
             title: Option<String>,
             name: Option<String>,
@@ -1275,6 +1283,8 @@ impl TmdbClient {
             translations: Option<RawTransWrap>,
             alternative_titles: Option<RawAltWrap>,
             external_ids: Option<RawExtIds>,
+            #[serde(default)]
+            seasons: Vec<RawSeasonEntry>,
         }
 
         let raw: RawMultiResp = resp.json().await.ok()?;
@@ -1357,6 +1367,28 @@ impl TmdbClient {
             .map(|s| s.trim().to_string())
             .filter(|s| s.starts_with("tt") && s.len() >= 5);
 
+        let mut season_names = std::collections::HashMap::new();
+        for s in raw.seasons {
+            let (Some(num), Some(name)) = (s.season_number, s.name) else {
+                continue;
+            };
+            if num <= 0 {
+                continue;
+            }
+            let trimmed = name.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let is_generic = trimmed.is_empty()
+                || lower == format!("season {num}")
+                || lower == format!("season {num:02}")
+                || lower == format!("series {num}")
+                || lower == format!("part {num}")
+                || lower == "specials"
+                || (trimmed.starts_with('第') && trimmed.ends_with('季'));
+            if !is_generic && trimmed.chars().count() >= 3 {
+                season_names.insert(num, trimmed.to_string());
+            }
+        }
+
         Some(TmdbMultilingualTitles {
             en_title,
             zh_cn_title,
@@ -1364,6 +1396,7 @@ impl TmdbClient {
             original_title,
             alt_titles,
             imdb_id,
+            season_names,
         })
     }
 }

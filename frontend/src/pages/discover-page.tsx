@@ -296,7 +296,7 @@ function PosterCard({
   const isAvailable = Boolean(item.in_library || localMedia)
   return (
     <Card
-      className="group cursor-pointer overflow-hidden p-0 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary/45"
+      className="group cursor-pointer gap-0 overflow-hidden p-0 transition-colors duration-200 hover:ring-primary/55"
       onClick={() => onSelect(item)}
     >
       <div className="relative aspect-[2/3] w-full overflow-hidden bg-muted">
@@ -305,7 +305,7 @@ function PosterCard({
             src={poster}
             alt={item.title}
             loading="lazy"
-            className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+            className="size-full object-cover transition-[filter] duration-200 group-hover:brightness-105"
           />
         ) : (
           <div className="flex size-full items-center justify-center text-muted-foreground">
@@ -1307,13 +1307,13 @@ export function DiscoverPage() {
                 {pagedLocalMedia.map((m) => (
                   <Card
                     key={m.id}
-                    className="group cursor-pointer overflow-hidden p-0 transition-all duration-200 hover:-translate-y-0.5 hover:ring-primary/45"
+                    className="group cursor-pointer gap-0 overflow-hidden p-0 transition-colors duration-200 hover:ring-primary/55"
                     onClick={() => setSelectedLocalDetail(m)}
                   >
                     <div className="relative aspect-[2/3] w-full overflow-hidden bg-muted">
                       <MediaPosterImage
                         media={m}
-                        className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        className="size-full object-cover transition-[filter] duration-200 group-hover:brightness-105"
                       />
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-background/85 via-background/30 to-transparent" />
                       <div className="absolute top-2 left-2 flex flex-wrap gap-1">

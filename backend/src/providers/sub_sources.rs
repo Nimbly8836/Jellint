@@ -735,6 +735,7 @@ impl SubtitleProvider for SubhdProvider {
             down_req = down_req.header(reqwest::header::COOKIE, &session_cookies);
         }
         let down_resp = down_req.send().await?;
+        let down_status = down_resp.status().as_u16();
         let down_body = read_bounded_response(down_resp, 1024 * 1024).await?;
         let down_json: Value = serde_json::from_slice(&down_body).unwrap_or(Value::Null);
 
@@ -756,6 +757,12 @@ impl SubtitleProvider for SubhdProvider {
             };
             return Err(AppError::Upstream(format!(
                 "SubHD 需要微信验证码验证（字幕 ID：{sid}）{verify_hint}"
+            )));
+        }
+
+        if matches!(down_status, 403 | 429) {
+            return Err(AppError::Upstream(format!(
+                "SubHD 下载接口触发访问校验（HTTP {down_status}），请在设置导入已通过验证的 SubHD Cookie 或改用其他字幕源"
             )));
         }
 
@@ -1262,7 +1269,7 @@ const SUBTITLECAT_BASE: &str = "https://www.subtitlecat.com";
 fn re_subcat_row() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?is)<a[^>]+href=["'](/subs/[^"']+\.html)["'][^>]*>([^<]+)</a>\s*(?:\(translated from ([^)]+)\))?"#)
+        Regex::new(r#"(?is)<a[^>]+href=["'](/?subs/[^"']+\.html)["'][^>]*>([^<]+)</a>\s*(?:\(translated from ([^)]+)\))?"#)
             .unwrap()
     })
 }
@@ -1270,7 +1277,7 @@ fn re_subcat_row() -> &'static Regex {
 fn re_subcat_dl() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)href=["'](/subs/[^"']+\.srt)["']"#).unwrap()
+        Regex::new(r#"(?i)href=["'](/?subs/[^"']+\.srt)["']"#).unwrap()
     })
 }
 
@@ -1299,11 +1306,25 @@ impl SubtitleProvider for SubtitleCatProvider {
         let mut results = Vec::new();
         let mut seen = HashSet::new();
 
+        let mut queries: Vec<String> = Vec::new();
         for title in query.english_titles().into_iter().take(2) {
-            let mut q_str = title.to_string();
             if let (Some(s), Some(e)) = (query.season, query.episode) {
-                q_str = format!("{title} S{s:02}E{e:02}");
+                queries.push(format!("{title} S{s:02}E{e:02}"));
+                queries.push(format!("{title} {e:02}"));
+            } else if let Some(e) = query.episode {
+                queries.push(format!("{title} {e:02}"));
             }
+            queries.push(title.to_string());
+        }
+        let mut dedup_queries = Vec::new();
+        for q in queries {
+            if !dedup_queries.iter().any(|x: &String| x.eq_ignore_ascii_case(&q)) {
+                dedup_queries.push(q);
+            }
+        }
+        dedup_queries.truncate(4);
+
+        for q_str in dedup_queries {
             let url = format!("{SUBTITLECAT_BASE}/index.php?search={}", urlencoding_encode(&q_str));
             let Ok(resp) = self
                 .http
@@ -1326,7 +1347,12 @@ impl SubtitleProvider for SubtitleCatProvider {
             // Inspect up to 5 detail pages where the original uploaded language matches our target
             let mut detail_checked = 0usize;
             for caps in re_subcat_row().captures_iter(&html) {
-                let page_path = caps[1].to_string();
+                let raw_path = caps[1].trim();
+                let page_path = if raw_path.starts_with('/') {
+                    raw_path.to_string()
+                } else {
+                    format!("/{raw_path}")
+                };
                 let rel_name = caps[2].trim().to_string();
                 let src_lang = caps.get(3).map(|m| m.as_str().trim().to_ascii_lowercase());
                 if !seen.insert(page_path.clone()) {
@@ -1341,15 +1367,31 @@ impl SubtitleProvider for SubtitleCatProvider {
                 if !src_matches {
                     continue;
                 }
-                if query.best_title_relevance(&rel_name) <= 0 {
+                let rel_score = query.best_title_relevance(&rel_name);
+                if rel_score < 45 {
                     continue;
+                }
+                let mut ep_bonus = 0i32;
+                if let Some(target_e) = query.episode {
+                    let (parsed_s, parsed_e) = parse_episode_key_from_filename(&rel_name);
+                    if let Some(pe) = parsed_e {
+                        if pe != target_e {
+                            continue;
+                        }
+                        ep_bonus += 12;
+                    }
+                    if let (Some(ts), Some(ps)) = (query.season, parsed_s) {
+                        if ps == ts {
+                            ep_bonus += 4;
+                        }
+                    }
                 }
                 detail_checked += 1;
                 if detail_checked > 5 {
                     break;
                 }
 
-                let detail_url = format!("{SUBTITLECAT_BASE}{page_path}");
+                let detail_url = format!("{SUBTITLECAT_BASE}{}", page_path.replace(' ', "%20"));
                 let Ok(d_resp) = self
                     .http
                     .get(&detail_url)
@@ -1366,8 +1408,13 @@ impl SubtitleProvider for SubtitleCatProvider {
                 let d_html = String::from_utf8_lossy(&d_bytes);
                 let target_suffix = if want_en { "-en.srt" } else { "-zh" };
                 for dl_cap in re_subcat_dl().captures_iter(&d_html) {
-                    let href = &dl_cap[1];
-                    let lower_href = href.to_ascii_lowercase();
+                    let raw_href = dl_cap[1].trim();
+                    let norm_href = if raw_href.starts_with('/') {
+                        raw_href.to_string()
+                    } else {
+                        format!("/{raw_href}")
+                    };
+                    let lower_href = norm_href.to_ascii_lowercase();
                     if lower_href.contains(target_suffix) || (!want_en && lower_href.ends_with("-orig.srt")) {
                         let lang = if want_en {
                             "en".to_string()
@@ -1376,13 +1423,14 @@ impl SubtitleProvider for SubtitleCatProvider {
                         } else {
                             "zh-Hans".to_string()
                         };
+                        let encoded_href = norm_href.replace(' ', "%20");
                         results.push(SubtitleCandidate {
-                            id: href.to_string(),
+                            id: norm_href.clone(),
                             provider: "subtitlecat".to_string(),
                             language: lang,
                             filename: format!("{rel_name}.srt"),
-                            download_url: format!("{SUBTITLECAT_BASE}{href}"),
-                            score: (66 + query.best_title_relevance(&rel_name) / 4).clamp(30, 92),
+                            download_url: format!("{SUBTITLECAT_BASE}{encoded_href}"),
+                            score: (66 + rel_score / 4 + ep_bonus).clamp(30, 95),
                             rejected: false,
                             rejection_reason: None,
                             rejection_source: None,
