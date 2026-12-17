@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Bell,
@@ -10,6 +11,7 @@ import {
   CheckCircle2,
   Download,
   HelpCircle,
+  Loader2,
   Monitor,
   Palette,
   Plug,
@@ -252,8 +254,15 @@ export function SettingsPage() {
 
   const [form, setForm] = useState<AppSettings | null>(null)
   const [savedSnapshot, setSavedSnapshot] = useState<string>("")
+  const [isAutoSaving, setIsAutoSaving] = useState(false)
+  const [autoSaveError, setAutoSaveError] = useState<string | null>(null)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null)
+
+  const latestFormRef = useRef<AppSettings | null>(null)
+  const savedSnapshotRef = useRef<string>("")
+  const inFlightRef = useRef<boolean>(false)
+  const debounceTimerRef = useRef<number | null>(null)
 
   const [idxName, setIdxName] = useState("")
   const [idxKind, setIdxKind] = useState<"torznab" | "rss">("torznab")
@@ -358,22 +367,104 @@ export function SettingsPage() {
         },
       }
       setForm(normalized)
-      setSavedSnapshot(JSON.stringify(normalized))
+      const snap = JSON.stringify(normalized)
+      setSavedSnapshot(snap)
+      latestFormRef.current = normalized
+      savedSnapshotRef.current = snap
     }
   }, [settingsQuery.data, form])
 
-  const saveMutation = useMutation({
-    mutationFn: (next: AppSettings) => api.saveSettings(next),
-    onSuccess: (saved) => {
-      setForm(saved)
-      setSavedSnapshot(JSON.stringify(saved))
-      queryClient.setQueryData(["settings"], saved)
-      queryClient.invalidateQueries({ queryKey: ["media"] })
-      queryClient.invalidateQueries({ queryKey: ["cue-guard-status"] })
-      setStatusMsg({ ok: true, text: "全部设置已保存并立即生效" })
+  useEffect(() => {
+    latestFormRef.current = form
+  }, [form])
+
+  const flushAutoSave = useCallback(
+    async (keepalive = false) => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current)
+        debounceTimerRef.current = null
+      }
+      const current = latestFormRef.current
+      const prevSnap = savedSnapshotRef.current
+      if (!current || !prevSnap) return
+      const payloadJson = JSON.stringify(current)
+      if (payloadJson === prevSnap) return
+
+      if (keepalive) {
+        try {
+          void fetch("/api/settings", {
+            method: "PUT",
+            credentials: "include",
+            keepalive: true,
+            headers: { "Content-Type": "application/json" },
+            body: payloadJson,
+          })
+          savedSnapshotRef.current = payloadJson
+        } catch {
+          // ignore unload network errors
+        }
+        return
+      }
+
+      if (inFlightRef.current) return
+      inFlightRef.current = true
+      setIsAutoSaving(true)
+      setAutoSaveError(null)
+      try {
+        const saved = await api.saveSettings(current)
+        savedSnapshotRef.current = payloadJson
+        setSavedSnapshot(payloadJson)
+        queryClient.setQueryData(["settings"], saved)
+        queryClient.invalidateQueries({ queryKey: ["media"] })
+        queryClient.invalidateQueries({ queryKey: ["cue-guard-status"] })
+        queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      } catch (err) {
+        setAutoSaveError(err instanceof Error ? err.message : "自动保存失败")
+      } finally {
+        inFlightRef.current = false
+        setIsAutoSaving(false)
+        // If user edited more fields while request was in flight, save the newer snapshot too
+        const newest = latestFormRef.current
+        if (newest && JSON.stringify(newest) !== savedSnapshotRef.current) {
+          debounceTimerRef.current = window.setTimeout(() => {
+            void flushAutoSave(false)
+          }, 500)
+        }
+      }
     },
-    onError: (err) => setStatusMsg({ ok: false, text: err.message }),
-  })
+    [queryClient]
+  )
+
+  // Debounced auto-save after any setting modification
+  useEffect(() => {
+    if (!form || !savedSnapshotRef.current) return
+    const currentJson = JSON.stringify(form)
+    if (currentJson === savedSnapshotRef.current) return
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current)
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      void flushAutoSave(false)
+    }, 650)
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current)
+        debounceTimerRef.current = null
+      }
+    }
+  }, [form, flushAutoSave])
+
+  // Flush pending changes immediately when navigating away from Settings or closing tab
+  useEffect(() => {
+    const onPageHide = () => {
+      void flushAutoSave(true)
+    }
+    window.addEventListener("pagehide", onPageHide)
+    return () => {
+      window.removeEventListener("pagehide", onPageHide)
+      void flushAutoSave(false)
+    }
+  }, [flushAutoSave])
 
   const testMutation = useMutation({
     mutationFn: (service: "tmdb" | "jellyfin" | "transmission" | "llm" | "telegram") =>
@@ -474,6 +565,7 @@ export function SettingsPage() {
   ]
 
   const selectTab = (id: string) => {
+    void flushAutoSave(false)
     const resolved = normalizeSettingsTab(id)
     const next = new URLSearchParams(searchParams)
     next.set("tab", resolved)
@@ -486,16 +578,41 @@ export function SettingsPage() {
         icon={Settings}
         iconTone="bg-chart-3/15 text-chart-3 ring-chart-3/30"
         title="系统设置"
-        description="默认按最佳实践运行，只需填好服务连接即可开箱使用"
+        description="默认按最佳实践运行，所有修改自动保存并即时生效"
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            {isDirty && (
-              <Badge
-                variant="outline"
-                className="border-warning/40 bg-warning/15 text-warning"
+            {autoSaveError ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                className="rounded-xl"
+                onClick={() => void flushAutoSave(false)}
               >
-                有未保存修改
-              </Badge>
+                <AlertCircle data-icon="inline-start" />
+                保存失败 · 点击重试
+              </Button>
+            ) : (
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium",
+                  isAutoSaving || isDirty
+                    ? "border-primary/35 bg-primary/10 text-primary"
+                    : "border-border/75 bg-card/75 text-muted-foreground"
+                )}
+              >
+                {isAutoSaving || isDirty ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin" />
+                    自动保存中...
+                  </>
+                ) : (
+                  <>
+                    <Check className="size-3.5 text-success" />
+                    已自动保存
+                  </>
+                )}
+              </span>
             )}
             <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-border/75 bg-card/75 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
               <SlidersHorizontal className="size-3.5" />
@@ -513,24 +630,6 @@ export function SettingsPage() {
             >
               <HelpCircle data-icon="inline-start" />
               运行引导
-            </Button>
-            <Button
-              size="sm"
-              variant={isDirty ? "default" : "secondary"}
-              className="rounded-xl"
-              disabled={saveMutation.isPending || !isDirty}
-              onClick={() => saveMutation.mutate(form)}
-            >
-              {isDirty || saveMutation.isPending ? (
-                <Save data-icon="inline-start" />
-              ) : (
-                <Check data-icon="inline-start" />
-              )}
-              {saveMutation.isPending
-                ? "保存中..."
-                : isDirty
-                  ? "保存全部设置"
-                  : "已保存"}
             </Button>
           </div>
         }
@@ -3915,7 +4014,7 @@ export function SettingsPage() {
                     发送测试消息
                   </Button>
                   <span className="text-xs text-muted-foreground">
-                    测试按钮直接使用当前输入框中的 Token / Chat ID / 代理，验证通过后记得点右上角「保存全部设置」。
+                    修改后自动保存生效，也可随时点击左侧按钮发送测试通知。
                   </span>
                 </CardFooter>
               </Card>
