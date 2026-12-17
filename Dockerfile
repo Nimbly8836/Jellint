@@ -9,7 +9,7 @@ RUN npm run build
 # Stage 2: Build Rust Backend
 FROM rust:1-slim-bookworm AS backend-builder
 WORKDIR /app/backend
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends g++ pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY backend/Cargo.toml backend/Cargo.lock* ./
 COPY backend/migrations ./migrations
 COPY backend/src ./src
