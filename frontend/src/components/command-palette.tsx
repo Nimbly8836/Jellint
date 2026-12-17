@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom"
 import {
   Activity,
   ArrowRight,
+  Bell,
   Compass,
   Download,
   Film,
@@ -48,7 +49,8 @@ const QUICK_ROUTES = [
   { label: "任务中心", desc: "实时日志、取消/重试后台任务", to: "/tasks", icon: Activity },
   { label: "LLM 翻译任务", desc: "查看正在运行或历史 LLM 双语翻译队列与断点续翻", to: "/tasks?tab=llm", icon: Sparkles },
   { label: "运行原理与配置引导", desc: "动态流程动画、开箱即用能力与实时配置自检", to: "/guide", icon: HelpCircle },
-  { label: "系统设置", desc: "TMDB、Jellyfin、Transmission、字幕与 Autopilot", to: "/settings", icon: Settings },
+  { label: "系统设置", desc: "媒体服务、搜种下载、自动化整理、字幕翻译与通知推送", to: "/settings", icon: Settings },
+  { label: "通知推送设置", desc: "配置 Telegram Bot 机器人提醒与自定义 Webhook", to: "/settings?tab=notifications", icon: Bell },
 ] as const
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {

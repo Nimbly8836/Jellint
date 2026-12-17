@@ -9,7 +9,6 @@ import {
   Check,
   CheckCircle2,
   Download,
-  FolderTree,
   HelpCircle,
   Monitor,
   Palette,
@@ -17,7 +16,6 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Rss,
   Save,
   Send,
   Server,
@@ -196,20 +194,41 @@ function previewTemplate(
     .replaceAll("{episode}", String(sample.episode))
 }
 
+
+type SettingsTabId =
+  | "services"
+  | "downloads"
+  | "automation"
+  | "subtitles"
+  | "notifications"
+
+function normalizeSettingsTab(raw: string | null): SettingsTabId {
+  switch (raw) {
+    case "services":
+      return "services"
+    case "downloads":
+    case "quality":
+    case "downloader":
+    case "indexers":
+      return "downloads"
+    case "automation":
+    case "autopilot":
+    case "organizer":
+      return "automation"
+    case "subtitles":
+      return "subtitles"
+    case "notifications":
+    case "telegram":
+      return "notifications"
+    default:
+      return "services"
+  }
+}
+
 export function SettingsPage() {
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
-  const validTabs = new Set([
-    "autopilot",
-    "services",
-    "downloader",
-    "indexers",
-    "quality",
-    "organizer",
-    "subtitles",
-  ])
-  const tabParam = searchParams.get("tab") ?? "autopilot"
-  const activeTab = validTabs.has(tabParam) ? tabParam : "autopilot"
+  const activeTab: SettingsTabId = normalizeSettingsTab(searchParams.get("tab"))
   const settingsQuery = useQuery({
     queryKey: ["settings"],
     queryFn: api.getSettings,
@@ -242,6 +261,9 @@ export function SettingsPage() {
     "〔注〕“Break a leg” 为英语剧场惯用语，意为祝演出顺利。"
   )
 
+  const [showJfLibs, setShowJfLibs] = useState(false)
+  const [showAssFineTune, setShowAssFineTune] = useState(false)
+  const [showSubApiKeys, setShowSubApiKeys] = useState(false)
   const subhdStatusQuery = useQuery({
     queryKey: ["subhd-status"],
     queryFn: api.getSubhdStatus,
@@ -382,7 +404,6 @@ export function SettingsPage() {
 
   const isDirty = savedSnapshot !== "" && JSON.stringify(form) !== savedSnapshot
   const enabledIndexers = (indexersQuery.data ?? []).filter((i) => i.enabled).length
-  const totalIndexers = (indexersQuery.data ?? []).length
   const llmStatusText = (() => {
     if (!form.subtitles.llm_enabled) return "未开启"
     const extra = (form.subtitles.llm_fallback_models ?? []).filter(
@@ -392,70 +413,63 @@ export function SettingsPage() {
     return extra > 0 ? `${base} +${extra}` : base
   })()
 
-  const navItems = [
-    {
-      id: "autopilot",
-      label: "全自动托管",
-      meta: form.autopilot.enabled ? `每 ${form.autopilot.interval_minutes}m` : "已关闭",
-      icon: Bot,
-      tone: form.autopilot.enabled
-        ? "bg-success/15 text-success"
-        : "bg-muted text-muted-foreground",
-    },
-    {
-      id: "quality",
-      label: "画质偏好",
-      meta: formatQualityKpi(form.quality),
-      icon: Monitor,
-      tone: "bg-chart-2/15 text-chart-2",
-    },
+  const telegramConfigured = Boolean(
+    form.notifications?.telegram_bot_token?.trim() &&
+      form.notifications?.telegram_chat_id?.trim()
+  )
+  const notifMeta = form.notifications?.telegram_enabled
+    ? telegramConfigured
+      ? "Telegram 已启用"
+      : "待填 Token"
+    : "未开启"
+
+  const navItems: ReadonlyArray<{
+    id: SettingsTabId
+    label: string
+    meta: string
+    icon: typeof Server
+  }> = [
     {
       id: "services",
-      label: "TMDB & Jellyfin",
+      label: "媒体服务",
       meta:
         form.tmdb.api_key && form.jellyfin.url
-          ? "已配置"
+          ? "已连接"
           : form.tmdb.api_key || form.jellyfin.url
             ? "部分配置"
             : "待配置",
       icon: Server,
-      tone: "bg-chart-3/15 text-chart-3",
     },
     {
-      id: "downloader",
-      label: "Transmission",
-      meta: form.transmission.url ? "已配置" : "待配置",
+      id: "downloads",
+      label: "搜种与下载",
+      meta: `${formatQualityKpi(form.quality)} · ${enabledIndexers} 源`,
       icon: Download,
-      tone: "bg-chart-5/15 text-chart-5",
     },
     {
-      id: "indexers",
-      label: "索引源",
-      meta: `${enabledIndexers} / ${totalIndexers}`,
-      icon: Rss,
-      tone: "bg-chart-1/15 text-chart-1",
-    },
-    {
-      id: "organizer",
-      label: "整理与模板",
-      meta: "命名与路径",
-      icon: FolderTree,
-      tone: "bg-chart-4/15 text-chart-4",
+      id: "automation",
+      label: "自动化与整理",
+      meta: form.autopilot.enabled ? `每 ${form.autopilot.interval_minutes}m` : "手动模式",
+      icon: Bot,
     },
     {
       id: "subtitles",
-      label: "字幕 & LLM",
+      label: "字幕与翻译",
       meta: llmStatusText,
       icon: Sparkles,
-      tone: form.subtitles.llm_enabled
-        ? "bg-chart-6/15 text-chart-6"
-        : "bg-muted text-muted-foreground",
     },
-  ] as const
+    {
+      id: "notifications",
+      label: "通知推送",
+      meta: notifMeta,
+      icon: Bell,
+    },
+  ]
 
   const selectTab = (id: string) => {
+    const resolved = normalizeSettingsTab(id)
     const next = new URLSearchParams(searchParams)
-    next.set("tab", id)
+    next.set("tab", resolved)
     setSearchParams(next, { replace: true })
   }
 
@@ -465,7 +479,7 @@ export function SettingsPage() {
         icon={Settings}
         iconTone="bg-chart-3/15 text-chart-3 ring-chart-3/30"
         title="系统设置"
-        description="统一管理全自动托管、清晰度回落、服务连接与字幕翻译引擎"
+        description="默认按最佳实践运行，只需填好服务连接即可开箱使用"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {isDirty && (
@@ -491,7 +505,7 @@ export function SettingsPage() {
               render={<Link to="/guide" />}
             >
               <HelpCircle data-icon="inline-start" />
-              运行原理与引导
+              运行引导
             </Button>
             <Button
               size="sm"
@@ -539,7 +553,851 @@ export function SettingsPage() {
           }))}
         />
 
-        <TabsContent value="autopilot" className="mt-0">
+        {/* 1. 媒体服务：TMDB + Jellyfin */}
+        <TabsContent value="services" className="mt-0 grid gap-4 md:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>TMDB 元数据</CardTitle>
+              <CardDescription>用于发现页、海报、中文简介及剧集/番剧季信息。</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="tmdb-key">API Key (v3)</FieldLabel>
+                  <Input
+                    id="tmdb-key"
+                    type="password"
+                    value={form.tmdb.api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        tmdb: { ...form.tmdb, api_key: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                {showAdvanced && (
+                <Field>
+                  <FieldLabel htmlFor="tmdb-lang">语言</FieldLabel>
+                  <Input
+                    id="tmdb-lang"
+                    value={form.tmdb.language}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        tmdb: { ...form.tmdb, language: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                )}
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() => testMutation.mutate("tmdb")}
+              >
+                <Plug data-icon="inline-start" />
+                测试 TMDB 连接
+              </Button>
+            </CardFooter>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Jellyfin 播放器</CardTitle>
+              <CardDescription>同步已有媒体库状态，入库与字幕完成后自动刷新。</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="jf-url">服务器地址</FieldLabel>
+                  <Input
+                    id="jf-url"
+                    placeholder="http://127.0.0.1:8096"
+                    value={form.jellyfin.url}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, url: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="jf-key">API Key</FieldLabel>
+                  <Input
+                    id="jf-key"
+                    type="password"
+                    value={form.jellyfin.api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, api_key: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                {showAdvanced && (
+                <>
+                <Field>
+                  <FieldLabel htmlFor="jf-prefix">Jellyfin 路径前缀（容器内）</FieldLabel>
+                  <Input
+                    id="jf-prefix"
+                    placeholder="/media"
+                    value={form.jellyfin.path_prefix}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, path_prefix: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="jf-local-prefix">本机对应路径前缀</FieldLabel>
+                  <Input
+                    id="jf-local-prefix"
+                    placeholder="/mnt/NAS/media"
+                    value={form.jellyfin.local_path_prefix}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        jellyfin: {
+                          ...form.jellyfin,
+                          local_path_prefix: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    用于将 Jellyfin 报告的容器路径自动映射为本机挂载路径，以便预览和执行整理。
+                  </FieldDescription>
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="jf-refresh">整理完成后自动刷新媒体库</FieldLabel>
+                  <Switch
+                    id="jf-refresh"
+                    checked={form.jellyfin.auto_refresh}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        jellyfin: { ...form.jellyfin, auto_refresh: checked },
+                      })
+                    }
+                  />
+                </Field>
+                </>
+                )}
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() => testMutation.mutate("jellyfin")}
+              >
+                <Plug data-icon="inline-start" />
+                测试 Jellyfin 连接
+              </Button>
+            </CardFooter>
+          </Card>
+
+          <Card className="md:col-span-2">
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <CardTitle>Jellyfin 媒体库排除范围</CardTitle>
+                <CardDescription>
+                  关闭不想同步或整理的仓库（如家庭录像、特定收藏等）。保存后重新点击「从 Jellyfin 同步已有库」，被排除仓库的条目会自动移出列表。
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2">
+                {(showJfLibs || form.jellyfin.excluded_library_ids.length > 0) && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={jellyfinLibsQuery.isFetching}
+                    onClick={() => jellyfinLibsQuery.refetch()}
+                  >
+                    <RefreshCw data-icon="inline-start" />
+                    刷新仓库列表
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowJfLibs((v) => !v)}
+                >
+                  {showJfLibs || form.jellyfin.excluded_library_ids.length > 0
+                    ? "收起列表"
+                    : `展开管理（已启用 ${(jellyfinLibsQuery.data ?? []).length - form.jellyfin.excluded_library_ids.length} / ${(jellyfinLibsQuery.data ?? []).length}）`}
+                </Button>
+              </div>
+            </CardHeader>
+            {(showJfLibs || form.jellyfin.excluded_library_ids.length > 0) && (
+            <CardContent>
+              {jellyfinLibsQuery.data && jellyfinLibsQuery.data.length > 0 ? (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>仓库名称</TableHead>
+                      <TableHead>类型</TableHead>
+                      <TableHead>目录路径</TableHead>
+                      <TableHead className="text-right">参与同步与整理</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {jellyfinLibsQuery.data.map((lib) => {
+                      const excluded = form.jellyfin.excluded_library_ids.includes(lib.id)
+                      return (
+                        <TableRow key={lib.id}>
+                          <TableCell className="font-medium">{lib.name}</TableCell>
+                          <TableCell>
+                            <Badge variant="secondary">
+                              {lib.collection_type ?? "mixed"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
+                            {lib.locations.join(", ") || "-"}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="flex items-center justify-end gap-2">
+                              <Badge variant={excluded ? "destructive" : "outline"}>
+                                {excluded ? "已排除" : "已启用"}
+                              </Badge>
+                              <Switch
+                                checked={!excluded}
+                                onCheckedChange={(included) => {
+                                  const prev = form.jellyfin.excluded_library_ids
+                                  const next = included
+                                    ? prev.filter((id) => id !== lib.id)
+                                    : prev.includes(lib.id)
+                                      ? prev
+                                      : [...prev, lib.id]
+                                  setForm({
+                                    ...form,
+                                    jellyfin: {
+                                      ...form.jellyfin,
+                                      excluded_library_ids: next,
+                                    },
+                                  })
+                                }}
+                                aria-label={`切换仓库 ${lib.name}`}
+                              />
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {jellyfinLibsQuery.isError
+                    ? `无法拉取 Jellyfin 仓库列表：${jellyfinLibsQuery.error.message}`
+                    : "正在加载或尚未配置 Jellyfin。"}
+                </p>
+              )}
+            </CardContent>
+            )}
+          </Card>
+
+        </TabsContent>
+
+        {/* 2. 搜种与下载：画质优先级 + Transmission + 索引源 */}
+        <TabsContent value="downloads" className="mt-0 flex flex-col gap-4">
+          {(() => {
+            const quality = form.quality
+            const updateQuality = (patch: Partial<QualitySettings>) =>
+              setForm({
+                ...form,
+                quality: { ...quality, ...patch },
+              })
+
+            const toggleRes = (
+              field: "resolution_priority" | "anime_resolution_priority",
+              resId: string,
+              enabled: boolean
+            ) => {
+              const curr = quality[field]
+              if (enabled) {
+                if (curr.includes(resId)) return
+                updateQuality({ [field]: [...curr, resId] })
+              } else {
+                const next = curr.filter((r) => r !== resId)
+                // Main list must keep at least 1 resolution
+                if (field === "resolution_priority" && next.length === 0) return
+                updateQuality({ [field]: next })
+              }
+            }
+
+            const moveRes = (
+              field: "resolution_priority" | "anime_resolution_priority",
+              resId: string,
+              dir: -1 | 1
+            ) => {
+              const curr = [...quality[field]]
+              const idx = curr.indexOf(resId)
+              if (idx < 0) return
+              const target = idx + dir
+              if (target < 0 || target >= curr.length) return
+              const tmp = curr[idx]
+              curr[idx] = curr[target]
+              curr[target] = tmp
+              updateQuality({ [field]: curr })
+            }
+
+            const animeCustomEnabled = quality.anime_resolution_priority.length > 0
+
+            const renderPriorityEditor = (
+              field: "resolution_priority" | "anime_resolution_priority"
+            ) => {
+              const activeList = quality[field]
+              const ordered = [
+                ...activeList
+                  .map((id) => ALL_RESOLUTIONS.find((r) => r.id === id))
+                  .filter((x): x is (typeof ALL_RESOLUTIONS)[number] => Boolean(x)),
+                ...ALL_RESOLUTIONS.filter((r) => !activeList.includes(r.id)),
+              ]
+
+              return (
+                <div className="flex flex-col gap-2">
+                  {ordered.map((res) => {
+                    const rank = activeList.indexOf(res.id)
+                    const isEnabled = rank >= 0
+                    return (
+                      <div
+                        key={res.id}
+                        className={cn(
+                          "flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors",
+                          isEnabled
+                            ? "border-border/80 bg-background/55"
+                            : "border-border/45 bg-muted/20 opacity-70"
+                        )}
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <Badge
+                            variant={isEnabled ? "default" : "outline"}
+                            className="w-12 justify-center tabular-nums"
+                          >
+                            {isEnabled ? `#${rank + 1}` : "禁用"}
+                          </Badge>
+                          <div className="flex min-w-0 flex-col">
+                            <span className="text-sm font-medium">{res.label}</span>
+                            <span className="truncate text-xs text-muted-foreground">
+                              {res.hint}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={!isEnabled || rank === 0}
+                            aria-label={`提高 ${res.label} 优先级`}
+                            onClick={() => moveRes(field, res.id, -1)}
+                          >
+                            <ArrowUp />
+                          </Button>
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={!isEnabled || rank === activeList.length - 1}
+                            aria-label={`降低 ${res.label} 优先级`}
+                            onClick={() => moveRes(field, res.id, 1)}
+                          >
+                            <ArrowDown />
+                          </Button>
+                          <Switch
+                            checked={isEnabled}
+                            disabled={
+                              field === "resolution_priority" &&
+                              isEnabled &&
+                              activeList.length <= 1
+                            }
+                            onCheckedChange={(checked) =>
+                              toggleRes(field, res.id, checked)
+                            }
+                          />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )
+            }
+
+            return (
+              <div className={cn("grid gap-5", showAdvanced && "lg:grid-cols-12")}>
+                <Card className={cn(showAdvanced && "lg:col-span-7")}>
+                  <CardHeader>
+                    <BentoCardHeader
+                      icon={Monitor}
+                      iconTone="bg-chart-2/15 text-chart-2"
+                      title="清晰度优先级与自动回落"
+                      description="搜种与自动推种按优先级择优：首选清晰度不存在或死种时，自动顺延到下一档位。"
+                      action={
+                        <Badge variant="secondary" className="tabular-nums">
+                          {formatQualityKpi(quality)}
+                        </Badge>
+                      }
+                    />
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-5">
+                    <div className="flex flex-col gap-2">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        快捷方案（点击即切换）
+                      </span>
+                      <div
+                        className={cn(
+                          "grid gap-2.5 sm:grid-cols-2",
+                          !showAdvanced && "lg:grid-cols-3"
+                        )}
+                      >
+                        {QUALITY_PRESETS.map((preset) => {
+                          const isSelected =
+                            sameResolutionList(
+                              quality.resolution_priority,
+                              preset.resolution_priority
+                            ) && quality.strict_resolution === preset.strict_resolution
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() =>
+                                updateQuality({
+                                  resolution_priority: [...preset.resolution_priority],
+                                  strict_resolution: preset.strict_resolution,
+                                })
+                              }
+                              className={cn(
+                                "flex flex-col gap-1 rounded-xl border p-3 text-left transition-colors",
+                                isSelected
+                                  ? "border-primary/60 bg-primary/10 ring-1 ring-primary/30"
+                                  : "border-border/70 bg-background/45 hover:border-border hover:bg-accent/40"
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-sm font-medium">{preset.title}</span>
+                                {preset.badge && (
+                                  <Badge variant="secondary" className="text-[10px]">
+                                    {preset.badge}
+                                  </Badge>
+                                )}
+                              </div>
+                              <span className="text-xs text-muted-foreground">
+                                {preset.description}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    {showAdvanced ? (
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          自定义清晰度顺延顺序（上方优先，没有则依次向下回落）
+                        </span>
+                        <span className="text-xs text-muted-foreground tabular-nums">
+                          已选 {quality.resolution_priority.length} 档
+                        </span>
+                      </div>
+                      {renderPriorityEditor("resolution_priority")}
+                    </div>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        已按默认约定启用：同清晰度优先 HDR/DV、最低做种 ≥1（死种自动回落下一档）、允许老片无标分辨率保底。
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvanced(true)}
+                          className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
+                        >
+                          自定义排序与日漫单独设置
+                        </button>
+                      </p>
+                    )}
+                  </CardContent>
+                </Card>
+
+                {showAdvanced && (
+                <div className="flex flex-col gap-5 lg:col-span-5">
+                  <Card>
+                    <CardHeader>
+                      <BentoCardHeader
+                        icon={SlidersHorizontal}
+                        iconTone="bg-chart-4/15 text-chart-4"
+                        title="筛选与健康度细则"
+                        description="控制是否拒绝列表外低画质、HDR 偏好与死种自动回落阈值。"
+                      />
+                    </CardHeader>
+                    <CardContent>
+                      <FieldGroup>
+                        <Field orientation="horizontal">
+                          <div className="flex flex-col gap-0.5">
+                            <FieldLabel htmlFor="q-strict">严格拒绝列表外清晰度</FieldLabel>
+                            <FieldDescription>
+                              开启后只接受左侧启用的清晰度（例如选 4K → 1080p 时自动过滤 720p/480p）
+                            </FieldDescription>
+                          </div>
+                          <Switch
+                            id="q-strict"
+                            checked={quality.strict_resolution}
+                            onCheckedChange={(checked) =>
+                              updateQuality({ strict_resolution: checked })
+                            }
+                          />
+                        </Field>
+
+                        <Field orientation="horizontal">
+                          <div className="flex flex-col gap-0.5">
+                            <FieldLabel htmlFor="q-unknown">允许未标注清晰度的老片保底</FieldLabel>
+                            <FieldDescription>
+                              部分老电影/全季蓝光合集标题未写 1080p，开启后排在已选清晰度之后作为保底
+                            </FieldDescription>
+                          </div>
+                          <Switch
+                            id="q-unknown"
+                            checked={quality.allow_unknown_resolution}
+                            onCheckedChange={(checked) =>
+                              updateQuality({ allow_unknown_resolution: checked })
+                            }
+                          />
+                        </Field>
+
+                        <Field orientation="horizontal">
+                          <div className="flex flex-col gap-0.5">
+                            <FieldLabel htmlFor="q-hdr">同清晰度优先 HDR / 杜比视界</FieldLabel>
+                            <FieldDescription>
+                              同为 4K 时优先挑带 HDR / DV 的片源
+                            </FieldDescription>
+                          </div>
+                          <Switch
+                            id="q-hdr"
+                            checked={quality.prefer_hdr}
+                            onCheckedChange={(checked) =>
+                              updateQuality({ prefer_hdr: checked })
+                            }
+                          />
+                        </Field>
+
+                        <Field>
+                          <FieldLabel htmlFor="q-seeders">最低做种人数</FieldLabel>
+                          <Input
+                            id="q-seeders"
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={quality.min_seeders}
+                            onChange={(e) =>
+                              updateQuality({
+                                min_seeders: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                          />
+                          <FieldDescription>
+                            默认 1：若 4K 种源做种数为 0（死种），自动跳过并回落至健康的 1080p
+                          </FieldDescription>
+                        </Field>
+                      </FieldGroup>
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <BentoCardHeader
+                        icon={Sparkles}
+                        iconTone="bg-chart-6/15 text-chart-6"
+                        title="日漫独立清晰度（可选）"
+                        description="大多数番剧原生为 1080p，可单独设置日漫优先级而不影响电影/剧集。"
+                      />
+                    </CardHeader>
+                    <CardContent className="flex flex-col gap-4">
+                      <Field orientation="horizontal">
+                        <div className="flex flex-col gap-0.5">
+                          <FieldLabel htmlFor="q-anime-override">为日漫单独设置清晰度</FieldLabel>
+                          <FieldDescription>
+                            关闭时跟随左侧通用清晰度（{formatQualityKpi(quality)}）
+                          </FieldDescription>
+                        </div>
+                        <Switch
+                          id="q-anime-override"
+                          checked={animeCustomEnabled}
+                          onCheckedChange={(checked) =>
+                            updateQuality({
+                              anime_resolution_priority: checked ? ["1080p", "2160p"] : [],
+                            })
+                          }
+                        />
+                      </Field>
+
+                      {animeCustomEnabled && renderPriorityEditor("anime_resolution_priority")}
+                    </CardContent>
+                  </Card>
+                </div>
+                )}
+              </div>
+            )
+          })()}
+
+          <Card>
+            <CardHeader>
+              <BentoCardHeader
+                icon={Download}
+                iconTone="bg-chart-5/15 text-chart-5"
+                title="Transmission RPC"
+                description="配置下载器连接与 Docker / 远程挂载路径映射，完成后自动硬链接入库，死种自动清理重搜。"
+              />
+            </CardHeader>
+            <CardContent className="flex flex-col gap-4">
+              <div className={cn("grid gap-4", showAdvanced ? "md:grid-cols-2" : "md:grid-cols-3")}>
+                <Field>
+                  <FieldLabel htmlFor="tr-url">RPC 地址</FieldLabel>
+                  <Input
+                    id="tr-url"
+                    value={form.transmission.url}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: { ...form.transmission, url: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-user">用户名（可选）</FieldLabel>
+                  <Input
+                    id="tr-user"
+                    value={form.transmission.username}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: { ...form.transmission, username: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-pass">密码（可选）</FieldLabel>
+                  <Input
+                    id="tr-pass"
+                    type="password"
+                    value={form.transmission.password}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: { ...form.transmission, password: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                {showAdvanced && (
+                <>
+                <Field>
+                  <FieldLabel htmlFor="tr-dir">默认下载目录（Transmission 容器内路径）</FieldLabel>
+                  <Input
+                    id="tr-dir"
+                    placeholder="/downloads/complete/jellint"
+                    value={form.transmission.download_dir}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          download_dir: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    填写 Transmission 视角下的保存目录（如 Docker 容器内的 /downloads/complete/jellint）。
+                  </FieldDescription>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-remote-prefix">Transmission 路径前缀（容器内）</FieldLabel>
+                  <Input
+                    id="tr-remote-prefix"
+                    placeholder="/downloads"
+                    value={form.transmission.remote_path_prefix ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          remote_path_prefix: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="tr-local-prefix">本机对应下载路径前缀</FieldLabel>
+                  <Input
+                    id="tr-local-prefix"
+                    placeholder="/mnt/NAS/download/tr"
+                    value={form.transmission.local_path_prefix ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        transmission: {
+                          ...form.transmission,
+                          local_path_prefix: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    用于把 Transmission 报告的下载目录映射为本机挂载路径，完成后自动硬链接或复制入库。
+                  </FieldDescription>
+                </Field>
+                </>
+                )}
+              </div>
+              {!showAdvanced && (
+                <p className="text-xs text-muted-foreground">
+                  下载目录与容器路径映射已按当前配置生效（{form.transmission.download_dir || "默认目录"}）。
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced(true)}
+                    className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
+                  >
+                    修改路径映射
+                  </button>
+                </p>
+              )}
+            </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                onClick={() => testMutation.mutate("transmission")}
+              >
+                <Plug data-icon="inline-start" />
+                测试 Transmission 连接
+              </Button>
+            </CardFooter>
+          </Card>
+
+          <div className="grid gap-4 lg:grid-cols-12">
+            <div className="flex flex-col gap-4 lg:col-span-12">
+          <Card>
+            <CardHeader>
+              <CardTitle>添加索引源</CardTitle>
+              <CardDescription>
+                支持 Prowlarr / Jackett 的 Torznab 地址，或直接添加蜜柑计划 (Mikan) / Nyaa / 动漫花园的 RSS 订阅链接。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup className="grid gap-4 md:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="idx-name">名称</FieldLabel>
+                  <Input
+                    id="idx-name"
+                    placeholder="例如：Prowlarr All / Mikan 番剧"
+                    value={idxName}
+                    onChange={(e) => setIdxName(e.target.value)}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel>类型</FieldLabel>
+                  <Select
+                    value={idxKind}
+                    onValueChange={(v) => {
+                      if (v === "torznab" || v === "rss") setIdxKind(v)
+                    }}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="torznab">Torznab (Prowlarr / Jackett)</SelectItem>
+                        <SelectItem value="rss">RSS Feed (Mikan / Nyaa / DMHY)</SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="idx-url">URL</FieldLabel>
+                  <Input
+                    id="idx-url"
+                    placeholder="http://prowlarr:9696/1/api"
+                    value={idxUrl}
+                    onChange={(e) => setIdxUrl(e.target.value)}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="idx-key">API Key（仅 Torznab 需要）</FieldLabel>
+                  <Input
+                    id="idx-key"
+                    type="password"
+                    value={idxApiKey}
+                    onChange={(e) => setIdxApiKey(e.target.value)}
+                  />
+                </Field>
+              </FieldGroup>
+            </CardContent>
+            <CardFooter>
+              <Button
+                disabled={!idxName.trim() || !idxUrl.trim() || createIndexerMutation.isPending}
+                onClick={() => createIndexerMutation.mutate()}
+              >
+                <Plus data-icon="inline-start" />
+                添加索引源
+              </Button>
+            </CardFooter>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>已配置的索引源</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>名称</TableHead>
+                    <TableHead>类型</TableHead>
+                    <TableHead>地址</TableHead>
+                    <TableHead className="text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(indexersQuery.data ?? []).map((idx) => (
+                    <TableRow key={idx.id}>
+                      <TableCell className="font-medium">{idx.name}</TableCell>
+                      <TableCell>
+                        <Badge variant="secondary">{idx.kind}</Badge>
+                      </TableCell>
+                      <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
+                        {idx.url}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => deleteIndexerMutation.mutate(idx.id)}
+                          aria-label="删除索引源"
+                        >
+                          <Trash2 />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+
+            </div>
+          </div>
+        </TabsContent>
+
+        {/* 3. 自动化与整理：全自动托管 + 媒体库目录与模板 */}
+        <TabsContent value="automation" className="mt-0 flex flex-col gap-4">
           <Card>
             <CardHeader>
               <BentoCardHeader
@@ -718,639 +1576,8 @@ export function SettingsPage() {
               )}
             </CardContent>
           </Card>
-        </TabsContent>
 
-        <TabsContent value="services" className="mt-0 grid gap-4 md:grid-cols-2">
-          <Card>
-            <CardHeader>
-              <CardTitle>TMDB 元数据</CardTitle>
-              <CardDescription>用于发现页、海报、中文简介及剧集/番剧季信息。</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <FieldGroup>
-                <Field>
-                  <FieldLabel htmlFor="tmdb-key">API Key (v3)</FieldLabel>
-                  <Input
-                    id="tmdb-key"
-                    type="password"
-                    value={form.tmdb.api_key}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        tmdb: { ...form.tmdb, api_key: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                {showAdvanced && (
-                <Field>
-                  <FieldLabel htmlFor="tmdb-lang">语言</FieldLabel>
-                  <Input
-                    id="tmdb-lang"
-                    value={form.tmdb.language}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        tmdb: { ...form.tmdb, language: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                )}
-              </FieldGroup>
-            </CardContent>
-            <CardFooter>
-              <Button
-                variant="outline"
-                onClick={() => testMutation.mutate("tmdb")}
-              >
-                <Plug data-icon="inline-start" />
-                测试 TMDB 连接
-              </Button>
-            </CardFooter>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Jellyfin 播放器</CardTitle>
-              <CardDescription>同步已有媒体库状态，入库与字幕完成后自动刷新。</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <FieldGroup>
-                <Field>
-                  <FieldLabel htmlFor="jf-url">服务器地址</FieldLabel>
-                  <Input
-                    id="jf-url"
-                    placeholder="http://127.0.0.1:8096"
-                    value={form.jellyfin.url}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        jellyfin: { ...form.jellyfin, url: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="jf-key">API Key</FieldLabel>
-                  <Input
-                    id="jf-key"
-                    type="password"
-                    value={form.jellyfin.api_key}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        jellyfin: { ...form.jellyfin, api_key: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                {showAdvanced && (
-                <>
-                <Field>
-                  <FieldLabel htmlFor="jf-prefix">Jellyfin 路径前缀（容器内）</FieldLabel>
-                  <Input
-                    id="jf-prefix"
-                    placeholder="/media"
-                    value={form.jellyfin.path_prefix}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        jellyfin: { ...form.jellyfin, path_prefix: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="jf-local-prefix">本机对应路径前缀</FieldLabel>
-                  <Input
-                    id="jf-local-prefix"
-                    placeholder="/mnt/NAS/media"
-                    value={form.jellyfin.local_path_prefix}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        jellyfin: {
-                          ...form.jellyfin,
-                          local_path_prefix: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                  <FieldDescription>
-                    用于将 Jellyfin 报告的容器路径自动映射为本机挂载路径，以便预览和执行整理。
-                  </FieldDescription>
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="jf-refresh">整理完成后自动刷新媒体库</FieldLabel>
-                  <Switch
-                    id="jf-refresh"
-                    checked={form.jellyfin.auto_refresh}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        jellyfin: { ...form.jellyfin, auto_refresh: checked },
-                      })
-                    }
-                  />
-                </Field>
-                </>
-                )}
-              </FieldGroup>
-            </CardContent>
-            <CardFooter>
-              <Button
-                variant="outline"
-                onClick={() => testMutation.mutate("jellyfin")}
-              >
-                <Plug data-icon="inline-start" />
-                测试 Jellyfin 连接
-              </Button>
-            </CardFooter>
-          </Card>
-
-          <Card className="md:col-span-2">
-            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-col gap-1">
-                <CardTitle>Jellyfin 媒体库排除范围</CardTitle>
-                <CardDescription>
-                  关闭不想同步或整理的仓库（如家庭录像、特定收藏等）。保存后重新点击「从 Jellyfin 同步已有库」，被排除仓库的条目会自动移出列表。
-                </CardDescription>
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={jellyfinLibsQuery.isFetching}
-                onClick={() => jellyfinLibsQuery.refetch()}
-              >
-                <RefreshCw data-icon="inline-start" />
-                刷新仓库列表
-              </Button>
-            </CardHeader>
-            <CardContent>
-              {jellyfinLibsQuery.data && jellyfinLibsQuery.data.length > 0 ? (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>仓库名称</TableHead>
-                      <TableHead>类型</TableHead>
-                      <TableHead>目录路径</TableHead>
-                      <TableHead className="text-right">参与同步与整理</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {jellyfinLibsQuery.data.map((lib) => {
-                      const excluded = form.jellyfin.excluded_library_ids.includes(lib.id)
-                      return (
-                        <TableRow key={lib.id}>
-                          <TableCell className="font-medium">{lib.name}</TableCell>
-                          <TableCell>
-                            <Badge variant="secondary">
-                              {lib.collection_type ?? "mixed"}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
-                            {lib.locations.join(", ") || "-"}
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <div className="flex items-center justify-end gap-2">
-                              <Badge variant={excluded ? "destructive" : "outline"}>
-                                {excluded ? "已排除" : "已启用"}
-                              </Badge>
-                              <Switch
-                                checked={!excluded}
-                                onCheckedChange={(included) => {
-                                  const prev = form.jellyfin.excluded_library_ids
-                                  const next = included
-                                    ? prev.filter((id) => id !== lib.id)
-                                    : prev.includes(lib.id)
-                                      ? prev
-                                      : [...prev, lib.id]
-                                  setForm({
-                                    ...form,
-                                    jellyfin: {
-                                      ...form.jellyfin,
-                                      excluded_library_ids: next,
-                                    },
-                                  })
-                                }}
-                                aria-label={`切换仓库 ${lib.name}`}
-                              />
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      )
-                    })}
-                  </TableBody>
-                </Table>
-              ) : (
-                <p className="text-sm text-muted-foreground">
-                  {jellyfinLibsQuery.isError
-                    ? `无法拉取 Jellyfin 仓库列表：${jellyfinLibsQuery.error.message}`
-                    : "正在加载或尚未配置 Jellyfin。"}
-                </p>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Native Telegram Bot Notifications Card */}
-          {(() => {
-            const notif: NotificationSettings = {
-              ...DEFAULT_NOTIFICATION_SETTINGS,
-              ...(form.notifications ?? {}),
-            }
-            const updateNotif = (patch: Partial<NotificationSettings>) =>
-              setForm({
-                ...form,
-                notifications: { ...notif, ...patch },
-              })
-            return (
-              <Card className="md:col-span-2">
-                <CardHeader>
-                  <BentoCardHeader
-                    icon={Bell}
-                    iconTone="bg-chart-3/15 text-chart-3"
-                    title="Telegram 机器人通知"
-                    description="原生对接 Telegram Bot API：下载到中文字幕、LLM 翻译完成/失败、SubHD 触发微信验证时即时推送提醒（自动脱敏隐藏 Token）。"
-                    action={
-                      <Switch
-                        id="tg-enabled"
-                        checked={notif.telegram_enabled}
-                        onCheckedChange={(checked) =>
-                          updateNotif({ telegram_enabled: checked })
-                        }
-                        aria-label="启用 Telegram 通知"
-                      />
-                    }
-                  />
-                </CardHeader>
-                <CardContent className="flex flex-col gap-4">
-                  <div className="grid gap-4 md:grid-cols-2">
-                    <Field>
-                      <FieldLabel htmlFor="tg-token">Bot Token</FieldLabel>
-                      <Input
-                        id="tg-token"
-                        type="password"
-                        placeholder="从 @BotFather 获取的 123456:ABC-DEF..."
-                        value={notif.telegram_bot_token}
-                        onChange={(e) =>
-                          updateNotif({ telegram_bot_token: e.target.value })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="tg-chat-id">Chat ID</FieldLabel>
-                      <Input
-                        id="tg-chat-id"
-                        placeholder="个人 ID（如 123456789）或群组 ID（如 -100...）"
-                        value={notif.telegram_chat_id}
-                        onChange={(e) =>
-                          updateNotif({ telegram_chat_id: e.target.value })
-                        }
-                      />
-                    </Field>
-                  </div>
-
-                  <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
-                    <span className="text-xs font-medium text-muted-foreground">
-                      推送事件开关
-                    </span>
-                    <div className="grid gap-3 sm:grid-cols-3">
-                      <Field orientation="horizontal">
-                        <FieldLabel htmlFor="tg-ev-sub">字幕下载成功</FieldLabel>
-                        <Switch
-                          id="tg-ev-sub"
-                          checked={notif.notify_on_subtitle_download}
-                          onCheckedChange={(checked) =>
-                            updateNotif({ notify_on_subtitle_download: checked })
-                          }
-                        />
-                      </Field>
-                      <Field orientation="horizontal">
-                        <FieldLabel htmlFor="tg-ev-llm">LLM 翻译完成/失败</FieldLabel>
-                        <Switch
-                          id="tg-ev-llm"
-                          checked={notif.notify_on_llm_translate}
-                          onCheckedChange={(checked) =>
-                            updateNotif({ notify_on_llm_translate: checked })
-                          }
-                        />
-                      </Field>
-                      <Field orientation="horizontal">
-                        <FieldLabel htmlFor="tg-ev-subhd">SubHD 微信验证</FieldLabel>
-                        <Switch
-                          id="tg-ev-subhd"
-                          checked={notif.notify_on_subhd_verify}
-                          onCheckedChange={(checked) =>
-                            updateNotif({ notify_on_subhd_verify: checked })
-                          }
-                        />
-                      </Field>
-                    </div>
-                  </div>
-
-                  <div className="grid gap-4 md:grid-cols-2">
-                    <Field>
-                      <FieldLabel htmlFor="tg-api-base">
-                        Bot API 地址（支持自建反代，默认官方）
-                      </FieldLabel>
-                      <Input
-                        id="tg-api-base"
-                        placeholder="https://api.telegram.org"
-                        value={notif.telegram_api_base}
-                        onChange={(e) =>
-                          updateNotif({ telegram_api_base: e.target.value })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="tg-proxy">
-                        Telegram 专用代理 URL（选填）
-                      </FieldLabel>
-                      <Input
-                        id="tg-proxy"
-                        placeholder="如 http://127.0.0.1:7890（直连或已反代可留空）"
-                        value={notif.telegram_proxy_url}
-                        onChange={(e) =>
-                          updateNotif({ telegram_proxy_url: e.target.value })
-                        }
-                      />
-                    </Field>
-                  </div>
-                </CardContent>
-                <CardFooter className="flex flex-wrap items-center justify-between gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={testMutation.isPending}
-                    onClick={() => testMutation.mutate("telegram")}
-                  >
-                    <Send data-icon="inline-start" />
-                    发送测试消息
-                  </Button>
-                  <span className="text-xs text-muted-foreground">
-                    测试按钮直接使用当前输入框中的 Token / Chat ID / 代理，验证通过后记得点右上角「保存全部设置」。
-                  </span>
-                </CardFooter>
-              </Card>
-            )
-          })()}
-        </TabsContent>
-
-        <TabsContent value="downloader" className="mt-0">
-          <Card>
-            <CardHeader>
-              <BentoCardHeader
-                icon={Download}
-                iconTone="bg-chart-5/15 text-chart-5"
-                title="Transmission RPC"
-                description="配置下载器连接与 Docker / 远程挂载路径映射，完成后自动硬链接入库，死种自动清理重搜。"
-              />
-            </CardHeader>
-            <CardContent className="flex flex-col gap-4">
-              <div className={cn("grid gap-4", showAdvanced ? "md:grid-cols-2" : "md:grid-cols-3")}>
-                <Field>
-                  <FieldLabel htmlFor="tr-url">RPC 地址</FieldLabel>
-                  <Input
-                    id="tr-url"
-                    value={form.transmission.url}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: { ...form.transmission, url: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="tr-user">用户名（可选）</FieldLabel>
-                  <Input
-                    id="tr-user"
-                    value={form.transmission.username}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: { ...form.transmission, username: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="tr-pass">密码（可选）</FieldLabel>
-                  <Input
-                    id="tr-pass"
-                    type="password"
-                    value={form.transmission.password}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: { ...form.transmission, password: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                {showAdvanced && (
-                <>
-                <Field>
-                  <FieldLabel htmlFor="tr-dir">默认下载目录（Transmission 容器内路径）</FieldLabel>
-                  <Input
-                    id="tr-dir"
-                    placeholder="/downloads/complete/jellint"
-                    value={form.transmission.download_dir}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: {
-                          ...form.transmission,
-                          download_dir: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                  <FieldDescription>
-                    填写 Transmission 视角下的保存目录（如 Docker 容器内的 /downloads/complete/jellint）。
-                  </FieldDescription>
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="tr-remote-prefix">Transmission 路径前缀（容器内）</FieldLabel>
-                  <Input
-                    id="tr-remote-prefix"
-                    placeholder="/downloads"
-                    value={form.transmission.remote_path_prefix ?? ""}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: {
-                          ...form.transmission,
-                          remote_path_prefix: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="tr-local-prefix">本机对应下载路径前缀</FieldLabel>
-                  <Input
-                    id="tr-local-prefix"
-                    placeholder="/mnt/NAS/download/tr"
-                    value={form.transmission.local_path_prefix ?? ""}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        transmission: {
-                          ...form.transmission,
-                          local_path_prefix: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                  <FieldDescription>
-                    用于把 Transmission 报告的下载目录映射为本机挂载路径，完成后自动硬链接或复制入库。
-                  </FieldDescription>
-                </Field>
-                </>
-                )}
-              </div>
-              {!showAdvanced && (
-                <p className="text-xs text-muted-foreground">
-                  下载目录与容器路径映射已按当前配置生效（{form.transmission.download_dir || "默认目录"}）。
-                  <button
-                    type="button"
-                    onClick={() => setShowAdvanced(true)}
-                    className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
-                  >
-                    修改路径映射
-                  </button>
-                </p>
-              )}
-            </CardContent>
-            <CardFooter>
-              <Button
-                variant="outline"
-                onClick={() => testMutation.mutate("transmission")}
-              >
-                <Plug data-icon="inline-start" />
-                测试 Transmission 连接
-              </Button>
-            </CardFooter>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="indexers" className="mt-0 flex flex-col gap-4">
-          <Card>
-            <CardHeader>
-              <CardTitle>添加索引源</CardTitle>
-              <CardDescription>
-                支持 Prowlarr / Jackett 的 Torznab 地址，或直接添加蜜柑计划 (Mikan) / Nyaa / 动漫花园的 RSS 订阅链接。
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <FieldGroup className="grid gap-4 md:grid-cols-2">
-                <Field>
-                  <FieldLabel htmlFor="idx-name">名称</FieldLabel>
-                  <Input
-                    id="idx-name"
-                    placeholder="例如：Prowlarr All / Mikan 番剧"
-                    value={idxName}
-                    onChange={(e) => setIdxName(e.target.value)}
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel>类型</FieldLabel>
-                  <Select
-                    value={idxKind}
-                    onValueChange={(v) => {
-                      if (v === "torznab" || v === "rss") setIdxKind(v)
-                    }}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value="torznab">Torznab (Prowlarr / Jackett)</SelectItem>
-                        <SelectItem value="rss">RSS Feed (Mikan / Nyaa / DMHY)</SelectItem>
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="idx-url">URL</FieldLabel>
-                  <Input
-                    id="idx-url"
-                    placeholder="http://prowlarr:9696/1/api"
-                    value={idxUrl}
-                    onChange={(e) => setIdxUrl(e.target.value)}
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="idx-key">API Key（仅 Torznab 需要）</FieldLabel>
-                  <Input
-                    id="idx-key"
-                    type="password"
-                    value={idxApiKey}
-                    onChange={(e) => setIdxApiKey(e.target.value)}
-                  />
-                </Field>
-              </FieldGroup>
-            </CardContent>
-            <CardFooter>
-              <Button
-                disabled={!idxName.trim() || !idxUrl.trim() || createIndexerMutation.isPending}
-                onClick={() => createIndexerMutation.mutate()}
-              >
-                <Plus data-icon="inline-start" />
-                添加索引源
-              </Button>
-            </CardFooter>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>已配置的索引源</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>名称</TableHead>
-                    <TableHead>类型</TableHead>
-                    <TableHead>地址</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {(indexersQuery.data ?? []).map((idx) => (
-                    <TableRow key={idx.id}>
-                      <TableCell className="font-medium">{idx.name}</TableCell>
-                      <TableCell>
-                        <Badge variant="secondary">{idx.kind}</Badge>
-                      </TableCell>
-                      <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
-                        {idx.url}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() => deleteIndexerMutation.mutate(idx.id)}
-                          aria-label="删除索引源"
-                        >
-                          <Trash2 />
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent
-          value="organizer"
-          className={cn("mt-0 grid gap-4", showAdvanced && "lg:grid-cols-2")}
-        >
+          <div className={cn("grid gap-4", showAdvanced && "lg:grid-cols-2")}>
           <Card>
             <CardHeader>
               <CardTitle>媒体库目录</CardTitle>
@@ -1597,454 +1824,12 @@ export function SettingsPage() {
             </CardFooter>
           </Card>
           )}
+
+          </div>
         </TabsContent>
 
-        <TabsContent
-          value="subtitles"
-          className={cn("mt-0 grid gap-4", showAdvanced && "md:grid-cols-2")}
-        >
-          {showAdvanced && (
-          <Card>
-            <CardHeader>
-              <CardTitle>内置字幕源（替代 Bazarr）</CardTitle>
-              <CardDescription>
-                优先检测内封中字避免覆盖特效番剧字幕，缺失时再调用中文与动漫字幕源。
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <FieldGroup>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="sub-auto">定时自动搜索并抓取缺失字幕</FieldLabel>
-                  <Switch
-                    id="sub-auto"
-                    checked={form.subtitles.auto_download}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        subtitles: { ...form.subtitles, auto_download: checked },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="sub-timing-check">
-                    下载前离线时间轴对比校验（5.1 中置人声 / PGS 并发赛马）
-                  </FieldLabel>
-                  <Switch
-                    id="sub-timing-check"
-                    checked={form.subtitles.timing_validation_enabled ?? true}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        subtitles: {
-                          ...form.subtitles,
-                          timing_validation_enabled: checked,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="sub-timing-shift">
-                    自动纠偏（全局平移 / 帧率缩放 / 剪辑跳变分段对齐）
-                  </FieldLabel>
-                  <Switch
-                    id="sub-timing-shift"
-                    checked={form.subtitles.timing_auto_shift ?? true}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        subtitles: { ...form.subtitles, timing_auto_shift: checked },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <div className="flex flex-col gap-0.5">
-                    <FieldLabel htmlFor="sub-timing-fail-closed">
-                      严格验轴 Fail-Closed（无参考轨或验轴不确定时拒绝落盘）
-                    </FieldLabel>
-                    <FieldDescription>
-                      对齐 finalpi/bazarr：当参考轨提取失败或人声不清晰导致验轴不确定时，拒绝保存未经校验的字幕，且不误拉黑候选。
-                    </FieldDescription>
-                  </div>
-                  <Switch
-                    id="sub-timing-fail-closed"
-                    checked={form.subtitles.timing_fail_closed ?? false}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        subtitles: { ...form.subtitles, timing_fail_closed: checked },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="sub-min-score">自动抓取最低分数阈值</FieldLabel>
-                  <Input
-                    id="sub-min-score"
-                    type="number"
-                    min={0}
-                    max={200}
-                    value={form.subtitles.min_auto_score}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        subtitles: {
-                          ...form.subtitles,
-                          min_auto_score: Number(e.target.value) || 0,
-                        },
-                      })
-                    }
-                  />
-                  <FieldDescription>
-                    仅自动下载评分达到或超过此分数的最高分字幕（默认 80 分；后台每 30 分钟自动巡检，也可在媒体库一键触发）。
-                  </FieldDescription>
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="sub-skip-embedded">
-                    检测到内封中字时跳过外挂下载
-                  </FieldLabel>
-                  <Switch
-                    id="sub-skip-embedded"
-                    checked={form.subtitles.skip_if_embedded_chinese}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        subtitles: {
-                          ...form.subtitles,
-                          skip_if_embedded_chinese: checked,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-                <Field orientation="horizontal">
-                  <FieldLabel htmlFor="sub-opencc">
-                    繁中字幕自动转简中（OpenCC，特别适合 R3Sub 港台官中）
-                  </FieldLabel>
-                  <Switch
-                    id="sub-opencc"
-                    checked={form.subtitles.convert_trad_to_simp ?? true}
-                    onCheckedChange={(checked) =>
-                      setForm({
-                        ...form,
-                        subtitles: {
-                          ...form.subtitles,
-                          convert_trad_to_simp: checked,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="sub-opensub">
-                    OpenSubtitles REST v1 API Key（自动排除 AI/机翻字幕）
-                  </FieldLabel>
-                  <Input
-                    id="sub-opensub"
-                    type="password"
-                    placeholder="在 opensubtitles.com 免费申请 API Key"
-                    value={form.subtitles.opensubtitles_api_key}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        subtitles: {
-                          ...form.subtitles,
-                          opensubtitles_api_key: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="sub-subdl">SubDL API Key</FieldLabel>
-                  <Input
-                    id="sub-subdl"
-                    type="password"
-                    value={form.subtitles.subdl_api_key}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        subtitles: { ...form.subtitles, subdl_api_key: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="sub-assrt">伪射手（Assrt）API Token</FieldLabel>
-                  <Input
-                    id="sub-assrt"
-                    type="password"
-                    placeholder="填写后启用伪射手（含番剧整季 pack_season 与 5次/分钟限流保护）"
-                    value={form.subtitles.assrt_token ?? ""}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        subtitles: { ...form.subtitles, assrt_token: e.target.value },
-                      })
-                    }
-                  />
-                  <FieldDescription>
-                    SubHD、字幕库（Zimuku）、R3Sub、TsukiHime、迅雷、AnimeTosho、SubtitleCat（仅人工）均已内置免 Key 开箱即用。
-                  </FieldDescription>
-                </Field>
-
-                {/* Built-in Chinese & Community Provider Toggles */}
-                <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    内置免 Key 字幕源与本地同片复用开关
-                  </span>
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <Field orientation="horizontal">
-                      <FieldLabel htmlFor="sub-src-subhd">SubHD（多镜像 + 嵌套解压）</FieldLabel>
-                      <Switch
-                        id="sub-src-subhd"
-                        checked={form.subtitles.subhd_enabled ?? true}
-                        onCheckedChange={(checked) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, subhd_enabled: checked },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field orientation="horizontal">
-                      <FieldLabel htmlFor="sub-src-zimuku">字幕库（Zimuku）</FieldLabel>
-                      <Switch
-                        id="sub-src-zimuku"
-                        checked={form.subtitles.zimuku_enabled ?? true}
-                        onCheckedChange={(checked) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, zimuku_enabled: checked },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field orientation="horizontal">
-                      <FieldLabel htmlFor="sub-src-subcat">SubtitleCat（仅人工上传）</FieldLabel>
-                      <Switch
-                        id="sub-src-subcat"
-                        checked={form.subtitles.subtitlecat_enabled ?? true}
-                        onCheckedChange={(checked) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, subtitlecat_enabled: checked },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field orientation="horizontal">
-                      <FieldLabel htmlFor="sub-src-sibling">LocalSibling（同片长本地复用）</FieldLabel>
-                      <Switch
-                        id="sub-src-sibling"
-                        checked={form.subtitles.local_sibling_enabled ?? true}
-                        onCheckedChange={(checked) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, local_sibling_enabled: checked },
-                          })
-                        }
-                      />
-                    </Field>
-                  </div>
-                </div>
-
-                {/* Per-site Proxy & R3Sub Auth */}
-                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
-                  <div className="flex flex-col gap-0.5">
-                    <span className="text-sm font-medium text-foreground">
-                      站点级代理回落与 R3Sub 登录（直连优先）
-                    </span>
-                    <span className="text-xs text-muted-foreground">
-                      平时全部直连，仅当目标站点返回 HTTP 403/429 风控或 Cloudflare 质询时才切换对应站点代理。
-                    </span>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <Field>
-                      <FieldLabel htmlFor="sub-subhd-proxy">SubHD 备用代理 URL</FieldLabel>
-                      <Input
-                        id="sub-subhd-proxy"
-                        placeholder="http://127.0.0.1:7890"
-                        value={form.subtitles.subhd_proxy_url ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, subhd_proxy_url: e.target.value },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="sub-r3sub-proxy">R3Sub 备用代理 URL</FieldLabel>
-                      <Input
-                        id="sub-r3sub-proxy"
-                        placeholder="http://127.0.0.1:7890"
-                        value={form.subtitles.r3sub_proxy_url ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, r3sub_proxy_url: e.target.value },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="sub-r3sub-user">R3Sub 论坛账号（选填）</FieldLabel>
-                      <Input
-                        id="sub-r3sub-user"
-                        placeholder="登录邮箱（获取 R3_Vid Cookie）"
-                        value={form.subtitles.r3sub_username ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, r3sub_username: e.target.value },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="sub-r3sub-pass">R3Sub 论坛密码（选填）</FieldLabel>
-                      <Input
-                        id="sub-r3sub-pass"
-                        type="password"
-                        value={form.subtitles.r3sub_password ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: { ...form.subtitles, r3sub_password: e.target.value },
-                          })
-                        }
-                      />
-                    </Field>
-                  </div>
-                </div>
-
-                {/* SubHD WeChat Session & Cookie Management */}
-                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-sm font-medium text-foreground">
-                        SubHD 微信验证会话复用与通知
-                      </span>
-                      <span className="text-xs text-muted-foreground">
-                        仅向 SubHD 域名发送 subhd.me.cookies.txt，遇到 6 位微信验证码时可限频通知并引导人工完成验证。
-                      </span>
-                    </div>
-                    <Badge
-                      variant={
-                        subhdStatusQuery.data?.has_cookie_file ? "secondary" : "outline"
-                      }
-                    >
-                      {subhdStatusQuery.data?.has_cookie_file
-                        ? "已加载 Cookie 会话"
-                        : "未导入 Cookie"}
-                    </Badge>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Input
-                      className="min-w-0 flex-1 text-xs"
-                      type="password"
-                      placeholder="粘贴浏览器已过微信验证的 SubHD Cookie（如 PHPSESSID=...; ...）"
-                      value={subhdCookieInput}
-                      onChange={(e) => setSubhdCookieInput(e.target.value)}
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      disabled={
-                        !subhdCookieInput.trim() || saveSubhdCookiesMutation.isPending
-                      }
-                      onClick={() => saveSubhdCookiesMutation.mutate(subhdCookieInput)}
-                    >
-                      <Save data-icon="inline-start" />
-                      {saveSubhdCookiesMutation.isPending ? "写入中..." : "写入会话 Cookie"}
-                    </Button>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <Field>
-                      <FieldLabel htmlFor="sub-subhd-verify-url">
-                        wechat2tg 验证辅助链接（选填）
-                      </FieldLabel>
-                      <Input
-                        id="sub-subhd-verify-url"
-                        placeholder="https://your-wechat2tg/verify"
-                        value={form.subtitles.subhd_wechat2tg_verify_url ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: {
-                              ...form.subtitles,
-                              subhd_wechat2tg_verify_url: e.target.value,
-                            },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="sub-subhd-cookie-dir">
-                        Cookie 存储目录（留空默认 cache/subhd）
-                      </FieldLabel>
-                      <Input
-                        id="sub-subhd-cookie-dir"
-                        placeholder="留空使用 data/cache/subhd"
-                        value={form.subtitles.subhd_cookie_dir ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: {
-                              ...form.subtitles,
-                              subhd_cookie_dir: e.target.value,
-                            },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="sub-subhd-notice-url">
-                        微信验证通知 Webhook（5 分钟限频）
-                      </FieldLabel>
-                      <Input
-                        id="sub-subhd-notice-url"
-                        placeholder="https://notify.example.com/hook"
-                        value={form.subtitles.subhd_notice_url ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: {
-                              ...form.subtitles,
-                              subhd_notice_url: e.target.value,
-                            },
-                          })
-                        }
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="sub-subhd-notice-key">通知密钥（Bearer）</FieldLabel>
-                      <Input
-                        id="sub-subhd-notice-key"
-                        type="password"
-                        value={form.subtitles.subhd_notice_key ?? ""}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            subtitles: {
-                              ...form.subtitles,
-                              subhd_notice_key: e.target.value,
-                            },
-                          })
-                        }
-                      />
-                    </Field>
-                  </div>
-                </div>
-              </FieldGroup>
-            </CardContent>
-          </Card>
-          )}
-
+        {/* 4. 字幕与翻译：LLM 多模型 + ASS 预览 + 字幕源 */}
+        <TabsContent value="subtitles" className="mt-0 flex flex-col gap-4">
           <Card>
             <CardHeader>
               <CardTitle>LLM 上下文双语 ASS 翻译</CardTitle>
@@ -2827,26 +2612,26 @@ export function SettingsPage() {
               assPreviewBg === "bright"
                 ? {
                     background:
-                      "linear-gradient(160deg, #dbeafe 0%, #f1f5f9 55%, #e2e8f0 100%)",
+                      "linear-gradient(160deg, oklch(0.91 0.03 245) 0%, oklch(0.96 0.008 245) 55%, oklch(0.92 0.012 245) 100%)",
                   }
                 : assPreviewBg === "split"
                   ? {
                       background:
-                        "linear-gradient(90deg, #0f172a 0%, #1e293b 50%, #e2e8f0 50%, #f8fafc 100%)",
+                        "linear-gradient(90deg, oklch(0.18 0.02 255) 0%, oklch(0.25 0.025 255) 50%, oklch(0.92 0.012 245) 50%, oklch(0.97 0.005 245) 100%)",
                     }
                   : {
                       background:
-                        "radial-gradient(circle at 30% 25%, #1e293b 0%, #0f172a 55%, #020617 100%)",
+                        "radial-gradient(circle at 30% 25%, oklch(0.26 0.03 255) 0%, oklch(0.18 0.02 255) 55%, oklch(0.12 0.015 255) 100%)",
                     }
 
             return (
-              <Card className={cn(showAdvanced && "md:col-span-2")}>
+              <Card>
                 <CardHeader>
                   <BentoCardHeader
                     icon={Palette}
                     iconTone="bg-chart-6/15 text-chart-6"
                     title="ASS 双语字幕样式与实时预览"
-                    description="实时调整译文（Target）、原文（Original）与顶部文化注释（Note）的字体、字号、颜色、粗体、描边、阴影与边距（1920×1080 PlayRes）。"
+                    description="一键切换预设风格并实时预览画面效果，播放时按屏幕比例自动适配 4K / 1080p。"
                     action={
                       <div className="flex flex-wrap items-center gap-1.5">
                         {ASS_PRESETS.map((preset) => (
@@ -2871,13 +2656,23 @@ export function SettingsPage() {
                           <RotateCcw data-icon="inline-start" />
                           默认
                         </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={showAssFineTune || showAdvanced ? "secondary" : "outline"}
+                          className="h-7 px-2.5 text-xs"
+                          onClick={() => setShowAssFineTune((v) => !v)}
+                        >
+                          <SlidersHorizontal data-icon="inline-start" />
+                          {showAssFineTune || showAdvanced ? "收起细项" : "微调字体与颜色"}
+                        </Button>
                       </div>
                     }
                   />
                 </CardHeader>
-                <CardContent className="grid gap-5 lg:grid-cols-12">
+                <CardContent className={cn("grid gap-5", (showAssFineTune || showAdvanced) && "lg:grid-cols-12")}>
                   {/* Left: 16:9 Live Preview Canvas + Sample Line Inputs */}
-                  <div className="flex flex-col gap-3 lg:col-span-7">
+                  <div className={cn("flex flex-col gap-3", (showAssFineTune || showAdvanced) && "lg:col-span-7")}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-medium text-muted-foreground">
                         16:9 实时画面模拟（切换亮/暗背景检查描边可读性）
@@ -2970,6 +2765,7 @@ export function SettingsPage() {
                       </div>
                     </div>
 
+                    {(showAssFineTune || showAdvanced) && (
                     <div className="grid gap-2 sm:grid-cols-3">
                       <Input
                         className="h-8 text-xs"
@@ -2990,9 +2786,11 @@ export function SettingsPage() {
                         onChange={(e) => setAssSampleNote(e.target.value)}
                       />
                     </div>
+                    )}
                   </div>
 
-                  {/* Right: Track Selector + Full 23-field Controls */}
+                  {/* Right: Track Selector + Full 23-field Controls (folded by default) */}
+                  {(showAssFineTune || showAdvanced) && (
                   <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5 lg:col-span-5">
                     <div className="grid grid-cols-3 gap-1.5">
                       {(
@@ -3471,349 +3269,762 @@ export function SettingsPage() {
                       </div>
                     )}
                   </div>
+                  )}
                 </CardContent>
               </Card>
             )
           })()}
+
+          {!showAdvanced && (
+            <Card>
+              <CardHeader>
+                <BentoCardHeader
+                  icon={ShieldCheck}
+                  iconTone="bg-success/15 text-success"
+                  title="在线字幕源（免配置开箱即用）"
+                  description="已内置启用 SubHD、字幕库、R3Sub、TsukiHime、Kitsunekko、AnimeTosho、迅雷与离线时间轴验轴纠偏。"
+                  action={
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={showSubApiKeys ? "secondary" : "outline"}
+                      onClick={() => setShowSubApiKeys((v) => !v)}
+                    >
+                      <Plus data-icon="inline-start" />
+                      {showSubApiKeys ? "收起扩展 Key" : "填写可选平台 API Key"}
+                    </Button>
+                  }
+                />
+              </CardHeader>
+              {(showSubApiKeys ||
+                Boolean(form.subtitles.opensubtitles_api_key?.trim()) ||
+                Boolean(form.subtitles.subdl_api_key?.trim()) ||
+                Boolean(form.subtitles.assrt_token?.trim())) && (
+                <CardContent>
+                  <div className="grid gap-4 md:grid-cols-3">
+                    <Field>
+                      <FieldLabel htmlFor="sub-opensub-quick">OpenSubtitles API Key（选填）</FieldLabel>
+                      <Input
+                        id="sub-opensub-quick"
+                        type="password"
+                        placeholder="opensubtitles.com 免费申请"
+                        value={form.subtitles.opensubtitles_api_key}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              opensubtitles_api_key: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-subdl-quick">SubDL API Key（选填）</FieldLabel>
+                      <Input
+                        id="sub-subdl-quick"
+                        type="password"
+                        placeholder="subdl.com 免费申请"
+                        value={form.subtitles.subdl_api_key}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, subdl_api_key: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-assrt-quick">伪射手 Assrt Token（选填）</FieldLabel>
+                      <Input
+                        id="sub-assrt-quick"
+                        type="password"
+                        placeholder="assrt.net 密钥"
+                        value={form.subtitles.assrt_token ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, assrt_token: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </CardContent>
+              )}
+            </Card>
+          )}
+          {showAdvanced && (
+          <Card>
+            <CardHeader>
+              <CardTitle>内置字幕源（替代 Bazarr）</CardTitle>
+              <CardDescription>
+                优先检测内封中字避免覆盖特效番剧字幕，缺失时再调用中文与动漫字幕源。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-auto">定时自动搜索并抓取缺失字幕</FieldLabel>
+                  <Switch
+                    id="sub-auto"
+                    checked={form.subtitles.auto_download}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, auto_download: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-timing-check">
+                    下载前离线时间轴对比校验（5.1 中置人声 / PGS 并发赛马）
+                  </FieldLabel>
+                  <Switch
+                    id="sub-timing-check"
+                    checked={form.subtitles.timing_validation_enabled ?? true}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          timing_validation_enabled: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-timing-shift">
+                    自动纠偏（全局平移 / 帧率缩放 / 剪辑跳变分段对齐）
+                  </FieldLabel>
+                  <Switch
+                    id="sub-timing-shift"
+                    checked={form.subtitles.timing_auto_shift ?? true}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, timing_auto_shift: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <div className="flex flex-col gap-0.5">
+                    <FieldLabel htmlFor="sub-timing-fail-closed">
+                      严格验轴 Fail-Closed（无参考轨或验轴不确定时拒绝落盘）
+                    </FieldLabel>
+                    <FieldDescription>
+                      对齐 finalpi/bazarr：当参考轨提取失败或人声不清晰导致验轴不确定时，拒绝保存未经校验的字幕，且不误拉黑候选。
+                    </FieldDescription>
+                  </div>
+                  <Switch
+                    id="sub-timing-fail-closed"
+                    checked={form.subtitles.timing_fail_closed ?? false}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, timing_fail_closed: checked },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-min-score">自动抓取最低分数阈值</FieldLabel>
+                  <Input
+                    id="sub-min-score"
+                    type="number"
+                    min={0}
+                    max={200}
+                    value={form.subtitles.min_auto_score}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          min_auto_score: Number(e.target.value) || 0,
+                        },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    仅自动下载评分达到或超过此分数的最高分字幕（默认 80 分；后台每 30 分钟自动巡检，也可在媒体库一键触发）。
+                  </FieldDescription>
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-skip-embedded">
+                    检测到内封中字时跳过外挂下载
+                  </FieldLabel>
+                  <Switch
+                    id="sub-skip-embedded"
+                    checked={form.subtitles.skip_if_embedded_chinese}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          skip_if_embedded_chinese: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sub-opencc">
+                    繁中字幕自动转简中（OpenCC，特别适合 R3Sub 港台官中）
+                  </FieldLabel>
+                  <Switch
+                    id="sub-opencc"
+                    checked={form.subtitles.convert_trad_to_simp ?? true}
+                    onCheckedChange={(checked) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          convert_trad_to_simp: checked,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-opensub">
+                    OpenSubtitles REST v1 API Key（自动排除 AI/机翻字幕）
+                  </FieldLabel>
+                  <Input
+                    id="sub-opensub"
+                    type="password"
+                    placeholder="在 opensubtitles.com 免费申请 API Key"
+                    value={form.subtitles.opensubtitles_api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          opensubtitles_api_key: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-subdl">SubDL API Key</FieldLabel>
+                  <Input
+                    id="sub-subdl"
+                    type="password"
+                    value={form.subtitles.subdl_api_key}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, subdl_api_key: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="sub-assrt">伪射手（Assrt）API Token</FieldLabel>
+                  <Input
+                    id="sub-assrt"
+                    type="password"
+                    placeholder="填写后启用伪射手（含番剧整季 pack_season 与 5次/分钟限流保护）"
+                    value={form.subtitles.assrt_token ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: { ...form.subtitles, assrt_token: e.target.value },
+                      })
+                    }
+                  />
+                  <FieldDescription>
+                    SubHD、字幕库（Zimuku）、R3Sub、TsukiHime、迅雷、AnimeTosho、SubtitleCat（仅人工）均已内置免 Key 开箱即用。
+                  </FieldDescription>
+                </Field>
+
+                {/* Built-in Chinese & Community Provider Toggles */}
+                <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    内置免 Key 字幕源与本地同片复用开关
+                  </span>
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-subhd">SubHD（多镜像 + 嵌套解压）</FieldLabel>
+                      <Switch
+                        id="sub-src-subhd"
+                        checked={form.subtitles.subhd_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, subhd_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-zimuku">字幕库（Zimuku）</FieldLabel>
+                      <Switch
+                        id="sub-src-zimuku"
+                        checked={form.subtitles.zimuku_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, zimuku_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-subcat">SubtitleCat（仅人工上传）</FieldLabel>
+                      <Switch
+                        id="sub-src-subcat"
+                        checked={form.subtitles.subtitlecat_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, subtitlecat_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field orientation="horizontal">
+                      <FieldLabel htmlFor="sub-src-sibling">LocalSibling（同片长本地复用）</FieldLabel>
+                      <Switch
+                        id="sub-src-sibling"
+                        checked={form.subtitles.local_sibling_enabled ?? true}
+                        onCheckedChange={(checked) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, local_sibling_enabled: checked },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </div>
+
+                {/* Per-site Proxy & R3Sub Auth */}
+                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-sm font-medium text-foreground">
+                      站点级代理回落与 R3Sub 登录（直连优先）
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      平时全部直连，仅当目标站点返回 HTTP 403/429 风控或 Cloudflare 质询时才切换对应站点代理。
+                    </span>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-proxy">SubHD 备用代理 URL</FieldLabel>
+                      <Input
+                        id="sub-subhd-proxy"
+                        placeholder="http://127.0.0.1:7890"
+                        value={form.subtitles.subhd_proxy_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, subhd_proxy_url: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-r3sub-proxy">R3Sub 备用代理 URL</FieldLabel>
+                      <Input
+                        id="sub-r3sub-proxy"
+                        placeholder="http://127.0.0.1:7890"
+                        value={form.subtitles.r3sub_proxy_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, r3sub_proxy_url: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-r3sub-user">R3Sub 论坛账号（选填）</FieldLabel>
+                      <Input
+                        id="sub-r3sub-user"
+                        placeholder="登录邮箱（获取 R3_Vid Cookie）"
+                        value={form.subtitles.r3sub_username ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, r3sub_username: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-r3sub-pass">R3Sub 论坛密码（选填）</FieldLabel>
+                      <Input
+                        id="sub-r3sub-pass"
+                        type="password"
+                        value={form.subtitles.r3sub_password ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: { ...form.subtitles, r3sub_password: e.target.value },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </div>
+
+                {/* SubHD WeChat Session & Cookie Management */}
+                <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-sm font-medium text-foreground">
+                        SubHD 微信验证会话复用与通知
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        仅向 SubHD 域名发送 subhd.me.cookies.txt，遇到 6 位微信验证码时可限频通知并引导人工完成验证。
+                      </span>
+                    </div>
+                    <Badge
+                      variant={
+                        subhdStatusQuery.data?.has_cookie_file ? "secondary" : "outline"
+                      }
+                    >
+                      {subhdStatusQuery.data?.has_cookie_file
+                        ? "已加载 Cookie 会话"
+                        : "未导入 Cookie"}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Input
+                      className="min-w-0 flex-1 text-xs"
+                      type="password"
+                      placeholder="粘贴浏览器已过微信验证的 SubHD Cookie（如 PHPSESSID=...; ...）"
+                      value={subhdCookieInput}
+                      onChange={(e) => setSubhdCookieInput(e.target.value)}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={
+                        !subhdCookieInput.trim() || saveSubhdCookiesMutation.isPending
+                      }
+                      onClick={() => saveSubhdCookiesMutation.mutate(subhdCookieInput)}
+                    >
+                      <Save data-icon="inline-start" />
+                      {saveSubhdCookiesMutation.isPending ? "写入中..." : "写入会话 Cookie"}
+                    </Button>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-verify-url">
+                        wechat2tg 验证辅助链接（选填）
+                      </FieldLabel>
+                      <Input
+                        id="sub-subhd-verify-url"
+                        placeholder="https://your-wechat2tg/verify"
+                        value={form.subtitles.subhd_wechat2tg_verify_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_wechat2tg_verify_url: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-cookie-dir">
+                        Cookie 存储目录（留空默认 cache/subhd）
+                      </FieldLabel>
+                      <Input
+                        id="sub-subhd-cookie-dir"
+                        placeholder="留空使用 data/cache/subhd"
+                        value={form.subtitles.subhd_cookie_dir ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_cookie_dir: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-notice-url">
+                        微信验证通知 Webhook（5 分钟限频）
+                      </FieldLabel>
+                      <Input
+                        id="sub-subhd-notice-url"
+                        placeholder="https://notify.example.com/hook"
+                        value={form.subtitles.subhd_notice_url ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_notice_url: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="sub-subhd-notice-key">通知密钥（Bearer）</FieldLabel>
+                      <Input
+                        id="sub-subhd-notice-key"
+                        type="password"
+                        value={form.subtitles.subhd_notice_key ?? ""}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            subtitles: {
+                              ...form.subtitles,
+                              subhd_notice_key: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                </div>
+              </FieldGroup>
+            </CardContent>
+          </Card>
+          )}
+
         </TabsContent>
 
-        <TabsContent value="quality" className="mt-0">
+        {/* 5. 通知推送：Telegram 机器人 + 自定义 Webhook */}
+        <TabsContent value="notifications" className="mt-0 flex flex-col gap-4">
+          {/* Native Telegram Bot Notifications Card */}
           {(() => {
-            const quality = form.quality
-            const updateQuality = (patch: Partial<QualitySettings>) =>
+            const notif: NotificationSettings = {
+              ...DEFAULT_NOTIFICATION_SETTINGS,
+              ...(form.notifications ?? {}),
+            }
+            const updateNotif = (patch: Partial<NotificationSettings>) =>
               setForm({
                 ...form,
-                quality: { ...quality, ...patch },
+                notifications: { ...notif, ...patch },
               })
-
-            const toggleRes = (
-              field: "resolution_priority" | "anime_resolution_priority",
-              resId: string,
-              enabled: boolean
-            ) => {
-              const curr = quality[field]
-              if (enabled) {
-                if (curr.includes(resId)) return
-                updateQuality({ [field]: [...curr, resId] })
-              } else {
-                const next = curr.filter((r) => r !== resId)
-                // Main list must keep at least 1 resolution
-                if (field === "resolution_priority" && next.length === 0) return
-                updateQuality({ [field]: next })
-              }
-            }
-
-            const moveRes = (
-              field: "resolution_priority" | "anime_resolution_priority",
-              resId: string,
-              dir: -1 | 1
-            ) => {
-              const curr = [...quality[field]]
-              const idx = curr.indexOf(resId)
-              if (idx < 0) return
-              const target = idx + dir
-              if (target < 0 || target >= curr.length) return
-              const tmp = curr[idx]
-              curr[idx] = curr[target]
-              curr[target] = tmp
-              updateQuality({ [field]: curr })
-            }
-
-            const animeCustomEnabled = quality.anime_resolution_priority.length > 0
-
-            const renderPriorityEditor = (
-              field: "resolution_priority" | "anime_resolution_priority"
-            ) => {
-              const activeList = quality[field]
-              const ordered = [
-                ...activeList
-                  .map((id) => ALL_RESOLUTIONS.find((r) => r.id === id))
-                  .filter((x): x is (typeof ALL_RESOLUTIONS)[number] => Boolean(x)),
-                ...ALL_RESOLUTIONS.filter((r) => !activeList.includes(r.id)),
-              ]
-
-              return (
-                <div className="flex flex-col gap-2">
-                  {ordered.map((res) => {
-                    const rank = activeList.indexOf(res.id)
-                    const isEnabled = rank >= 0
-                    return (
-                      <div
-                        key={res.id}
-                        className={cn(
-                          "flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors",
-                          isEnabled
-                            ? "border-border/80 bg-background/55"
-                            : "border-border/45 bg-muted/20 opacity-70"
-                        )}
-                      >
-                        <div className="flex min-w-0 items-center gap-3">
-                          <Badge
-                            variant={isEnabled ? "default" : "outline"}
-                            className="w-12 justify-center tabular-nums"
-                          >
-                            {isEnabled ? `#${rank + 1}` : "禁用"}
-                          </Badge>
-                          <div className="flex min-w-0 flex-col">
-                            <span className="text-sm font-medium">{res.label}</span>
-                            <span className="truncate text-xs text-muted-foreground">
-                              {res.hint}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <Button
-                            type="button"
-                            size="icon-sm"
-                            variant="ghost"
-                            disabled={!isEnabled || rank === 0}
-                            aria-label={`提高 ${res.label} 优先级`}
-                            onClick={() => moveRes(field, res.id, -1)}
-                          >
-                            <ArrowUp />
-                          </Button>
-                          <Button
-                            type="button"
-                            size="icon-sm"
-                            variant="ghost"
-                            disabled={!isEnabled || rank === activeList.length - 1}
-                            aria-label={`降低 ${res.label} 优先级`}
-                            onClick={() => moveRes(field, res.id, 1)}
-                          >
-                            <ArrowDown />
-                          </Button>
-                          <Switch
-                            checked={isEnabled}
-                            disabled={
-                              field === "resolution_priority" &&
-                              isEnabled &&
-                              activeList.length <= 1
-                            }
-                            onCheckedChange={(checked) =>
-                              toggleRes(field, res.id, checked)
-                            }
-                          />
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )
-            }
-
             return (
-              <div className={cn("grid gap-5", showAdvanced && "lg:grid-cols-12")}>
-                <Card className={cn(showAdvanced && "lg:col-span-7")}>
-                  <CardHeader>
-                    <BentoCardHeader
-                      icon={Monitor}
-                      iconTone="bg-chart-2/15 text-chart-2"
-                      title="清晰度优先级与自动回落"
-                      description="搜种与自动推种按优先级择优：首选清晰度不存在或死种时，自动顺延到下一档位。"
-                      action={
-                        <Badge variant="secondary" className="tabular-nums">
-                          {formatQualityKpi(quality)}
-                        </Badge>
-                      }
-                    />
-                  </CardHeader>
-                  <CardContent className="flex flex-col gap-5">
-                    <div className="flex flex-col gap-2">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        快捷方案（点击即切换）
-                      </span>
-                      <div
-                        className={cn(
-                          "grid gap-2.5 sm:grid-cols-2",
-                          !showAdvanced && "lg:grid-cols-3"
-                        )}
-                      >
-                        {QUALITY_PRESETS.map((preset) => {
-                          const isSelected =
-                            sameResolutionList(
-                              quality.resolution_priority,
-                              preset.resolution_priority
-                            ) && quality.strict_resolution === preset.strict_resolution
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              onClick={() =>
-                                updateQuality({
-                                  resolution_priority: [...preset.resolution_priority],
-                                  strict_resolution: preset.strict_resolution,
-                                })
-                              }
-                              className={cn(
-                                "flex flex-col gap-1 rounded-xl border p-3 text-left transition-colors",
-                                isSelected
-                                  ? "border-primary/60 bg-primary/10 ring-1 ring-primary/30"
-                                  : "border-border/70 bg-background/45 hover:border-border hover:bg-accent/40"
-                              )}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-sm font-medium">{preset.title}</span>
-                                {preset.badge && (
-                                  <Badge variant="secondary" className="text-[10px]">
-                                    {preset.badge}
-                                  </Badge>
-                                )}
-                              </div>
-                              <span className="text-xs text-muted-foreground">
-                                {preset.description}
-                              </span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    {showAdvanced ? (
-                    <div className="flex flex-col gap-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-muted-foreground">
-                          自定义清晰度顺延顺序（上方优先，没有则依次向下回落）
-                        </span>
-                        <span className="text-xs text-muted-foreground tabular-nums">
-                          已选 {quality.resolution_priority.length} 档
-                        </span>
-                      </div>
-                      {renderPriorityEditor("resolution_priority")}
-                    </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">
-                        已按默认约定启用：同清晰度优先 HDR/DV、最低做种 ≥1（死种自动回落下一档）、允许老片无标分辨率保底。
-                        <button
-                          type="button"
-                          onClick={() => setShowAdvanced(true)}
-                          className="ml-1.5 cursor-pointer text-primary underline-offset-4 hover:underline"
-                        >
-                          自定义排序与日漫单独设置
-                        </button>
-                      </p>
-                    )}
-                  </CardContent>
-                </Card>
-
-                {showAdvanced && (
-                <div className="flex flex-col gap-5 lg:col-span-5">
-                  <Card>
-                    <CardHeader>
-                      <BentoCardHeader
-                        icon={SlidersHorizontal}
-                        iconTone="bg-chart-4/15 text-chart-4"
-                        title="筛选与健康度细则"
-                        description="控制是否拒绝列表外低画质、HDR 偏好与死种自动回落阈值。"
+              <Card>
+                <CardHeader>
+                  <BentoCardHeader
+                    icon={Bell}
+                    iconTone="bg-chart-3/15 text-chart-3"
+                    title="Telegram 机器人通知"
+                    description="原生对接 Telegram Bot API：下载到中文字幕、LLM 翻译完成/失败、SubHD 触发微信验证时即时推送提醒（自动脱敏隐藏 Token）。"
+                    action={
+                      <Switch
+                        id="tg-enabled"
+                        checked={notif.telegram_enabled}
+                        onCheckedChange={(checked) =>
+                          updateNotif({ telegram_enabled: checked })
+                        }
+                        aria-label="启用 Telegram 通知"
                       />
-                    </CardHeader>
-                    <CardContent>
-                      <FieldGroup>
-                        <Field orientation="horizontal">
-                          <div className="flex flex-col gap-0.5">
-                            <FieldLabel htmlFor="q-strict">严格拒绝列表外清晰度</FieldLabel>
-                            <FieldDescription>
-                              开启后只接受左侧启用的清晰度（例如选 4K → 1080p 时自动过滤 720p/480p）
-                            </FieldDescription>
-                          </div>
-                          <Switch
-                            id="q-strict"
-                            checked={quality.strict_resolution}
-                            onCheckedChange={(checked) =>
-                              updateQuality({ strict_resolution: checked })
-                            }
-                          />
-                        </Field>
-
-                        <Field orientation="horizontal">
-                          <div className="flex flex-col gap-0.5">
-                            <FieldLabel htmlFor="q-unknown">允许未标注清晰度的老片保底</FieldLabel>
-                            <FieldDescription>
-                              部分老电影/全季蓝光合集标题未写 1080p，开启后排在已选清晰度之后作为保底
-                            </FieldDescription>
-                          </div>
-                          <Switch
-                            id="q-unknown"
-                            checked={quality.allow_unknown_resolution}
-                            onCheckedChange={(checked) =>
-                              updateQuality({ allow_unknown_resolution: checked })
-                            }
-                          />
-                        </Field>
-
-                        <Field orientation="horizontal">
-                          <div className="flex flex-col gap-0.5">
-                            <FieldLabel htmlFor="q-hdr">同清晰度优先 HDR / 杜比视界</FieldLabel>
-                            <FieldDescription>
-                              同为 4K 时优先挑带 HDR / DV 的片源
-                            </FieldDescription>
-                          </div>
-                          <Switch
-                            id="q-hdr"
-                            checked={quality.prefer_hdr}
-                            onCheckedChange={(checked) =>
-                              updateQuality({ prefer_hdr: checked })
-                            }
-                          />
-                        </Field>
-
-                        <Field>
-                          <FieldLabel htmlFor="q-seeders">最低做种人数</FieldLabel>
-                          <Input
-                            id="q-seeders"
-                            type="number"
-                            min={0}
-                            max={100}
-                            value={quality.min_seeders}
-                            onChange={(e) =>
-                              updateQuality({
-                                min_seeders: Math.max(0, Number(e.target.value) || 0),
-                              })
-                            }
-                          />
-                          <FieldDescription>
-                            默认 1：若 4K 种源做种数为 0（死种），自动跳过并回落至健康的 1080p
-                          </FieldDescription>
-                        </Field>
-                      </FieldGroup>
-                    </CardContent>
-                  </Card>
-
-                  <Card>
-                    <CardHeader>
-                      <BentoCardHeader
-                        icon={Sparkles}
-                        iconTone="bg-chart-6/15 text-chart-6"
-                        title="日漫独立清晰度（可选）"
-                        description="大多数番剧原生为 1080p，可单独设置日漫优先级而不影响电影/剧集。"
+                    }
+                  />
+                </CardHeader>
+                <CardContent className="flex flex-col gap-4">
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="tg-token">Bot Token</FieldLabel>
+                      <Input
+                        id="tg-token"
+                        type="password"
+                        placeholder="从 @BotFather 获取的 123456:ABC-DEF..."
+                        value={notif.telegram_bot_token}
+                        onChange={(e) =>
+                          updateNotif({ telegram_bot_token: e.target.value })
+                        }
                       />
-                    </CardHeader>
-                    <CardContent className="flex flex-col gap-4">
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="tg-chat-id">Chat ID</FieldLabel>
+                      <Input
+                        id="tg-chat-id"
+                        placeholder="个人 ID（如 123456789）或群组 ID（如 -100...）"
+                        value={notif.telegram_chat_id}
+                        onChange={(e) =>
+                          updateNotif({ telegram_chat_id: e.target.value })
+                        }
+                      />
+                    </Field>
+                  </div>
+
+                  <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3.5">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      推送事件开关
+                    </span>
+                    <div className="grid gap-3 sm:grid-cols-3">
                       <Field orientation="horizontal">
-                        <div className="flex flex-col gap-0.5">
-                          <FieldLabel htmlFor="q-anime-override">为日漫单独设置清晰度</FieldLabel>
-                          <FieldDescription>
-                            关闭时跟随左侧通用清晰度（{formatQualityKpi(quality)}）
-                          </FieldDescription>
-                        </div>
+                        <FieldLabel htmlFor="tg-ev-sub">字幕下载成功</FieldLabel>
                         <Switch
-                          id="q-anime-override"
-                          checked={animeCustomEnabled}
+                          id="tg-ev-sub"
+                          checked={notif.notify_on_subtitle_download}
                           onCheckedChange={(checked) =>
-                            updateQuality({
-                              anime_resolution_priority: checked ? ["1080p", "2160p"] : [],
-                            })
+                            updateNotif({ notify_on_subtitle_download: checked })
                           }
                         />
                       </Field>
+                      <Field orientation="horizontal">
+                        <FieldLabel htmlFor="tg-ev-llm">LLM 翻译完成/失败</FieldLabel>
+                        <Switch
+                          id="tg-ev-llm"
+                          checked={notif.notify_on_llm_translate}
+                          onCheckedChange={(checked) =>
+                            updateNotif({ notify_on_llm_translate: checked })
+                          }
+                        />
+                      </Field>
+                      <Field orientation="horizontal">
+                        <FieldLabel htmlFor="tg-ev-subhd">SubHD 微信验证</FieldLabel>
+                        <Switch
+                          id="tg-ev-subhd"
+                          checked={notif.notify_on_subhd_verify}
+                          onCheckedChange={(checked) =>
+                            updateNotif({ notify_on_subhd_verify: checked })
+                          }
+                        />
+                      </Field>
+                    </div>
+                  </div>
 
-                      {animeCustomEnabled && renderPriorityEditor("anime_resolution_priority")}
-                    </CardContent>
-                  </Card>
-                </div>
-                )}
-              </div>
+                  {(showAdvanced ||
+                    (notif.telegram_api_base &&
+                      notif.telegram_api_base !== "https://api.telegram.org") ||
+                    Boolean(notif.telegram_proxy_url?.trim())) ? (
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <Field>
+                      <FieldLabel htmlFor="tg-api-base">
+                        Bot API 地址（支持自建反代，默认官方）
+                      </FieldLabel>
+                      <Input
+                        id="tg-api-base"
+                        placeholder="https://api.telegram.org"
+                        value={notif.telegram_api_base}
+                        onChange={(e) =>
+                          updateNotif({ telegram_api_base: e.target.value })
+                        }
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="tg-proxy">
+                        Telegram 专用代理 URL（选填）
+                      </FieldLabel>
+                      <Input
+                        id="tg-proxy"
+                        placeholder="如 http://127.0.0.1:7890（直连或已反代可留空）"
+                        value={notif.telegram_proxy_url}
+                        onChange={(e) =>
+                          updateNotif({ telegram_proxy_url: e.target.value })
+                        }
+                      />
+                    </Field>
+                  </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      默认直连官方接口（api.telegram.org）。如需配置国内自建反代或本地 HTTP/SOCKS 代理，
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvanced(true)}
+                        className="ml-1 cursor-pointer text-primary underline-offset-4 hover:underline"
+                      >
+                        展开网络与代理选项
+                      </button>
+                    </p>
+                  )}
+                </CardContent>
+                <CardFooter className="flex flex-wrap items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={testMutation.isPending}
+                    onClick={() => testMutation.mutate("telegram")}
+                  >
+                    <Send data-icon="inline-start" />
+                    发送测试消息
+                  </Button>
+                  <span className="text-xs text-muted-foreground">
+                    测试按钮直接使用当前输入框中的 Token / Chat ID / 代理，验证通过后记得点右上角「保存全部设置」。
+                  </span>
+                </CardFooter>
+              </Card>
             )
           })()}
+
+          {showAdvanced && (
+            <Card>
+              <CardHeader>
+                <BentoCardHeader
+                  icon={SlidersHorizontal}
+                  iconTone="bg-chart-4/15 text-chart-4"
+                  title="自定义 Webhook 通知（高级可选）"
+                  description="如需接入企业微信、飞书、Bark、Apprise 或自建中继服务，可在此统一填写通知回调地址。"
+                />
+              </CardHeader>
+              <CardContent className="grid gap-4 md:grid-cols-3">
+                <Field>
+                  <FieldLabel htmlFor="notif-llm-hook">LLM 翻译完成 / 失败 Webhook</FieldLabel>
+                  <Input
+                    id="notif-llm-hook"
+                    placeholder="https://notify.example.com/llm"
+                    value={form.subtitles.llm_notify_webhook_url ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          llm_notify_webhook_url: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="notif-subhd-hook">SubHD 微信验证提醒 Webhook</FieldLabel>
+                  <Input
+                    id="notif-subhd-hook"
+                    placeholder="https://notify.example.com/subhd"
+                    value={form.subtitles.subhd_notice_url ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          subhd_notice_url: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="notif-subhd-key">Webhook Bearer 密钥（选填）</FieldLabel>
+                  <Input
+                    id="notif-subhd-key"
+                    type="password"
+                    value={form.subtitles.subhd_notice_key ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subtitles: {
+                          ...form.subtitles,
+                          subhd_notice_key: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </Field>
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
       </Tabs>
     </div>
