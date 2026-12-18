@@ -651,6 +651,53 @@ impl Database {
         Ok(rows)
     }
 
+    pub async fn get_unmatched_by_id(&self, id: i64) -> AppResult<Option<UnmatchedFile>> {
+        let row = sqlx::query_as::<_, UnmatchedFile>(
+            "SELECT * FROM unmatched_files WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn update_unmatched_suggestion(
+        &self,
+        id: i64,
+        suggested_media_id: Option<i64>,
+        suggested_season: Option<i64>,
+        suggested_episode: Option<i64>,
+        reason: &str,
+    ) -> AppResult<UnmatchedFile> {
+        sqlx::query(
+            "UPDATE unmatched_files
+             SET suggested_media_id = COALESCE(?, suggested_media_id),
+                 suggested_season = ?,
+                 suggested_episode = ?,
+                 reason = ?
+             WHERE id = ?",
+        )
+        .bind(suggested_media_id)
+        .bind(suggested_season)
+        .bind(suggested_episode)
+        .bind(reason)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_unmatched_by_id(id)
+            .await?
+            .ok_or_else(|| crate::error::AppError::NotFound(format!("待确认记录 #{id} 不存在")))
+    }
+
+    pub async fn mark_unmatched_resolved(&self, id: i64) -> AppResult<()> {
+        sqlx::query("UPDATE unmatched_files SET resolved = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Unified Activity / Task Jobs
     // -----------------------------------------------------------------------

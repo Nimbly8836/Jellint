@@ -1131,6 +1131,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/llm/usage", get(get_llm_usage).delete(clear_llm_usage))
         .route("/unmatched", get(list_unmatched))
+        .route("/unmatched/ai-suggest-all", post(ai_suggest_all_unmatched))
+        .route("/unmatched/{id}/ai-suggest", post(ai_suggest_unmatched))
+        .route("/unmatched/{id}/resolve", post(resolve_unmatched))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -6555,6 +6558,358 @@ async fn grab_release(
 #[utoipa::path(get, path = "/api/unmatched", responses((status = 200, body = [UnmatchedFile])))]
 async fn list_unmatched(State(state): State<AppState>) -> AppResult<Json<Vec<UnmatchedFile>>> {
     Ok(Json(state.db.list_unmatched().await?))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct UnmatchedAiSuggestResult {
+    item: UnmatchedFile,
+    action: String,
+    confidence: f64,
+    used_llm: bool,
+    destination_preview: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct ResolveUnmatchedInput {
+    /// "organize" (hardlink/copy into library) or "ignore" (dismiss without touching torrent file)
+    action: String,
+    media_id: Option<i64>,
+    season: Option<i64>,
+    episode: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct ResolveUnmatchedResponse {
+    ok: bool,
+    action: String,
+    destination: Option<String>,
+    link_mode: Option<String>,
+    message: String,
+}
+
+fn build_unmatched_destination(
+    settings: &AppSettings,
+    media: &MediaItem,
+    season: Option<i64>,
+    episode: Option<i64>,
+    source_path: &std::path::Path,
+) -> PathBuf {
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mkv");
+    let default_dest = build_destination_path(&settings.organizer, media, season, episode, ext);
+    if media.media_type != "tv" {
+        return default_dest;
+    }
+    if let Some(raw_lp) = media.library_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        let local_root = PathBuf::from(map_jellyfin_path_to_local(
+            raw_lp,
+            &settings.jellyfin.path_prefix,
+            &settings.jellyfin.local_path_prefix,
+        ));
+        if local_root.is_dir() {
+            let season_dir = default_dest
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("Season{:02}", season.unwrap_or(0))));
+            if let Some(file_name) = default_dest.file_name() {
+                return local_root.join(season_dir).join(file_name);
+            }
+        }
+    }
+    default_dest
+}
+
+async fn run_ai_suggest_for_unmatched(
+    state: &AppState,
+    settings: &AppSettings,
+    item: &UnmatchedFile,
+    tmdb_cache: &mut HashMap<
+        i64,
+        (
+            Vec<crate::providers::tmdb::TmdbEpisodeSummary>,
+            Vec<(i64, String, i64)>,
+        ),
+    >,
+) -> AppResult<UnmatchedAiSuggestResult> {
+    let all_media = state.db.list_media().await?;
+    let media = if let Some(mid) = item.suggested_media_id {
+        all_media.iter().find(|m| m.id == mid).cloned()
+    } else {
+        let lower_path = item.source_path.to_lowercase();
+        all_media
+            .iter()
+            .find(|m| {
+                let t = m.title.to_lowercase();
+                let o = m.original_title.as_deref().unwrap_or("").to_lowercase();
+                (t.chars().count() >= 2 && lower_path.contains(&t))
+                    || (o.chars().count() >= 2 && lower_path.contains(&o))
+            })
+            .cloned()
+    };
+
+    let Some(media) = media else {
+        return Err(AppError::BadRequest(
+            "该文件尚未关联媒体库作品，请先在下拉框中选择对应作品后再尝试 LLM 识别".into(),
+        ));
+    };
+
+    if !tmdb_cache.contains_key(&media.tmdb_id)
+        && media.tmdb_id > 0
+        && !settings.tmdb.api_key.trim().is_empty()
+    {
+        let tmdb = TmdbClient::new(state.http.clone(), settings.tmdb.clone());
+        let specials = tmdb
+            .fetch_season_episodes(media.tmdb_id, 0, None)
+            .await
+            .unwrap_or_default();
+        let reg_seasons = tmdb
+            .detail("tv", media.tmdb_id)
+            .await
+            .map(|d| {
+                d.seasons
+                    .into_iter()
+                    .filter(|s| s.season_number > 0)
+                    .map(|s| (s.season_number, s.name, s.episode_count))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        tmdb_cache.insert(media.tmdb_id, (specials, reg_seasons));
+    }
+    let (specials, reg_seasons) = tmdb_cache
+        .get(&media.tmdb_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let src_path = PathBuf::from(&item.source_path);
+    let src_for_scan = src_path.clone();
+    let sibling_files = tokio::task::spawn_blocking(move || {
+        let mut names = Vec::new();
+        if let Some(parent) = src_for_scan.parent() {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for entry in rd.flatten() {
+                    if let Some(n) = entry.file_name().to_str() {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        names
+    })
+    .await
+    .unwrap_or_default();
+
+    let reviewer = LlmReviewer::new(state.http.clone(), settings.subtitles.clone())
+        .with_db(state.db.clone());
+    let suggestion = reviewer
+        .resolve_unmatched_episode(
+            &media,
+            &item.source_path,
+            item.file_size,
+            &sibling_files,
+            &specials,
+            &reg_seasons,
+        )
+        .await?;
+
+    let prefix = if suggestion.used_llm {
+        format!("AI 识别（{:.0}%）：", suggestion.confidence * 100.0)
+    } else if suggestion.confidence > 0.0 {
+        format!("TMDB 自动匹配（{:.0}%）：", suggestion.confidence * 100.0)
+    } else {
+        String::new()
+    };
+    let stored_reason = format!("{prefix}{}", suggestion.reason.trim());
+
+    let updated = state
+        .db
+        .update_unmatched_suggestion(
+            item.id,
+            Some(media.id),
+            suggestion.season,
+            suggestion.episode,
+            &stored_reason,
+        )
+        .await?;
+
+    let destination_preview = if suggestion.action == "match"
+        && (media.media_type == "movie"
+            || (suggestion.season.is_some() && suggestion.episode.is_some_and(|e| e > 0)))
+    {
+        Some(
+            build_unmatched_destination(
+                settings,
+                &media,
+                suggestion.season,
+                suggestion.episode,
+                &src_path,
+            )
+            .to_string_lossy()
+            .into_owned(),
+        )
+    } else {
+        None
+    };
+
+    Ok(UnmatchedAiSuggestResult {
+        item: updated,
+        action: suggestion.action,
+        confidence: suggestion.confidence,
+        used_llm: suggestion.used_llm,
+        destination_preview,
+    })
+}
+
+async fn ai_suggest_unmatched(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<UnmatchedAiSuggestResult>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let item = state
+        .db
+        .get_unmatched_by_id(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("待确认记录 #{id} 不存在")))?;
+    let mut cache = HashMap::new();
+    let res = run_ai_suggest_for_unmatched(&state, &settings, &item, &mut cache).await?;
+    Ok(Json(res))
+}
+
+async fn ai_suggest_all_unmatched(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<UnmatchedAiSuggestResult>>> {
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let items = state.db.list_unmatched().await?;
+    let mut cache = HashMap::new();
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        match run_ai_suggest_for_unmatched(&state, &settings, &item, &mut cache).await {
+            Ok(r) => results.push(r),
+            Err(e) => {
+                results.push(UnmatchedAiSuggestResult {
+                    item,
+                    action: "unknown".to_string(),
+                    confidence: 0.0,
+                    used_llm: false,
+                    destination_preview: None,
+                });
+                tracing::warn!(error = %e, "ai_suggest_all_unmatched item failed");
+            }
+        }
+    }
+    Ok(Json(results))
+}
+
+async fn resolve_unmatched(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<ResolveUnmatchedInput>,
+) -> AppResult<Json<ResolveUnmatchedResponse>> {
+    let item = state
+        .db
+        .get_unmatched_by_id(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("待确认记录 #{id} 不存在")))?;
+
+    let action = input.action.trim().to_ascii_lowercase();
+    if action == "ignore" {
+        state.db.mark_unmatched_resolved(id).await?;
+        if let Ok(mut guard) = state.disk_stats_cache.lock() {
+            *guard = None;
+        }
+        return Ok(Json(ResolveUnmatchedResponse {
+            ok: true,
+            action: "ignore".to_string(),
+            destination: None,
+            link_mode: None,
+            message: "已忽略并移出待确认队列（未删除原始做种文件）".to_string(),
+        }));
+    }
+
+    if action != "organize" {
+        return Err(AppError::BadRequest(format!("不支持的操作类型：{action}")));
+    }
+
+    let settings = state.db.get_app_settings(&state.config).await?;
+    let media_id = input
+        .media_id
+        .or(item.suggested_media_id)
+        .ok_or_else(|| AppError::BadRequest("请先选择归属的媒体库作品".into()))?;
+    let media = state
+        .db
+        .get_media(media_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("媒体 #{media_id} 不存在")))?;
+
+    let season = if media.media_type == "tv" {
+        let s = input.season.or(item.suggested_season).unwrap_or(0);
+        if s < 0 {
+            return Err(AppError::BadRequest("季号不能为负数（特别篇请填 0）".into()));
+        }
+        Some(s)
+    } else {
+        None
+    };
+    let episode = if media.media_type == "tv" {
+        let e = input
+            .episode
+            .or(item.suggested_episode)
+            .ok_or_else(|| AppError::BadRequest("请填写集号（例如特别篇 S00E01 填 1）".into()))?;
+        if e <= 0 {
+            return Err(AppError::BadRequest("集号必须大于 0".into()));
+        }
+        Some(e)
+    } else {
+        None
+    };
+
+    let src = PathBuf::from(&item.source_path);
+    if !src.exists() {
+        return Err(AppError::NotFound(format!(
+            "源文件已不存在：{}（如已手动移走可直接点「忽略」）",
+            item.source_path
+        )));
+    }
+
+    let dest = build_unmatched_destination(&settings, &media, season, episode, &src);
+    let src_c = src.clone();
+    let dest_c = dest.clone();
+    let prefer_hardlink = settings.organizer.prefer_hardlink;
+    let mode = tokio::task::spawn_blocking(move || {
+        crate::engine::organizer::place_media_file(&src_c, &dest_c, prefer_hardlink)
+    })
+        .await
+        .map_err(|e| AppError::Internal(format!("硬链入库线程异常: {e}")))??;
+
+    state.db.mark_unmatched_resolved(id).await?;
+    if let Ok(mut guard) = state.disk_stats_cache.lock() {
+        *guard = None;
+    }
+
+    // Trigger background Jellyfin scan so the new Special/Episode shows up automatically
+    if !settings.jellyfin.url.trim().is_empty() && !settings.jellyfin.api_key.trim().is_empty() {
+        let jf = JellyfinClient::new(state.http.clone(), settings.jellyfin.clone());
+        let jf_item_id = media.jellyfin_item_id.clone();
+        tokio::spawn(async move {
+            let _ = jf.refresh_item_or_library(jf_item_id.as_deref()).await;
+        });
+    }
+
+    let mode_label = match mode {
+        crate::engine::organizer::LinkMode::Hardlink => "硬链（零空间）",
+        crate::engine::organizer::LinkMode::Copy => "跨盘复制",
+    };
+    let dest_str = dest.to_string_lossy().into_owned();
+    Ok(Json(ResolveUnmatchedResponse {
+        ok: true,
+        action: "organize".to_string(),
+        destination: Some(dest_str.clone()),
+        link_mode: Some(mode_label.to_string()),
+        message: format!("已{mode_label}入库至：{dest_str}"),
+    }))
 }
 
 #[utoipa::path(get, path = "/api/jellyfin/libraries", responses((status = 200, body = [JellyfinLibrary])))]

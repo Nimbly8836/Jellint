@@ -710,6 +710,22 @@ export interface UnmatchedFile {
   created_at: string
 }
 
+export interface UnmatchedAiSuggestResult {
+  item: UnmatchedFile
+  action: "match" | "extra" | "unknown" | string
+  confidence: number
+  used_llm: boolean
+  destination_preview: string | null
+}
+
+export interface ResolveUnmatchedResponse {
+  ok: boolean
+  action: string
+  destination: string | null
+  link_mode: string | null
+  message: string
+}
+
 export interface SubtitleCandidate {
   id: string
   provider: string
@@ -1220,6 +1236,27 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listUnmatched: () => request<UnmatchedFile[]>("/api/unmatched"),
+  aiSuggestUnmatched: (id: number) =>
+    request<UnmatchedAiSuggestResult>(`/api/unmatched/${id}/ai-suggest`, {
+      method: "POST",
+    }),
+  aiSuggestAllUnmatched: () =>
+    request<UnmatchedAiSuggestResult[]>("/api/unmatched/ai-suggest-all", {
+      method: "POST",
+    }),
+  resolveUnmatched: (
+    id: number,
+    payload: {
+      action: "organize" | "ignore"
+      media_id?: number
+      season?: number
+      episode?: number
+    }
+  ) =>
+    request<ResolveUnmatchedResponse>(`/api/unmatched/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   searchSubtitles: (
     title: string,
     tmdbId?: number,

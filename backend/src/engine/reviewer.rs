@@ -12,6 +12,7 @@ use crate::domain::{MediaItem, ReleaseCandidate, SubtitleSettings};
 use crate::engine::llm_guard;
 use crate::error::{AppError, AppResult};
 use crate::providers::subtitle::SubtitleCandidate;
+use crate::providers::tmdb::TmdbEpisodeSummary;
 
 fn re_numbered_dup_file() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -61,6 +62,78 @@ pub struct LlmReviewer {
     db: Option<crate::db::Database>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UnmatchedEpisodeSuggestion {
+    /// "match" (hardlink to season/episode), "extra" (NCOP/NCED/CM/Menu -> ignore), or "unknown"
+    pub action: String,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub used_llm: bool,
+}
+
+/// Deterministic zero-token matcher for `.5` half-episodes (`20.5`, `21.5`, `13.5`) or
+/// `OVA`/`SP` files against TMDB Season 0 (`Specials`) episode titles.
+pub fn match_special_episode_deterministic(
+    filename: &str,
+    specials: &[TmdbEpisodeSummary],
+) -> Option<UnmatchedEpisodeSuggestion> {
+    if specials.is_empty() {
+        return None;
+    }
+    static RE_HALF: OnceLock<Regex> = OnceLock::new();
+    let re_half = RE_HALF.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^0-9])(\d{1,3}\.5)(?:[^0-9]|$)").unwrap()
+    });
+    if let Some(caps) = re_half.captures(filename) {
+        let half_tok = &caps[1];
+        for sp in specials {
+            if sp.name.contains(half_tok) {
+                return Some(UnmatchedEpisodeSuggestion {
+                    action: "match".to_string(),
+                    season: Some(0),
+                    episode: Some(sp.episode_number as i64),
+                    confidence: 0.96,
+                    reason: format!(
+                        "文件名含特别篇编号 {half_tok}，精准匹配 TMDB Specials S00E{:02}（{}）",
+                        sp.episode_number, sp.name
+                    ),
+                    used_llm: false,
+                });
+            }
+        }
+    }
+
+    static RE_SP_NUM: OnceLock<Regex> = OnceLock::new();
+    let re_sp = RE_SP_NUM.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^0-9a-z])(?:ova|oad|sp|special)[\s._-]*0?(\d{1,2})(?:[^0-9a-z]|$)")
+            .unwrap()
+    });
+    if let Some(caps) = re_sp.captures(filename) {
+        if let Ok(sp_idx) = caps[1].parse::<i32>() {
+            if let Some(sp) = specials.iter().find(|s| s.episode_number == sp_idx) {
+                return Some(UnmatchedEpisodeSuggestion {
+                    action: "match".to_string(),
+                    season: Some(0),
+                    episode: Some(sp.episode_number as i64),
+                    confidence: 0.90,
+                    reason: format!(
+                        "文件名识别为特别篇/OVA 第 {sp_idx} 集，匹配 TMDB Specials S00E{:02}（{}）",
+                        sp.episode_number, sp.name
+                    ),
+                    used_llm: false,
+                });
+            }
+        }
+    }
+
+    None
+}
+
 impl LlmReviewer {
     pub fn new(http: Client, settings: SubtitleSettings) -> Self {
         Self {
@@ -85,6 +158,16 @@ impl LlmReviewer {
         system_prompt: &str,
         user_payload: &str,
     ) -> AppResult<LlmReviewVerdict> {
+        self.call_json_typed(media_title, system_prompt, user_payload)
+            .await
+    }
+
+    async fn call_json_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        media_title: Option<&str>,
+        system_prompt: &str,
+        user_payload: &str,
+    ) -> AppResult<T> {
         let endpoints = self.settings.resolved_llm_endpoints();
         if endpoints.is_empty() {
             return Err(AppError::BadRequest(
@@ -308,14 +391,14 @@ impl LlmReviewer {
                     .and_then(|start| raw.rfind('}').map(|end| &raw[start..=end]))
                     .unwrap_or(raw);
 
-                let verdict: LlmReviewVerdict = serde_json::from_str(json_slice).map_err(|e| {
+                let parsed: T = serde_json::from_str(json_slice).map_err(|e| {
                     let preview: String = raw.chars().take(160).collect();
                     AppError::Upstream(format!(
-                        "[{}] LLM 审核 JSON 解析失败: {e} (原文: {preview})",
+                        "[{}] LLM JSON 解析失败: {e} (原文: {preview})",
                         ep.label
                     ))
                 })?;
-                return Ok(verdict);
+                return Ok(parsed);
             }
         }
 
@@ -491,6 +574,102 @@ impl LlmReviewer {
 
         Ok(verdict)
     }
+
+    /// Resolves an unmatched download video file (e.g. `.5` OVA specials like `Shiki - 20.5`,
+    /// `SP`, `OAD`, unnumbered episodes, or non-episode extras like `NCOP`/`Menu`) using
+    /// deterministic TMDB Specials matching first, then LLM reasoning with TMDB season/special metadata.
+    pub async fn resolve_unmatched_episode(
+        &self,
+        media: &MediaItem,
+        source_path: &str,
+        file_size: i64,
+        sibling_files: &[String],
+        tmdb_specials: &[TmdbEpisodeSummary],
+        tmdb_regular_seasons: &[(i64, String, i64)],
+    ) -> AppResult<UnmatchedEpisodeSuggestion> {
+        let filename = std::path::Path::new(source_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(source_path);
+
+        if let Some(det) = match_special_episode_deterministic(filename, tmdb_specials) {
+            return Ok(det);
+        }
+
+        if !self.settings.has_llm_configured() {
+            return Ok(UnmatchedEpisodeSuggestion {
+                action: "unknown".to_string(),
+                season: None,
+                episode: None,
+                confidence: 0.0,
+                reason: "尚未配置 LLM，且 TMDB Specials 标题中未直接包含该文件编号；请手动填写季/集后确认入库".to_string(),
+                used_llm: false,
+            });
+        }
+
+        let system = "You are a Jellyfin/TMDB anime & TV media organizer expert. Given an unmatched video file path, its sibling files in the same download folder, and the show's TMDB Season 0 (Specials) episode list plus regular season counts, identify the exact Jellyfin TMDB mapping.\n\
+Rules:\n\
+1. Half-episodes like `20.5`, `21.5`, `13.5`, `OVA`, `OAD`, `SP` belong to TMDB Season 0 (`season: 0`) when matching an entry in `tmdb_specials` (e.g. Shiki 20.5 -> S00E01, Shiki 21.5 -> S00E02).\n\
+2. If the file is a regular episode with unusual numbering, map to the exact regular `season` (>=1) and `episode` (>=1).\n\
+3. If the file is clearly a bonus/non-episode extra (NCOP, NCED, PV, CM, Menu, Creditless, Trailer, Interview, Making-of) that should NOT be imported as an episode, set `action: \"extra\"`, `season: null`, `episode: null`.\n\
+4. If genuinely ambiguous, set `action: \"unknown\"` with confidence < 0.5.\n\
+Return ONLY valid JSON: {\"action\":\"match|extra|unknown\",\"season\":0 or integer or null,\"episode\":integer or null,\"confidence\":0.0..1.0,\"reason\":\"简短清晰中文说明\"}";
+
+        let specials_json: Vec<Value> = tmdb_specials
+            .iter()
+            .take(30)
+            .map(|e| {
+                json!({
+                    "episode": e.episode_number,
+                    "name": e.name,
+                    "air_date": e.air_date,
+                })
+            })
+            .collect();
+        let seasons_json: Vec<Value> = tmdb_regular_seasons
+            .iter()
+            .take(25)
+            .map(|(s, name, cnt)| {
+                json!({
+                    "season": s,
+                    "name": name,
+                    "episode_count": cnt,
+                })
+            })
+            .collect();
+        let siblings_sample: Vec<&String> = sibling_files.iter().take(20).collect();
+
+        let payload = serde_json::to_string(&json!({
+            "media": {
+                "title": media.title,
+                "original_title": media.original_title,
+                "year": media.year,
+                "tmdb_id": media.tmdb_id,
+                "is_anime": media.is_anime,
+            },
+            "file": {
+                "filename": filename,
+                "source_path": source_path,
+                "size_mb": (file_size as f64 / 1_048_576.0).round(),
+            },
+            "sibling_files": siblings_sample,
+            "tmdb_specials_season_0": specials_json,
+            "tmdb_regular_seasons": seasons_json,
+        }))?;
+
+        let mut res: UnmatchedEpisodeSuggestion = self
+            .call_json_typed(Some(&media.title), system, &payload)
+            .await?;
+        res.used_llm = true;
+        res.confidence = res.confidence.clamp(0.0, 1.0);
+        if res.action != "match" && res.action != "extra" {
+            res.action = "unknown".to_string();
+        }
+        if res.action == "match" && (res.season.is_none() || res.episode.is_none_or(|e| e <= 0)) {
+            res.action = "unknown".to_string();
+        }
+        Ok(res)
+    }
 }
 
 #[cfg(test)]
@@ -504,5 +683,38 @@ mod tests {
         assert_eq!(classify_score_zone(84, 40, 85), ScoreZone::GrayZoneNeedsLlm);
         assert_eq!(classify_score_zone(40, 40, 85), ScoreZone::GrayZoneNeedsLlm);
         assert_eq!(classify_score_zone(39, 40, 85), ScoreZone::AutoReject);
+    }
+
+    #[test]
+    fn matches_half_episode_specials_deterministically() {
+        let specials = vec![
+            TmdbEpisodeSummary {
+                episode_number: 1,
+                name: "第20.5話 屍鬼 犯".into(),
+                air_date: Some("2011-05-25".into()),
+            },
+            TmdbEpisodeSummary {
+                episode_number: 2,
+                name: "第21.5話 屍鬼 怨".into(),
+                air_date: Some("2011-06-22".into()),
+            },
+        ];
+        let m1 = match_special_episode_deterministic(
+            "[Moozzi2] Shiki - 20.5 (BD 1920x1080 x.264 Flac).mkv",
+            &specials,
+        )
+        .expect("should match 20.5");
+        assert_eq!(m1.action, "match");
+        assert_eq!(m1.season, Some(0));
+        assert_eq!(m1.episode, Some(1));
+        assert!(m1.confidence >= 0.9);
+
+        let m2 = match_special_episode_deterministic(
+            "[Moozzi2] Shiki - 21.5 (BD 1920x1080 x.264 Flac).mkv",
+            &specials,
+        )
+        .expect("should match 21.5");
+        assert_eq!(m2.season, Some(0));
+        assert_eq!(m2.episode, Some(2));
     }
 }

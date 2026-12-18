@@ -11,6 +11,7 @@ use crate::engine::organizer::{
     map_remote_path_to_local, place_media_file, LinkMode,
 };
 use crate::engine::parser::parse_release_title;
+use crate::engine::reviewer::LlmReviewer;
 use crate::providers::downloader::transmission::TransmissionClient;
 use crate::providers::downloader::{DownloadClient, TorrentInfo};
 use crate::providers::jellyfin::JellyfinClient;
@@ -309,6 +310,18 @@ pub async fn organize_download_task(
     let mut last_dest: Option<PathBuf> = None;
     let mut last_mode: Option<LinkMode> = None;
 
+    // Lazy TMDB Specials cache for this torrent when encountering ambiguous `.5` / OVA / SP files
+    let mut tmdb_specials_cache: Option<(
+        Vec<crate::providers::tmdb::TmdbEpisodeSummary>,
+        Vec<(i64, String, i64)>,
+    )> = None;
+    let sibling_names: Vec<String> = torrent
+        .files
+        .iter()
+        .map(|f| f.name.clone())
+        .take(30)
+        .collect();
+
     for file in &torrent.files {
         let source_path = Path::new(&local_download_dir).join(&file.name);
         if file.length < min_bytes || !is_video_file(&source_path) || is_sample_or_extra(&source_path) {
@@ -325,7 +338,7 @@ pub async fn organize_download_task(
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
 
-        let (season_num, ep_num) = if media.media_type == "movie" {
+        let (mut season_num, mut ep_num) = if media.media_type == "movie" {
             (None, None)
         } else {
             let parsed = parse_release_title(&file.name);
@@ -348,21 +361,101 @@ pub async fn organize_download_task(
         };
 
         if media.media_type == "tv" && ep_num.is_none() {
-            // Record ambiguous file for manual UI confirmation instead of misfiling
-            let _ = sqlx::query(
-                "INSERT OR IGNORE INTO unmatched_files
-                    (download_task_id, source_path, file_size, suggested_media_id, suggested_season, reason)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(task.id)
-            .bind(source_path.to_string_lossy().as_ref())
-            .bind(file.length as i64)
-            .bind(media.id)
-            .bind(season_num)
-            .bind("could not parse episode number from filename")
-            .execute(db.pool())
-            .await;
-            continue;
+            // Try automatic TMDB Specials + LLM identification before queuing for manual confirmation
+            if tmdb_specials_cache.is_none() && media.tmdb_id > 0 && !settings.tmdb.api_key.trim().is_empty() {
+                let tmdb = TmdbClient::new(http.clone(), settings.tmdb.clone());
+                let specials = tmdb
+                    .fetch_season_episodes(media.tmdb_id, 0, None)
+                    .await
+                    .unwrap_or_default();
+                let reg_seasons = tmdb
+                    .detail("tv", media.tmdb_id)
+                    .await
+                    .map(|d| {
+                        d.seasons
+                            .into_iter()
+                            .filter(|s| s.season_number > 0)
+                            .map(|s| (s.season_number, s.name, s.episode_count))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                tmdb_specials_cache = Some((specials, reg_seasons));
+            }
+
+            let mut suggested_s = season_num;
+            let mut suggested_e = None;
+            let mut unmatched_reason =
+                "未能从文件名解析出正片集号（疑似 .5 特别篇/OVA，可点击「LLM 识别」自动匹配）"
+                    .to_string();
+
+            if let Some((ref specials, ref reg_seasons)) = tmdb_specials_cache {
+                let reviewer =
+                    LlmReviewer::new(http.clone(), settings.subtitles.clone()).with_db(db.clone());
+                if let Ok(sug) = reviewer
+                    .resolve_unmatched_episode(
+                        &media,
+                        source_path.to_string_lossy().as_ref(),
+                        file.length as i64,
+                        &sibling_names,
+                        specials,
+                        reg_seasons,
+                    )
+                    .await
+                {
+                    if sug.action == "extra" && sug.confidence >= 0.85 {
+                        tracing::info!(
+                            file = %file.name,
+                            reason = %sug.reason,
+                            "auto-skipped non-episode extra via LLM/TMDB resolver"
+                        );
+                        continue;
+                    }
+                    if sug.action == "match"
+                        && sug.confidence >= 0.85
+                        && sug.season.is_some()
+                        && sug.episode.is_some_and(|e| e > 0)
+                    {
+                        tracing::info!(
+                            file = %file.name,
+                            season = ?sug.season,
+                            episode = ?sug.episode,
+                            reason = %sug.reason,
+                            "auto-resolved ambiguous episode via LLM/TMDB Specials"
+                        );
+                        season_num = sug.season;
+                        ep_num = sug.episode;
+                    } else {
+                        if sug.season.is_some() {
+                            suggested_s = sug.season;
+                        }
+                        if sug.episode.is_some_and(|e| e > 0) {
+                            suggested_e = sug.episode;
+                        }
+                        if !sug.reason.trim().is_empty() {
+                            unmatched_reason = sug.reason;
+                        }
+                    }
+                }
+            }
+
+            if ep_num.is_none() {
+                // Record ambiguous file (with AI suggestion if any) for 1-click UI confirmation
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO unmatched_files
+                        (download_task_id, source_path, file_size, suggested_media_id, suggested_season, suggested_episode, reason)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(task.id)
+                .bind(source_path.to_string_lossy().as_ref())
+                .bind(file.length as i64)
+                .bind(media.id)
+                .bind(suggested_s)
+                .bind(suggested_e)
+                .bind(&unmatched_reason)
+                .execute(db.pool())
+                .await;
+                continue;
+            }
         }
 
         let dest = build_destination_path(&settings.organizer, &media, season_num, ep_num, ext);

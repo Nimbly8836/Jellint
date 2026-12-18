@@ -108,6 +108,7 @@ import {
   type SeasonReplacePreviewResponse,
   type SplitPackPlanItem,
   type SplitPackPreviewResponse,
+  type UnmatchedAiSuggestResult,
   type VerifySubtitleTimingResponse,
 } from "@/lib/api"
 
@@ -922,6 +923,129 @@ export function LibraryPage() {
   const unmatchedQuery = useQuery({
     queryKey: ["unmatched"],
     queryFn: api.listUnmatched,
+  })
+  const [unmatchedDrafts, setUnmatchedDrafts] = useState<
+    Record<number, { mediaId: string; season: string; episode: string }>
+  >({})
+  const [unmatchedAiMeta, setUnmatchedAiMeta] = useState<
+    Record<number, UnmatchedAiSuggestResult>
+  >({})
+
+  const aiSuggestUnmatchedMutation = useMutation({
+    mutationFn: (id: number) => api.aiSuggestUnmatched(id),
+    onSuccess: (res) => {
+      setUnmatchedAiMeta((prev) => ({ ...prev, [res.item.id]: res }))
+      setUnmatchedDrafts((prev) => ({
+        ...prev,
+        [res.item.id]: {
+          mediaId:
+            res.item.suggested_media_id !== null
+              ? String(res.item.suggested_media_id)
+              : prev[res.item.id]?.mediaId ?? "",
+          season:
+            res.item.suggested_season !== null
+              ? String(res.item.suggested_season)
+              : prev[res.item.id]?.season ?? "0",
+          episode:
+            res.item.suggested_episode !== null
+              ? String(res.item.suggested_episode)
+              : prev[res.item.id]?.episode ?? "",
+        },
+      }))
+      queryClient.invalidateQueries({ queryKey: ["unmatched"] })
+      setBanner({
+        ok: true,
+        text: res.item.reason || "已完成智能识别，请核对季/集号后点击确认入库",
+      })
+    },
+    onError: (err) => {
+      setBanner({
+        ok: false,
+        text: `LLM 智能识别失败：${err instanceof Error ? err.message : String(err)}`,
+      })
+    },
+  })
+
+  const aiSuggestAllUnmatchedMutation = useMutation({
+    mutationFn: () => api.aiSuggestAllUnmatched(),
+    onSuccess: (list) => {
+      setUnmatchedAiMeta((prev) => {
+        const next = { ...prev }
+        for (const r of list) next[r.item.id] = r
+        return next
+      })
+      setUnmatchedDrafts((prev) => {
+        const next = { ...prev }
+        for (const r of list) {
+          next[r.item.id] = {
+            mediaId:
+              r.item.suggested_media_id !== null
+                ? String(r.item.suggested_media_id)
+                : prev[r.item.id]?.mediaId ?? "",
+            season:
+              r.item.suggested_season !== null
+                ? String(r.item.suggested_season)
+                : prev[r.item.id]?.season ?? "0",
+            episode:
+              r.item.suggested_episode !== null
+                ? String(r.item.suggested_episode)
+                : prev[r.item.id]?.episode ?? "",
+          }
+        }
+        return next
+      })
+      queryClient.invalidateQueries({ queryKey: ["unmatched"] })
+      const matchedN = list.filter((r) => r.action === "match").length
+      const extraN = list.filter((r) => r.action === "extra").length
+      setBanner({
+        ok: true,
+        text: `LLM 批量识别完成：${matchedN} 个已匹配季/集，${extraN} 个建议忽略特典；核对后点「确认硬链入库」即可。`,
+      })
+    },
+    onError: (err) => {
+      setBanner({
+        ok: false,
+        text: `LLM 批量识别失败：${err instanceof Error ? err.message : String(err)}`,
+      })
+    },
+  })
+
+  const resolveUnmatchedMutation = useMutation({
+    mutationFn: (vars: {
+      id: number
+      action: "organize" | "ignore"
+      media_id?: number
+      season?: number
+      episode?: number
+    }) =>
+      api.resolveUnmatched(vars.id, {
+        action: vars.action,
+        media_id: vars.media_id,
+        season: vars.season,
+        episode: vars.episode,
+      }),
+    onSuccess: (res, vars) => {
+      setUnmatchedDrafts((prev) => {
+        const next = { ...prev }
+        delete next[vars.id]
+        return next
+      })
+      setUnmatchedAiMeta((prev) => {
+        const next = { ...prev }
+        delete next[vars.id]
+        return next
+      })
+      queryClient.invalidateQueries({ queryKey: ["unmatched"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] })
+      queryClient.invalidateQueries({ queryKey: ["media"] })
+      setBanner({ ok: true, text: res.message })
+    },
+    onError: (err) => {
+      setBanner({
+        ok: false,
+        text: `确认处理失败：${err instanceof Error ? err.message : String(err)}`,
+      })
+    },
   })
   const [hideRejectedSubs, setHideRejectedSubs] = useState(false)
   const [subSeasonModeExplicit, setSubSeasonModeExplicit] = useState(false)
@@ -2468,42 +2592,258 @@ export function LibraryPage() {
 
         <TabsContent value="unmatched" className="pt-2">
           <Card>
-            <CardHeader>
-              <CardTitle>待人工确认队列</CardTitle>
-              <CardDescription>
-                当下载目录中的文件无法唯一确定集数时，不会盲目重命名，而是进入此队列等待确认。
-              </CardDescription>
+            <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-col gap-1">
+                <CardTitle>待人工确认队列</CardTitle>
+                <CardDescription>
+                  未能自动确定集数的特别篇 / OVA / 异名文件会暂留此处；可点「LLM 一键识别全部」结合 TMDB Specials 自动匹配季/集，核对后零空间硬链入库（不改动源做种文件）。
+                </CardDescription>
+              </div>
+              {unmatchedQuery.data && unmatchedQuery.data.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="shrink-0 rounded-xl"
+                  disabled={
+                    aiSuggestAllUnmatchedMutation.isPending ||
+                    aiSuggestUnmatchedMutation.isPending
+                  }
+                  onClick={() => aiSuggestAllUnmatchedMutation.mutate()}
+                >
+                  <Sparkles data-icon="inline-start" />
+                  {aiSuggestAllUnmatchedMutation.isPending
+                    ? "LLM 正在识别..."
+                    : `LLM 一键识别全部 (${unmatchedQuery.data.length})`}
+                </Button>
+              )}
             </CardHeader>
             <CardContent>
               {unmatchedQuery.data && unmatchedQuery.data.length > 0 ? (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>源文件路径</TableHead>
-                      <TableHead>体积</TableHead>
-                      <TableHead>原因</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {unmatchedQuery.data.map((file) => (
-                      <TableRow key={file.id}>
-                        <TableCell className="max-w-lg truncate font-mono text-xs">
-                          {file.source_path}
-                        </TableCell>
-                        <TableCell>{formatBytes(file.file_size)}</TableCell>
-                        <TableCell className="text-muted-foreground">
-                          {file.reason}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                <div className="flex flex-col gap-3">
+                  {unmatchedQuery.data.map((file) => {
+                    const fileName =
+                      file.source_path.split(/[/\\]/).pop() ?? file.source_path
+                    const draft = unmatchedDrafts[file.id] ?? {
+                      mediaId:
+                        file.suggested_media_id !== null
+                          ? String(file.suggested_media_id)
+                          : "",
+                      season:
+                        file.suggested_season !== null
+                          ? String(file.suggested_season)
+                          : "0",
+                      episode:
+                        file.suggested_episode !== null
+                          ? String(file.suggested_episode)
+                          : "",
+                    }
+                    const aiMeta = unmatchedAiMeta[file.id]
+                    const selectedMedia = allMedia.find(
+                      (m) => String(m.id) === draft.mediaId
+                    )
+                    const isTv = (selectedMedia?.media_type ?? "tv") === "tv"
+                    const parsedMediaId = Number(draft.mediaId)
+                    const parsedSeason =
+                      draft.season.trim() === "" ? 0 : Number(draft.season)
+                    const parsedEpisode =
+                      draft.episode.trim() === "" ? NaN : Number(draft.episode)
+                    const canOrganize =
+                      Number.isFinite(parsedMediaId) &&
+                      parsedMediaId > 0 &&
+                      (!isTv ||
+                        (Number.isFinite(parsedSeason) &&
+                          parsedSeason >= 0 &&
+                          Number.isFinite(parsedEpisode) &&
+                          parsedEpisode > 0))
+                    const isRowBusy =
+                      (aiSuggestUnmatchedMutation.isPending &&
+                        aiSuggestUnmatchedMutation.variables === file.id) ||
+                      (resolveUnmatchedMutation.isPending &&
+                        resolveUnmatchedMutation.variables?.id === file.id) ||
+                      aiSuggestAllUnmatchedMutation.isPending
+                    const humanReason =
+                      file.reason === "could not parse episode number from filename"
+                        ? "未能从文件名解析出正片集号（常见于 .5 特别篇 / OVA，可点「LLM 识别」结合 TMDB Specials 自动匹配）"
+                        : file.reason
+
+                    return (
+                      <div
+                        key={file.id}
+                        className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-3.5"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="break-all text-sm font-medium text-foreground">
+                                {fileName}
+                              </span>
+                              <Badge
+                                variant="secondary"
+                                className="tabular-nums text-[11px]"
+                              >
+                                {formatBytes(file.file_size)}
+                              </Badge>
+                              {aiMeta?.action === "match" && (
+                                <Badge className="bg-success/15 text-success tabular-nums text-[11px]">
+                                  {aiMeta.used_llm ? "AI 识别" : "TMDB 匹配"} ·{" "}
+                                  {Math.round(aiMeta.confidence * 100)}%
+                                </Badge>
+                              )}
+                              {aiMeta?.action === "extra" && (
+                                <Badge className="bg-warning/15 text-warning text-[11px]">
+                                  AI 识别为特典 / 建议忽略
+                                </Badge>
+                              )}
+                            </div>
+                            <span className="text-xs text-muted-foreground">
+                              {humanReason}
+                            </span>
+                            <span
+                              title={file.source_path}
+                              className="truncate font-mono text-[11px] text-muted-foreground/80"
+                            >
+                              {file.source_path}
+                            </span>
+                            {aiMeta?.destination_preview && (
+                              <span
+                                title={aiMeta.destination_preview}
+                                className="truncate font-mono text-[11px] text-primary"
+                              >
+                                预计硬链目标：{aiMeta.destination_preview}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2.5">
+                          <select
+                            aria-label="选择归属作品"
+                            value={draft.mediaId}
+                            disabled={isRowBusy}
+                            onChange={(e) =>
+                              setUnmatchedDrafts((prev) => ({
+                                ...prev,
+                                [file.id]: { ...draft, mediaId: e.target.value },
+                              }))
+                            }
+                            className="h-8 min-w-44 max-w-64 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+                          >
+                            <option value="">选择归属媒体...</option>
+                            {allMedia.map((m) => (
+                              <option key={m.id} value={String(m.id)}>
+                                {m.title}
+                                {m.year ? ` (${m.year})` : ""} ·{" "}
+                                {m.media_type === "tv" ? "剧集" : "电影"}
+                              </option>
+                            ))}
+                          </select>
+
+                          {isTv && (
+                            <>
+                              <label className="flex items-center gap-1 text-xs text-muted-foreground">
+                                <span>季</span>
+                                <Input
+                                  type="number"
+                                  min={0}
+                                  max={99}
+                                  value={draft.season}
+                                  disabled={isRowBusy}
+                                  onChange={(e) =>
+                                    setUnmatchedDrafts((prev) => ({
+                                      ...prev,
+                                      [file.id]: {
+                                        ...draft,
+                                        season: e.target.value,
+                                      },
+                                    }))
+                                  }
+                                  title="0 代表 Specials / 特别篇（Season00）"
+                                  className="h-8 w-16 text-center text-xs tabular-nums"
+                                />
+                              </label>
+                              <label className="flex items-center gap-1 text-xs text-muted-foreground">
+                                <span>集</span>
+                                <Input
+                                  type="number"
+                                  min={1}
+                                  max={9999}
+                                  placeholder="集号"
+                                  value={draft.episode}
+                                  disabled={isRowBusy}
+                                  onChange={(e) =>
+                                    setUnmatchedDrafts((prev) => ({
+                                      ...prev,
+                                      [file.id]: {
+                                        ...draft,
+                                        episode: e.target.value,
+                                      },
+                                    }))
+                                  }
+                                  className="h-8 w-20 text-center text-xs tabular-nums"
+                                />
+                              </label>
+                            </>
+                          )}
+
+                          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 rounded-lg text-xs"
+                              disabled={isRowBusy}
+                              onClick={() =>
+                                aiSuggestUnmatchedMutation.mutate(file.id)
+                              }
+                            >
+                              <Sparkles data-icon="inline-start" />
+                              LLM 识别
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="default"
+                              className="h-8 rounded-lg text-xs"
+                              disabled={isRowBusy || !canOrganize}
+                              onClick={() =>
+                                resolveUnmatchedMutation.mutate({
+                                  id: file.id,
+                                  action: "organize",
+                                  media_id: parsedMediaId,
+                                  season: isTv ? parsedSeason : undefined,
+                                  episode: isTv ? parsedEpisode : undefined,
+                                })
+                              }
+                            >
+                              <CheckCircle2 data-icon="inline-start" />
+                              确认硬链入库
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-8 rounded-lg text-xs text-muted-foreground"
+                              disabled={isRowBusy}
+                              title="移出待确认队列，不删除原始做种文件"
+                              onClick={() =>
+                                resolveUnmatchedMutation.mutate({
+                                  id: file.id,
+                                  action: "ignore",
+                                })
+                              }
+                            >
+                              <X data-icon="inline-start" />
+                              忽略
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
               ) : (
                 <Empty>
                   <EmptyHeader>
                     <EmptyTitle>没有待确认的文件</EmptyTitle>
                     <EmptyDescription>
-                      所有已完成下载的文件均已自动匹配或暂未触发整理。
+                      所有已完成下载的文件均已自动匹配或处理完毕。
                     </EmptyDescription>
                   </EmptyHeader>
                 </Empty>
