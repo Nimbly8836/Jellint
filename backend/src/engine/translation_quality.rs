@@ -680,14 +680,19 @@ pub fn build_translation_prompt(
     let target_language = human_lang_name(&ctx.target_lang);
 
     let name_instruction = if is_english_source(&ctx.source_lang) {
-        "3. Keep actual personal names in their recognizable original Latin spelling. \
-         Do not translate or transliterate them. \
+        "3. Keep fictional or original character names from this show or movie in their \
+         recognizable original Latin spelling; do not translate or transliterate them. \
+         However, translate well-known historical figures and real-world public figures \
+         (such as politicians, celebrities, scientists, artists, and athletes) into their \
+         standard established target-language names. \
          Translate descriptive role labels and occupations into the target language. \
-         Translate all surrounding dialogue; preserving a name does not mean copying \
-         the whole sentence unchanged."
+         Translate all surrounding dialogue; preserving a character name does not mean \
+         copying the whole sentence unchanged."
     } else {
-        "3. Keep names and speaker labels consistent; use established target-language \
-         forms or recognizable source spelling."
+        "3. Keep character names and speaker labels consistent; translate well-known \
+         historical figures and real-world public figures into their standard established \
+         target-language names, and keep in-story character names in their established \
+         target-language form or recognizable source spelling."
     };
 
     let punctuation_instruction = if is_chinese_target(&ctx.target_lang) {
@@ -1448,5 +1453,36 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].0, 1);
         assert_eq!(kept[0].1, "〔注〕源自同名小说，指互相矛盾的死循环");
+    }
+
+    #[test]
+    fn prompt_preserves_in_story_names_but_translates_public_figures() {
+        let ctx_en = TranslationMediaContext {
+            title: "South Park".into(),
+            year: Some(1997),
+            overview: None,
+            source_lang: "en".into(),
+            target_lang: "zh-Hans".into(),
+        };
+        let target = vec![DialogueCue {
+            index: 1,
+            start: "0:00:01.00".into(),
+            end: "0:00:03.00".into(),
+            style: "Default".into(),
+            original_text: "Stan says Einstein was right.".into(),
+            translated_text: None,
+            cultural_note: None,
+        }];
+        let prompt_en = build_translation_prompt(&ctx_en, &[], &target, false);
+        assert!(prompt_en.contains("fictional or original character names"));
+        assert!(prompt_en.contains("do not translate or transliterate them"));
+        assert!(prompt_en.contains("historical figures and real-world public figures"));
+
+        let ctx_ja = TranslationMediaContext {
+            source_lang: "ja".into(),
+            ..ctx_en
+        };
+        let prompt_ja = build_translation_prompt(&ctx_ja, &[], &target, false);
+        assert!(prompt_ja.contains("historical figures and real-world public figures"));
     }
 }
