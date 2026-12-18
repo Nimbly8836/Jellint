@@ -680,18 +680,25 @@ pub fn build_translation_prompt(
     let target_language = human_lang_name(&ctx.target_lang);
 
     let name_instruction = if is_english_source(&ctx.source_lang) {
-        "3. Keep fictional or original character names from this show or movie in their \
-         recognizable original Latin spelling; do not translate or transliterate them. \
-         However, translate well-known historical figures and real-world public figures \
-         (such as politicians, celebrities, scientists, artists, and athletes) into their \
-         standard established target-language names. \
+        "3. Translate well-known historical figures, real-world public figures \
+         (such as politicians, celebrities, scientists, artists, and athletes), \
+         and characters from history, mythology, religion, or classical literature/epics \
+         (including major and supporting figures like Zeus, Athena, Odysseus, Agamemnon, \
+         Telemachus, or Achilles) into their standard established target-language names, \
+         even when they appear as characters in this show or movie. \
+         Also translate all place names, cities, kingdoms, and landmarks into the target language. \
+         Keep only ordinary fictional or original character names specific to a modern or original \
+         show/movie in their recognizable original Latin spelling; do not translate or transliterate them. \
+         Keep each character name consistent throughout without mixing translated and original forms. \
          Translate descriptive role labels and occupations into the target language. \
          Translate all surrounding dialogue; preserving a character name does not mean \
          copying the whole sentence unchanged."
     } else {
-        "3. Keep character names and speaker labels consistent; translate well-known \
-         historical figures and real-world public figures into their standard established \
-         target-language names, and keep in-story character names in their established \
+        "3. Keep character names and speaker labels consistent without mixing forms; \
+         translate well-known historical figures, real-world public figures, and characters from \
+         history, mythology, religion, or classical literature/epics into their standard established \
+         target-language names, and translate place names into the target language. \
+         Keep ordinary original in-story character names in their established \
          target-language form or recognizable source spelling."
     };
 
@@ -1476,13 +1483,16 @@ mod tests {
         let prompt_en = build_translation_prompt(&ctx_en, &[], &target, false);
         assert!(prompt_en.contains("fictional or original character names"));
         assert!(prompt_en.contains("do not translate or transliterate them"));
-        assert!(prompt_en.contains("historical figures and real-world public figures"));
+        assert!(prompt_en.contains("historical figures, real-world public figures"));
+        assert!(prompt_en.contains("mythology, religion, or classical literature/epics"));
+        assert!(prompt_en.contains("place names"));
 
         let ctx_ja = TranslationMediaContext {
             source_lang: "ja".into(),
             ..ctx_en
         };
         let prompt_ja = build_translation_prompt(&ctx_ja, &[], &target, false);
-        assert!(prompt_ja.contains("historical figures and real-world public figures"));
+        assert!(prompt_ja.contains("historical figures, real-world public figures"));
+        assert!(prompt_ja.contains("mythology, religion, or classical literature/epics"));
     }
 }
